@@ -6,7 +6,7 @@ These complete Zig 0.16.0 programs use only `@import("zmz").mzml`. Build them fr
 zig build examples -Doptimize=ReleaseFast
 ```
 
-The executables go in `zig-out/bin/`. `zig build test-examples` compiles and runs them on small fixtures; `zig build test` includes those checks. No external datasets are needed.
+The executables go in `zig-out/bin/`. `zig build test-examples` compiles and runs them on small fixtures; `zig build test` includes those checks in Debug builds. No external datasets are needed.
 
 Each example has one job:
 

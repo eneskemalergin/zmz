@@ -137,7 +137,7 @@ zmz checks what it needs to read and write correctly. Validating a file against 
 
 ## Development
 
-- `zig build test --summary all`: every test; add `-Doptimize=ReleaseFast` for release builds.
+- `zig build test --summary all`: every test in Debug; with `-Doptimize=ReleaseFast`, the library tests in a release build. `-Dtest-filter=TEXT` runs only the tests whose names contain `TEXT`.
 - `zig build examples`: builds the example programs; `zig build test-examples` runs them on small fixtures.
 - `zig build bench`: the benchmark above.
 - `zig build check-mzml -- FILE.mzML ...`: reads, decodes, and index-checks real files, then prints totals.
