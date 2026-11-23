@@ -239,6 +239,44 @@ test "[failure] - [mzML diagnostics]: bounds the decoded bytes of a record's arr
     try std.testing.expectEqual(@as(usize, 1), report.array_position.?);
 }
 
+test "[regression] - [mzML decoded arrays]: holds about one record's arrays when large arrays move between positions" {
+    const allocator = std.testing.allocator;
+    // Record k holds k empty arrays, then one 64 KiB array, so the large array sits at a new
+    // position in every record while each record stays within the record limit.
+    const values = 8192;
+    const zeros = try allocator.alloc(u8, values * 8);
+    defer allocator.free(zeros);
+    @memset(zeros, 0);
+    const text = try allocator.alloc(u8, try mzml.base64.encodedSize(zeros.len));
+    defer allocator.free(text);
+    _ = try mzml.base64.encode(text, zeros);
+    const records = 16;
+    var document: std.Io.Writer.Allocating = .init(allocator);
+    defer document.deinit();
+    const out = &document.writer;
+    try out.writeAll(support.HEADER);
+    try out.print("<spectrumList count='{d}' defaultDataProcessingRef='dp'>", .{records});
+    for (0..records) |k| {
+        try out.print("<spectrum id='s{d}' index='{d}' defaultArrayLength='0'><binaryDataArrayList count='{d}'>", .{ k, k, k + 1 });
+        for (0..k) |_| try out.writeAll("<binaryDataArray encodedLength='0'><referenceableParamGroupRef ref='encoding'/><binary></binary></binaryDataArray>");
+        try out.print("<binaryDataArray encodedLength='{d}' arrayLength='{d}'><referenceableParamGroupRef ref='encoding'/><binary>{s}</binary></binaryDataArray>", .{ text.len, values, text });
+        try out.writeAll("</binaryDataArrayList></spectrum>");
+    }
+    try out.writeAll("</spectrumList></run></mzML>");
+    const limit = 96 * 1024;
+    var tracker: support.PeakAllocator = .{ .child = allocator };
+    var input = std.Io.Reader.fixed(document.written());
+    var reader = try mzml.StreamReader.init(allocator, &input, .{});
+    defer reader.deinit();
+    var output = mzml.DecodedArrays.init(tracker.allocator(), .{ .array_bytes = 64 * 1024, .record_array_bytes = limit });
+    defer output.deinit();
+    var read: usize = 0;
+    while (try reader.nextDecodedRecord(&output)) |_| : (read += 1) try std.testing.expectEqual(read + 1, output.len());
+    try std.testing.expectEqual(@as(usize, records), read);
+    // Without a bound on reused capacity the 16 slots would hold 16 times 64 KiB.
+    try std.testing.expect(tracker.held < 2 * limit);
+}
+
 test "[failure] - [mzML diagnostics]: names selected array attributes, limits, and encoding origins" {
     inline for (.{
         .{ "arrayLength='bad'", error.InvalidValue, mzml.Diagnostic.Id.invalid_value },

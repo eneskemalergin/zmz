@@ -260,6 +260,11 @@ pub const Cursor = struct {
         self.namespace_bytes.items = self.namespace_bytes.allocatedSlice()[0..saved.namespace_bytes];
         if (self.namespace_bindings.items.len > saved.bindings) self.truncateBindings(saved.bindings);
         self.namespace_bindings.items = self.namespace_bindings.allocatedSlice()[0..saved.bindings];
+        // Closing the ancestors showed again the bindings they hid; restore what each one hides.
+        for (self.namespace_bindings.items) |*binding| binding.shadowed = false;
+        for (self.namespace_bindings.items) |binding| if (binding.shadows) |hidden| {
+            self.namespace_bindings.items[hidden].shadowed = true;
+        };
         self.mzml_namespace = saved.mzml_namespace;
         self.pending_empty = saved.pending_empty;
     }

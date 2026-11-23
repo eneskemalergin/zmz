@@ -1072,6 +1072,43 @@ test "[regression] - [mzML indexed lookup]: reads a later target after a malform
     }
 }
 
+test "[regression] - [mzML indexed lookup]: repeated lookups keep a redeclared prefix's outer binding hidden" {
+    const allocator = std.testing.allocator;
+    // The run declares the prefix x again, hiding the binding mzML gave it, so every record has
+    // exactly one x in scope: urn:b.
+    const source = "<mzML xmlns='http://psi.hupo.org/ms/mzml' xmlns:x='urn:a' version='1.1.0'>" ++
+        "<run id='r' xmlns:x='urn:b'><spectrumList count='2'>" ++
+        "<spectrum id='s0' index='0' defaultArrayLength='0'/>" ++
+        "<spectrum id='s1' index='1' defaultArrayLength='0'/>" ++
+        "</spectrumList></run></mzML>";
+    var input = std.Io.Reader.fixed(source);
+    var reader = try mzml.StreamReader.init(allocator, &input, .{});
+    defer reader.deinit();
+    var sink: std.Io.Writer.Allocating = .init(allocator);
+    defer sink.deinit();
+    var writer = try mzml.Writer.initIndexed(allocator, &sink.writer, .{}, .{});
+    defer writer.deinit();
+    try writer.writeHeader((try reader.readHeader()).*);
+    while (try reader.nextItem()) |item| try writer.writeItem(item);
+    try writer.finish();
+    // A rebuilt index reads each record completely, closing its ancestors before the next lookup
+    // reuses them.
+    for ([_]mzml.IndexedReader.Policy{ .open_embedded, .rebuild }) |policy| {
+        var index = try mzml.IndexedReader.build(allocator, .{ .bytes = sink.written() }, .{ .policy = policy });
+        defer index.deinit();
+        for (0..2) |_| for (0..2) |ordinal| {
+            var record = (try index.at(allocator, .spectrum, ordinal)).?;
+            defer record.deinit();
+            var bindings: usize = 0;
+            for (record.value.node.attributes) |attribute| if (std.mem.eql(u8, attribute.name, "xmlns:x")) {
+                bindings += 1;
+                try std.testing.expectEqualStrings("urn:b", attribute.value);
+            };
+            try std.testing.expectEqual(@as(usize, 1), bindings);
+        };
+    }
+}
+
 test "[property] - [mzML index]: preserves ID lookups across growth and reversed index lists" {
     const Build = struct {
         fn check(allocator: std.mem.Allocator, bytes: []const u8, policy: mzml.IndexedReader.Policy) !void {

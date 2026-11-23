@@ -45,7 +45,8 @@ pub const Options = struct {
     /// `binary_text_bytes` bounds the Base64 text.
     array_bytes: usize = 192 * 1024 * 1024,
     /// Bounds the decoded typed bytes of all of a record's arrays together, so the memory one
-    /// record takes does not grow with its array count.
+    /// record takes does not grow with its array count; the capacity kept for reuse between
+    /// records stays within it too.
     record_array_bytes: usize = 512 * 1024 * 1024,
     /// Numpress decodes to f64. `declared` returns arrays declared 32-bit float as f32, rounded
     /// to the nearest (as pyteomics and pyOpenMS do); integer declarations stay f64.
@@ -316,7 +317,21 @@ fn beginArrayWith(self: *DecodedArrays, encoding: model.Encoding, length: usize,
         };
         return error.LimitExceeded;
     }
-    try output.words.resize(self.allocator, bytes / 8 + @intFromBool(bytes % 8 != 0));
+    const words = bytes / 8 + @intFromBool(bytes % 8 != 0);
+    // A reused slot keeps the capacity of the largest array it held. Keep what all slots hold
+    // within the record limit, or a file could grow it by moving a large array to a new position
+    // in every record: release the slots this record has not reached, and the capacity beyond
+    // its contents of the ones it has.
+    var held: usize = words *| 8;
+    for (self.outputs.items, 0..) |slot, i| if (i != self.count - 1) {
+        held +|= slot.words.capacity *| 8;
+    };
+    if (held > self.options.record_array_bytes) {
+        for (self.outputs.items, 0..) |*slot, i| {
+            if (i >= self.count - 1) slot.words.clearAndFree(self.allocator) else slot.words.shrinkAndFree(self.allocator, slot.words.items.len);
+        }
+    }
+    try output.words.resize(self.allocator, words);
     output.length = length;
     output.bytes = bytes;
     const pipeline = encoding.pipeline;
