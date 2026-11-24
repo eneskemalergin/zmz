@@ -274,7 +274,120 @@ test "[regression] - [mzML decoded arrays]: holds about one record's arrays when
     while (try reader.nextDecodedRecord(&output)) |_| : (read += 1) try std.testing.expectEqual(read + 1, output.len());
     try std.testing.expectEqual(@as(usize, records), read);
     // Without a bound on reused capacity the 16 slots would hold 16 times 64 KiB.
-    try std.testing.expect(tracker.held < 2 * limit);
+    try std.testing.expect(tracker.held <= limit);
+}
+
+// A document whose record r holds one uncompressed f64 array of zeros for each count in
+// records[r], each with its own arrayLength.
+fn zeroArrays(allocator: std.mem.Allocator, records: []const []const usize) ![]u8 {
+    var document: std.Io.Writer.Allocating = .init(allocator);
+    errdefer document.deinit();
+    const out = &document.writer;
+    try out.writeAll(support.HEADER);
+    try out.print("<spectrumList count='{d}' defaultDataProcessingRef='dp'>", .{records.len});
+    for (records, 0..) |arrays, r| {
+        try out.print("<spectrum id='s{d}' index='{d}' defaultArrayLength='0'><binaryDataArrayList count='{d}'>", .{ r, r, arrays.len });
+        for (arrays) |values| {
+            const bytes = values * 8;
+            try out.print("<binaryDataArray encodedLength='{d}' arrayLength='{d}'><referenceableParamGroupRef ref='encoding'/><binary>", .{ try mzml.base64.encodedSize(bytes), values });
+            // Base64 of zero bytes: AAAA per three bytes, then the padded tail.
+            try out.splatByteAll('A', bytes / 3 * 4);
+            try out.writeAll(switch (bytes % 3) {
+                0 => "",
+                1 => "AA==",
+                else => "AAA=",
+            });
+            try out.writeAll("</binary></binaryDataArray>");
+        }
+        try out.writeAll("</binaryDataArrayList></spectrum>");
+    }
+    try out.writeAll("</spectrumList></run></mzML>");
+    return document.toOwnedSlice();
+}
+
+// Arrays of almost 32 KiB against a 64 KiB record limit: one or two large arrays in every order
+// across three slots, so slots shrink, grow, and change places. The slot list itself is the
+// fixed state.
+const SLOT_LIMIT = 64 * 1024;
+const SLOT_FIXED = 1024;
+const SLOT_RECORDS = [_][]const usize{
+    &.{ 4080, 4080 },     &.{ 16, 4080, 16 },   &.{ 4080, 16, 4080 }, &.{ 16, 16, 4080 },
+    &.{4080},             &.{ 16, 4080, 4080 }, &.{ 4080, 16 },       &.{16},
+    &.{ 4080, 4080, 16 },
+};
+
+test "[regression] - [mzML decoded arrays]: keeps the sum of slot capacities within record_array_bytes when a slot shrinks and another grows" {
+    const allocator = std.testing.allocator;
+    const document = try zeroArrays(allocator, &SLOT_RECORDS);
+    defer allocator.free(document);
+    var tracker: support.PeakAllocator = .{ .child = allocator };
+    var input = std.Io.Reader.fixed(document);
+    var reader = try mzml.StreamReader.init(allocator, &input, .{});
+    defer reader.deinit();
+    var output = mzml.DecodedArrays.init(tracker.allocator(), .{ .record_array_bytes = SLOT_LIMIT });
+    defer output.deinit();
+    for (SLOT_RECORDS) |arrays| {
+        _ = (try reader.nextDecodedRecord(&output)).?;
+        try std.testing.expectEqual(arrays.len, output.len());
+        try std.testing.expect(tracker.held <= SLOT_LIMIT + SLOT_FIXED);
+    }
+}
+
+test "[regression] - [mzML decoded arrays]: keeps peak heap within record_array_bytes plus fixed state when the allocator cannot remap" {
+    const allocator = std.testing.allocator;
+    const document = try zeroArrays(allocator, &SLOT_RECORDS);
+    defer allocator.free(document);
+    // PeakAllocator never resizes or remaps, so every change of size allocates anew.
+    var tracker: support.PeakAllocator = .{ .child = allocator };
+    var input = std.Io.Reader.fixed(document);
+    var reader = try mzml.StreamReader.init(allocator, &input, .{});
+    defer reader.deinit();
+    var output = mzml.DecodedArrays.init(tracker.allocator(), .{ .record_array_bytes = SLOT_LIMIT });
+    defer output.deinit();
+    while (try reader.nextDecodedRecord(&output)) |_| {}
+    try std.testing.expect(tracker.peak <= SLOT_LIMIT + SLOT_FIXED);
+}
+
+test "[edge] - [mzML decoded arrays]: counts whole words against record_array_bytes" {
+    const int32 = "<binaryDataArray encodedLength='8' arrayLength='1'><cvParam cvRef='MS' accession='MS:1000519' name='32-bit integer'/>" ++
+        "<cvParam cvRef='MS' accession='MS:1000576' name='no compression'/><binary>AAAAAA==</binary></binaryDataArray>";
+    // Two 4-byte arrays take two 8-byte words and fit 16 bytes; three take 24.
+    const document = support.HEADER ++ "<spectrumList count='2' defaultDataProcessingRef='dp'>" ++
+        "<spectrum id='s0' index='0' defaultArrayLength='1'><binaryDataArrayList count='2'>" ++ int32 ++ int32 ++ "</binaryDataArrayList></spectrum>" ++
+        "<spectrum id='s1' index='1' defaultArrayLength='1'><binaryDataArrayList count='3'>" ++ int32 ++ int32 ++ int32 ++ "</binaryDataArrayList></spectrum>" ++
+        "</spectrumList></run></mzML>";
+    var input = std.Io.Reader.fixed(document);
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    var output = mzml.DecodedArrays.init(std.testing.allocator, .{ .record_array_bytes = 16 });
+    defer output.deinit();
+    _ = (try reader.nextDecodedRecord(&output)).?;
+    try std.testing.expectEqual(@as(usize, 2), output.len());
+    try std.testing.expectError(error.LimitExceeded, reader.nextDecodedRecord(&output));
+    const report = reader.diagnostic().?;
+    try std.testing.expectEqual(.record_array_bytes, report.detail.limit.name);
+    try std.testing.expectEqual(@as(u64, 16), report.detail.limit.maximum);
+    try std.testing.expectEqual(@as(u64, 24), report.detail.limit.needed.?);
+    try std.testing.expectEqual(@as(usize, 2), report.array_position.?);
+    try std.testing.expectEqual(@as(usize, 0), output.len());
+}
+
+test "[failure] - [mzML decoded arrays]: publishes no values when an allocation fails after a slot is freed" {
+    const allocator = std.testing.allocator;
+    const document = try zeroArrays(allocator, &.{ &.{16}, &.{4080} });
+    defer allocator.free(document);
+    var failing: std.testing.FailingAllocator = .init(allocator, .{});
+    var input = std.Io.Reader.fixed(document);
+    var reader = try mzml.StreamReader.init(allocator, &input, .{});
+    defer reader.deinit();
+    var output = mzml.DecodedArrays.init(failing.allocator(), .{});
+    defer output.deinit();
+    _ = (try reader.nextDecodedRecord(&output)).?;
+    // The second record's array is larger, so its slot is freed and allocated again: fail that.
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, reader.nextDecodedRecord(&output));
+    try std.testing.expectEqual(@as(usize, 0), output.len());
+    try std.testing.expectEqual(null, output.get(0));
 }
 
 test "[failure] - [mzML diagnostics]: names selected array attributes, limits, and encoding origins" {

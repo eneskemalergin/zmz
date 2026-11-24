@@ -46,7 +46,7 @@ What the configurable limits count:
 - **`header_bytes`, `record_bytes`**: bytes of stored strings and nodes for the header, and for one record. Allocator bookkeeping and reused scratch space are not counted.
 - **`binary_text_bytes`**: the Base64 text of one array, also when it is decoded as it streams and never stored.
 - **`nodes`, `list_entries`**: elements stored for one header or record, and the children, parameters, or content runs of any one element.
-- **`array_bytes`, `record_array_bytes`**: decoded bytes of one array, and of all arrays of one record together.
+- **`array_bytes`, `record_array_bytes`**: decoded bytes of one array, and of all arrays of one record together, each array counted in whole 8-byte words. `record_array_bytes` also bounds all the array storage a `DecodedArrays` keeps between records. Arrays are sized from their declared lengths before their payloads are read, so a small compressed payload can claim the whole limit; lower it for untrusted files.
 - **`records`, `index_bytes`**: entries and ID storage in an index.
 - **`record_span_bytes`**: the size of one record's XML that a lookup reads.
 - **`tail_bytes`**: how far from the end of the file to look for the embedded index's offset.
