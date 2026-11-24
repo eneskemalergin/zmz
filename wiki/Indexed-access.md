@@ -78,7 +78,7 @@ The SHA-1 `fileChecksum` is read but not verified, because verifying it means re
 
 ## Memory
 
-IDs that are fixed text around an integer, like `controllerType=0 controllerNumber=1 scan=48213`, are stored as a shared pattern plus the number: about 35 bytes a record. Other IDs cost about their length more. With such IDs, four million spectra fit in about 140 MB. `options.records` (4,000,000 by default) and `options.index_bytes` (256 MiB) cap both.
+IDs that are fixed text around an integer, like `controllerType=0 controllerNumber=1 scan=48213`, are stored as a shared pattern plus the number: about 34 bytes a record. Other IDs cost about their length more. With such IDs, four million spectra fit in about 140 MB. `options.records` (4,000,000 by default) and `options.index_bytes` (256 MiB) cap both.
 
 The header is copied once at opening and lives until `deinit` (`index.header()`). With `.open_embedded`, its observed list counts stay zero, since no records were read; `entryCount()` has the numbers.
 

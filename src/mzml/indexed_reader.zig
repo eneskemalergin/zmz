@@ -28,7 +28,7 @@ pub const Policy = enum { rebuild, open_embedded };
 /// Bounds index storage and trailer parsing separately from header and record storage.
 pub const Options = struct {
     policy: Policy = .open_embedded,
-    /// Each kind's IDs are kept compactly: an index holds about 35 bytes a record for IDs that are
+    /// Each kind's IDs are kept compactly: an index holds about 34 bytes a record for IDs that are
     /// fixed text around integers, and about the ID's length more for others.
     records: usize = 4_000_000,
     index_bytes: usize = 256 * 1024 * 1024,

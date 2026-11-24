@@ -28,7 +28,7 @@ pub const Limits = struct { nodes: usize = 100_000, text_bytes: usize = 256 * 10
 
 /// Indexed output: bounds on retained index entries and on the bytes of their IDs (including
 /// historical native/spot IDs, counted as given), and the indexedmzML element's attributes. The
-/// index keeps about 25 bytes a record for IDs that are fixed text around integers, and about the
+/// index keeps about 26 bytes a record for IDs that are fixed text around integers, and about the
 /// ID's length more for others. Both bounds default to their largest values, since the index holds
 /// the caller's own records.
 pub const IndexOptions = struct {
