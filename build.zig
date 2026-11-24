@@ -30,20 +30,27 @@ pub fn build(b: *std.Build) void {
     // run in Debug; other modes run the library suites, whose generated code is what differs.
     const tool_tests = optimize == .Debug;
     const empty_run = b.path("tests/data/gates/empty_run.mzML");
-    const library_tests_module = b.createModule(.{
-        .root_source_file = b.path("tests/library.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-    });
-    library_tests_module.addImport("zmz", zmz);
     // build.zig.zon's version on its own, for the test that `zmz.version` matches it.
     const declared_version = b.addOptions();
     declared_version.addOption([]const u8, "text", @import("build.zig.zon").version);
-    library_tests_module.addOptions("declared_version", declared_version);
-    library_tests_module.addAnonymousImport("empty_run", .{ .root_source_file = empty_run });
-    const library_tests = b.addTest(.{ .filters = test_filters, .root_module = library_tests_module });
-    test_step.dependOn(&b.addRunArtifact(library_tests).step);
+    // The library suites in groups of similar run time, one executable each, so the build runs
+    // them in parallel; a test runner runs one executable's tests one after another.
+    for ([_][]const u8{ "indexing", "reading", "writing", "building" }) |group| {
+        const library_tests_module = b.createModule(.{
+            .root_source_file = b.path("tests/library.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+        });
+        library_tests_module.addImport("zmz", zmz);
+        library_tests_module.addOptions("declared_version", declared_version);
+        library_tests_module.addAnonymousImport("empty_run", .{ .root_source_file = empty_run });
+        const suite_group = b.addOptions();
+        suite_group.addOption([]const u8, "name", group);
+        library_tests_module.addOptions("suite_group", suite_group);
+        const library_tests = b.addTest(.{ .name = b.fmt("library-{s}", .{group}), .filters = test_filters, .root_module = library_tests_module });
+        test_step.dependOn(&b.addRunArtifact(library_tests).step);
+    }
 
     const package_tests_module = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
