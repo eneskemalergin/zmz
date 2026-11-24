@@ -451,6 +451,40 @@ test "[property] - [mzML events]: skipping whitespace text drops exactly the bla
     }
 }
 
+test "[failure] - [mzML events]: an input reader cannot reenter the stream it feeds" {
+    const Reentrant = struct {
+        interface: std.Io.Reader,
+        rest: []const u8,
+        target: ?*mzml.Events = null,
+        refused: usize = 0,
+
+        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+            if (self.target) |target| {
+                if (target.next()) |_| {} else |err| {
+                    if (err == error.InvalidState) self.refused += 1;
+                }
+            }
+            if (self.rest.len == 0) return error.EndOfStream;
+            const length = limit.minInt(@min(self.rest.len, 7));
+            try w.writeAll(self.rest[0..length]);
+            self.rest = self.rest[length..];
+            return length;
+        }
+    };
+    var buffer: [64]u8 = undefined;
+    var input: Reentrant = .{ .interface = .{ .vtable = &.{ .stream = Reentrant.stream }, .buffer = &buffer, .seek = 0, .end = 0 }, .rest = support.DOCUMENT };
+    var events = try mzml.Events.init(std.testing.allocator, &input.interface, .{});
+    defer events.deinit();
+    input.target = &events;
+    var expected_input = std.Io.Reader.fixed(support.DOCUMENT);
+    var expected = try mzml.Events.init(std.testing.allocator, &expected_input, .{});
+    defer expected.deinit();
+    while (try expected.next()) |event| try std.testing.expectEqual(event.span, (try events.next()).?.span);
+    try std.testing.expectEqual(null, try events.next());
+    try std.testing.expect(input.refused != 0);
+}
+
 test "[failure] - [mzML events]: report limits with their maximum" {
     const cases = .{
         .{ "<root a='1' b='2' c='3'/>", mzml.Diagnostic.Limit.attributes, 2 },

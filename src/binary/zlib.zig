@@ -68,7 +68,8 @@ pub const Decompressor = struct {
     }
 
     /// Starts decoding a stream pulled from input, which stays borrowed until the stream ends
-    /// or fails. A failed read of input is `InvalidData` here; its owner keeps the cause.
+    /// or fails. A failed read of input is `InvalidData` here; its owner keeps the cause. Input
+    /// must not call this decompressor while it reads.
     pub fn startReader(self: *Decompressor, input: *std.Io.Reader) void {
         self.source = .stream;
         switch (self.state) {
@@ -78,7 +79,8 @@ pub const Decompressor = struct {
     }
 
     /// Returns up to limit next decoded bytes from the decompressor's own buffer, valid until the
-    /// next call, or null once the stream ended and was checked.
+    /// next call, or null once the stream ended and was checked. A zero limit returns an empty
+    /// slice.
     pub fn next(self: *Decompressor, limit: usize) Error!?[]const u8 {
         try self.check();
         const portable = switch (self.state) {
@@ -189,7 +191,8 @@ pub const Compressor = struct {
     }
 
     /// Starts one zlib stream into destination, which stays borrowed until `finishWriter`, and
-    /// returns the writer for its source. Write errors are destination's.
+    /// returns the writer for its source. Write errors are destination's. Destination must not
+    /// call this compressor while it writes.
     pub fn startWriter(self: *Compressor, destination: *std.Io.Writer) std.Io.Writer.Error!*std.Io.Writer {
         self.open = .none;
         try self.state.init(destination, .{ .preset = switch (self.preset) {
