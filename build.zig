@@ -18,6 +18,10 @@ pub fn build(b: *std.Build) void {
     // `zmz.version` comes from build.zig.zon, so the library and its package cannot disagree.
     const package_options = b.addOptions();
     package_options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    // The build cache stores generated option files by content, and Zig refuses one file in two
+    // modules, so a dependency whose options hold only the same version would collide with these
+    // in a consumer's build. The package name keeps this file zmz's own.
+    package_options.addOption([]const u8, "package", "zmz");
     const zmz = b.addModule("zmz", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
