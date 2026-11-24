@@ -14,11 +14,14 @@ const mzml = @import("zmz").mzml;
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len == 4 and std.mem.eql(u8, args[1], "run")) {
+    if ((args.len == 4 or args.len == 5) and std.mem.eql(u8, args[1], "run")) {
         const case = std.meta.stringToEnum(Operation, args[2]) orelse return usage(init.io);
+        const destination: ?[]const u8 = if (args.len == 5) args[4] else null;
+        if (destination != null and case != .encode_zlib and case != .encode_linear) return usage(init.io);
         var buffer: [256]u8 = undefined;
         var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-        try output.interface.print("{x:0>16}\n", .{try runCase(init.gpa, init.io, case, args[3])});
+        const checksum = if (destination) |out| try encodeToFile(init.gpa, init.io, case, args[3], out) else try runCase(init.gpa, init.io, case, args[3]);
+        try output.interface.print("{x:0>16}\n", .{checksum});
         try output.interface.flush();
         return;
     }
@@ -27,7 +30,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usage(io: std.Io) error{InvalidArguments}!void {
-    std.Io.File.stderr().writeStreamingAll(io, "usage: zmz-bench DIR\n       zmz-bench run CASE FILE.mzML\n") catch {};
+    std.Io.File.stderr().writeStreamingAll(io, "usage: zmz-bench DIR\n       zmz-bench run CASE FILE.mzML\n       zmz-bench run encode_zlib|encode_linear FILE.mzML OUT.mzML\n") catch {};
     return error.InvalidArguments;
 }
 
@@ -282,6 +285,15 @@ const Operation = enum {
     lookup,
     /// Copying every item to a discarding sink.
     copy,
+    /// Copying every item to an indexed, discarding sink.
+    copy_indexed,
+    /// Building the index by scanning every record, then reading each entry's ID.
+    rebuild,
+    /// Decoding every array and writing it again with zlib, as indexed mzML.
+    encode_zlib,
+    /// Decoding every array and writing m/z with Numpress Linear and the other floating-point
+    /// arrays with Numpress SLOF, as indexed mzML; integer arrays keep their encoding.
+    encode_linear,
     /// Generating the input again into a discarding sink: building and encoding.
     write,
 };
@@ -297,6 +309,10 @@ const CASES = [_]Case{
     .{ .operation = .full, .shape = .zlib },
     .{ .operation = .full, .shape = .numpress },
     .{ .operation = .lookup, .shape = .zlib },
+    .{ .operation = .rebuild, .shape = .zlib },
+    .{ .operation = .copy_indexed, .shape = .metadata },
+    .{ .operation = .encode_zlib, .shape = .centroid },
+    .{ .operation = .encode_linear, .shape = .centroid },
     .{ .operation = .write, .shape = .centroid },
     .{ .operation = .write, .shape = .zlib },
     .{ .operation = .write, .shape = .numpress },
@@ -327,7 +343,11 @@ fn runCase(allocator: std.mem.Allocator, io: std.Io, operation: Operation, path:
         .full => full(allocator, io, path),
         .events => events(allocator, io, path),
         .lookup => lookup(allocator, io, path),
-        .copy => copy(allocator, io, path),
+        .copy => copy(allocator, io, path, false),
+        .copy_indexed => copy(allocator, io, path, true),
+        .rebuild => rebuild(allocator, io, path),
+        .encode_zlib => encodeToSink(allocator, io, path, .zlib),
+        .encode_linear => encodeToSink(allocator, io, path, .linear),
         .write => write(allocator, path),
     };
 }
@@ -386,7 +406,7 @@ fn events(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
 }
 
 // Writing needs every record's Base64 text, so payloads are retained.
-fn copy(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
+fn copy(allocator: std.mem.Allocator, io: std.Io, path: []const u8, indexed: bool) !u64 {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var buffer: [64 * 1024]u8 = undefined;
@@ -395,7 +415,7 @@ fn copy(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
     defer reader.deinit();
     var output_buffer: [64 * 1024]u8 = undefined;
     var sink: std.Io.Writer.Hashing(std.hash.Wyhash) = .initHasher(.init(0), &output_buffer);
-    var writer = try mzml.Writer.init(allocator, &sink.writer, .{});
+    var writer = if (indexed) try mzml.Writer.initIndexed(allocator, &sink.writer, .{}, .{}) else try mzml.Writer.init(allocator, &sink.writer, .{});
     defer writer.deinit();
     try writer.writeHeader((try reader.readHeader()).*);
     while (try reader.nextItem()) |item| try writer.writeItem(item);
@@ -420,6 +440,143 @@ fn lookup(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
         checksum.decoded(&decoded);
     }
     return checksum.hash.final();
+}
+
+fn rebuild(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var index = try mzml.IndexedReader.build(allocator, .{ .file = .{ .handle = file, .io = io } }, .{ .policy = .rebuild });
+    defer index.deinit();
+    var checksum: Checksum = .{};
+    for (0..index.entryCount()) |position| {
+        const entry = index.entryAt(position).?;
+        checksum.bytes(entry.id);
+        checksum.number(entry.start);
+    }
+    return checksum.hash.final();
+}
+
+const Target = enum { zlib, linear };
+
+// Output encodings the header may need groups for: every primitive with zlib, or Numpress for
+// floating-point arrays and zlib for integers.
+fn targetEncodings(target: Target) []const mzml.model.Encoding {
+    return switch (target) {
+        .zlib => &.{
+            .{ .primitive = .float32, .pipeline = .zlib },
+            .{ .primitive = .float64, .pipeline = .zlib },
+            .{ .primitive = .int32, .pipeline = .zlib },
+            .{ .primitive = .int64, .pipeline = .zlib },
+        },
+        .linear => &.{
+            .{ .primitive = .float64, .pipeline = .linear },
+            .{ .primitive = .float64, .pipeline = .slof },
+        },
+    };
+}
+
+fn encodeOptionsFor(target: Target, role: ?mzml.model.ArrayRole, comptime T: type, values: []const T) !mzml.arrays.EncodeOptions {
+    if (target == .zlib or @typeInfo(T) != .float) return .{ .pipeline = .zlib };
+    return encodeOptions(if (role == .mz) .linear else .slof, T, values);
+}
+
+// Decodes every record and writes it again with each array encoded for `target`.
+fn encode(allocator: std.mem.Allocator, io: std.Io, path: []const u8, target: Target, writer: *mzml.Writer) !void {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var input = file.reader(io, &buffer);
+    var reader = try mzml.StreamReader.init(allocator, &input.interface, .{});
+    defer reader.deinit();
+    var header_builder = mzml.Builder.init(allocator, .{});
+    defer header_builder.deinit();
+    const reencoding = try header_builder.reencoding((try reader.readHeader()).*, targetEncodings(target));
+    try writer.writeHeader(reencoding.header);
+    var decoded = mzml.DecodedArrays.init(allocator, .{});
+    defer decoded.deinit();
+    var builder = mzml.Builder.init(allocator, .{});
+    defer builder.deinit();
+    var encoder = mzml.arrays.Encoder.init(allocator, .fast);
+    defer encoder.deinit();
+    var nodes: std.ArrayList(mzml.model.Node) = .empty;
+    defer nodes.deinit(allocator);
+    var children: std.ArrayList(mzml.model.Node) = .empty;
+    defer children.deinit(allocator);
+    var payloads: std.ArrayList(mzml.Writer.ArrayPayload) = .empty;
+    defer payloads.deinit(allocator);
+    while (try reader.nextDecodedItem(&decoded)) |item| {
+        const record = switch (item) {
+            .record => |record| record,
+            else => {
+                try writer.writeItem(item);
+                continue;
+            },
+        };
+        builder.reset();
+        encoder.reset();
+        const source_arrays = if (record.node.child(.binary_data_array_list)) |list| list.children else &.{};
+        try nodes.resize(allocator, source_arrays.len);
+        try payloads.resize(allocator, source_arrays.len);
+        for (source_arrays, nodes.items, payloads.items, 0..) |array, *node, *payload, i| {
+            const values = decoded.get(i).?;
+            const prepared = switch (values.values) {
+                inline else => |typed| prepared: {
+                    const T = @typeInfo(@TypeOf(typed)).pointer.child;
+                    break :prepared try reencoding.prepareArray(&builder, T, typed, array, try encodeOptionsFor(target, values.role, T, typed), &encoder);
+                },
+            };
+            node.* = prepared.array.node;
+            payload.* = prepared.payload;
+        }
+        try children.resize(allocator, record.node.children.len);
+        @memcpy(children.items, record.node.children);
+        for (children.items) |*child| if (child.kind == .binary_data_array_list) {
+            child.children = nodes.items;
+        };
+        var node = record.node;
+        node.children = children.items;
+        try writer.writeRecordWithArrays(node, payloads.items);
+    }
+    try writer.finish();
+}
+
+fn encodeToSink(allocator: std.mem.Allocator, io: std.Io, path: []const u8, target: Target) !u64 {
+    var buffer: [64 * 1024]u8 = undefined;
+    var sink: std.Io.Writer.Hashing(std.hash.Wyhash) = .initHasher(.init(0), &buffer);
+    var writer = try mzml.Writer.initIndexed(allocator, &sink.writer, .{}, .{});
+    defer writer.deinit();
+    try encode(allocator, io, path, target, &writer);
+    try sink.writer.flush();
+    return sink.hasher.final();
+}
+
+// Writes the re-encoded file, for inputs other cases then read; returns the checksum of its bytes.
+fn encodeToFile(allocator: std.mem.Allocator, io: std.Io, case: Operation, path: []const u8, out: []const u8) !u64 {
+    const dir = std.Io.Dir.cwd();
+    {
+        const destination = try dir.createFile(io, out, .{ .exclusive = true, .read = true });
+        defer destination.close(io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var output = destination.writer(io, &buffer);
+        var writer = try mzml.Writer.initFile(allocator, &output, .{}, .{});
+        defer writer.deinit();
+        try encode(allocator, io, path, if (case == .encode_zlib) .zlib else .linear, &writer);
+        try output.interface.flush();
+    }
+    const file = try dir.openFile(io, out, .{});
+    defer file.close(io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var input = file.reader(io, &buffer);
+    var hasher: std.hash.Wyhash = .init(0);
+    while (true) {
+        const chunk = input.interface.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+        hasher.update(chunk);
+        input.interface.toss(chunk.len);
+    }
+    return hasher.final();
 }
 
 // Generates the input that `path` names again, into a hashing sink instead of a file.
@@ -678,4 +835,86 @@ test "[regression] - [zmz-bench]: the meta case reads files that hold chromatogr
     expected.number(@as(i32, 2));
     expected.bytes("tic");
     try std.testing.expectEqual(expected.hash.final(), try meta(std.testing.allocator, std.testing.io, path));
+}
+
+test "[integration] - [zmz-bench]: the index, copying, and encoding cases read back what they wrote" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var plan = planOf(.zlib, .small);
+    plan.spectra = 12;
+    plan.points = 300;
+    var source: std.Io.Writer.Allocating = .init(allocator);
+    defer source.deinit();
+    {
+        var writer = try mzml.Writer.initIndexed(allocator, &source.writer, .{}, .{});
+        defer writer.deinit();
+        try generate(allocator, &writer, plan, 7);
+    }
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(io, .{ .sub_path = "in.mzML", .data = source.written() });
+    const in_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/in.mzML", .{dir.sub_path});
+    defer allocator.free(in_path);
+
+    // Every case repeats its checksum.
+    for ([_]Operation{ .copy_indexed, .rebuild, .encode_zlib, .encode_linear }) |operation|
+        try std.testing.expectEqual(try runCase(allocator, io, operation, in_path), try runCase(allocator, io, operation, in_path));
+
+    var expected: Checksum = .{};
+    {
+        var index = try mzml.IndexedReader.build(allocator, .{ .bytes = source.written() }, .{ .policy = .rebuild });
+        defer index.deinit();
+        try std.testing.expectEqual(plan.spectra, index.entryCount());
+        for (0..index.entryCount()) |position| {
+            const entry = index.entryAt(position).?;
+            expected.bytes(entry.id);
+            expected.number(entry.start);
+        }
+    }
+    try std.testing.expectEqual(expected.hash.final(), try runCase(allocator, io, .rebuild, in_path));
+
+    for ([_]Operation{ .encode_zlib, .encode_linear }) |operation| {
+        const out_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/{t}.mzML", .{ dir.sub_path, operation });
+        defer allocator.free(out_path);
+        _ = try encodeToFile(allocator, io, operation, in_path, out_path);
+        const written = try std.Io.Dir.cwd().readFileAlloc(io, out_path, allocator, .limited(64 << 20));
+        defer allocator.free(written);
+        var index = try mzml.IndexedReader.build(allocator, .{ .bytes = written }, .{});
+        defer index.deinit();
+        try std.testing.expectEqual(plan.spectra, index.entryCount());
+
+        var original_input = std.Io.Reader.fixed(source.written());
+        var original = try mzml.StreamReader.init(allocator, &original_input, .{});
+        defer original.deinit();
+        _ = try original.readHeader();
+        var original_arrays = mzml.DecodedArrays.init(allocator, .{});
+        defer original_arrays.deinit();
+        var copy_input = std.Io.Reader.fixed(written);
+        var copied = try mzml.StreamReader.init(allocator, &copy_input, .{});
+        defer copied.deinit();
+        _ = try copied.readHeader();
+        var copied_arrays = mzml.DecodedArrays.init(allocator, .{});
+        defer copied_arrays.deinit();
+        var records: usize = 0;
+        while (try original.nextDecodedRecord(&original_arrays)) |record| : (records += 1) {
+            const copy_record = (try copied.nextDecodedRecord(&copied_arrays)).?;
+            try std.testing.expectEqualStrings(record.id, copy_record.id);
+            try std.testing.expectEqual(original_arrays.len(), copied_arrays.len());
+            const mz = original_arrays.get(0).?.values.float64;
+            const intensity = original_arrays.get(1).?.values.float32;
+            if (operation == .encode_zlib) {
+                try std.testing.expectEqual(mzml.arrays.Pipeline.zlib, copied_arrays.get(0).?.encoding.pipeline);
+                try std.testing.expectEqualSlices(f64, mz, copied_arrays.get(0).?.values.float64);
+                try std.testing.expectEqualSlices(f32, intensity, copied_arrays.get(1).?.values.float32);
+            } else {
+                try std.testing.expectEqual(mzml.arrays.Pipeline.linear, copied_arrays.get(0).?.encoding.pipeline);
+                try std.testing.expectEqual(mzml.arrays.Pipeline.slof, copied_arrays.get(1).?.encoding.pipeline);
+                for (mz, copied_arrays.get(0).?.values.float64) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-6);
+                // SLOF keeps log(x + 1) to a fixed step, so its error is relative to x + 1.
+                for (intensity, copied_arrays.get(1).?.values.float64) |want, got| try std.testing.expectApproxEqAbs(@as(f64, want), got, (@as(f64, want) + 1) * 1e-3);
+            }
+        }
+        try std.testing.expectEqual(plan.spectra, records);
+        try std.testing.expectEqual(null, try copied.nextDecodedRecord(&copied_arrays));
+    }
 }
