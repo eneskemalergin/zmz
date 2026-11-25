@@ -175,6 +175,15 @@ pub const Cursor = struct {
     namespace_scope: u64 = 0,
     // Requested text still leaves out whitespace-only runs, through the readers' buffered skip.
     skip_whitespace_text: bool = false,
+    // Text may come as pieces of a logical chunk, each the buffered rest of the input, so a chunk
+    // that crosses a refill is not copied. For a reader that only counts the text; never set
+    // with skip_whitespace_text, which judges whole chunks.
+    text_pieces: bool = false,
+    // The last text event was a piece whose logical chunk continues in the next event; set by
+    // every text event, stale after other events.
+    text_continues: bool = false,
+    // Bytes of the open logical chunk handed out in earlier pieces.
+    chunk_used: usize = 0,
     failure: ?Error = null,
     limit_failure: ?enum { depth, attributes, attribute_bytes, nodes, declaration_bytes } = null,
     // The rule broken by the input when failure is InvalidXml.
@@ -392,6 +401,8 @@ pub const Cursor = struct {
         self.in_cdata = false;
         self.cdata_brackets = 0;
         self.normal_text_brackets = 0;
+        self.text_continues = false;
+        self.chunk_used = 0;
         self.mzml_namespace = NAMESPACE;
         self.scopeChanged();
         self.pending_empty = false;
@@ -496,6 +507,15 @@ pub const Cursor = struct {
         }
 
         if (self.pending_empty) return try self.syntheticEnd();
+        if (self.chunk_used != 0) {
+            // Markup or the input's end closes a chunk left open by a piece, with an empty event.
+            // The byte peek keeps the buffered bytes on the direct scan.
+            const closes = if (try self.source.peekSingleByte()) |bytes| bytes[0] == '<' else (self.source.peekCodepoint() catch |err| switch (err) {
+                error.EndOfStream => return self.endTextChunk(),
+                else => |other| return other,
+            }).value == '<';
+            if (closes) return self.endTextChunk();
+        }
 
         while (true) {
             if (self.in_cdata) {
@@ -634,7 +654,7 @@ pub const Cursor = struct {
     fn appendTextCodepoint(self: *Cursor, value: u21) AdvanceError!void {
         var encoded: [4]u8 = undefined;
         const bytes = encodeChar(value, &encoded) orelse return self.malformed(.invalid_character);
-        std.debug.assert(bytes.len <= TEXT_CHUNK_BYTES - self.text_bytes.items.len);
+        std.debug.assert(bytes.len <= self.textRoom());
         try self.text_bytes.appendSlice(self.allocator, bytes);
     }
 
@@ -1155,28 +1175,44 @@ pub const Cursor = struct {
         };
     }
 
+    // Room left in the open logical text chunk.
+    fn textRoom(self: *const Cursor) usize {
+        return TEXT_CHUNK_BYTES - self.chunk_used - self.text_bytes.items.len;
+    }
+
+    fn endTextChunk(self: *Cursor) Event {
+        const offset = self.source.currentOffset();
+        self.chunk_used = 0;
+        self.text_continues = false;
+        return .{ .span = .{ .start = offset, .end = offset }, .data = .{ .text = .{ .bytes = "" } } };
+    }
+
     // Null when markup or the end of input comes before any text.
     fn readScalarText(self: *Cursor) ParserError!?Event {
         const start = self.source.currentOffset();
-        while (self.text_bytes.items.len < TEXT_CHUNK_BYTES) {
+        while (self.textRoom() != 0) {
             if (self.normal_text_brackets == 0) {
                 if (try self.source.peekSingleByte()) |bytes| {
-                    const room = TEXT_CHUNK_BYTES - self.text_bytes.items.len;
+                    const room = self.textRoom();
                     var length = ordinaryTextRun(bytes, room);
                     // Line feeds and tabs stay as they are in text, so a run continues past them.
                     while (length < @min(bytes.len, room) and (bytes[length] == '\n' or bytes[length] == '\t'))
                         length += 1 + ordinaryTextRun(bytes[length + 1 ..], room - length - 1);
                     if (length != 0) {
                         // A whole event already buffered, ending at markup or the chunk size, is
-                        // returned in place: its bytes stay in the reader until the next event.
-                        if (self.text_bytes.items.len == 0 and
-                            (length == TEXT_CHUNK_BYTES or (length < bytes.len and bytes[length] == '<')))
-                        {
-                            self.source.borrowed_len = length;
-                            return .{
-                                .span = .{ .start = start, .end = start + length },
-                                .data = .{ .text = .{ .bytes = bytes[0..length] } },
-                            };
+                        // returned in place: its bytes stay in the reader until the next event. So
+                        // is a piece that runs to the end of the buffer, when pieces are wanted.
+                        if (self.text_bytes.items.len == 0) {
+                            const ends = length == room or (length < bytes.len and bytes[length] == '<');
+                            if (ends or (self.text_pieces and length == bytes.len)) {
+                                self.source.borrowed_len = length;
+                                self.text_continues = !ends;
+                                self.chunk_used = if (ends) 0 else self.chunk_used + length;
+                                return .{
+                                    .span = .{ .start = start, .end = start + length },
+                                    .data = .{ .text = .{ .bytes = bytes[0..length] } },
+                                };
+                            }
                         }
                         // Keep logical text chunks unchanged across input refills.
                         try self.text_bytes.appendSlice(self.allocator, bytes[0..length]);
@@ -1199,14 +1235,14 @@ pub const Cursor = struct {
             };
             if (value.value == '<') break;
             if (value.value == '&') {
-                if (self.text_bytes.items.len != 0) break;
+                if (self.text_bytes.items.len != 0 or self.chunk_used != 0) break;
                 _ = try self.requiredCodepoint();
                 try self.appendTextCodepoint(try self.readEntity());
                 self.normal_text_brackets = 0;
                 continue;
             }
             const encoded_len = std.unicode.utf8CodepointSequenceLength(value.value) catch return self.malformed(.invalid_character);
-            if (encoded_len > TEXT_CHUNK_BYTES - self.text_bytes.items.len) break;
+            if (encoded_len > self.textRoom()) break;
             _ = try self.requiredCodepoint();
             if (value.value == ']') {
                 if (self.normal_text_brackets < 2) self.normal_text_brackets += 1;
@@ -1222,7 +1258,12 @@ pub const Cursor = struct {
                 try self.appendTextCodepoint(value.value);
             }
         }
-        if (self.text_bytes.items.len == 0) return null;
+        if (self.text_bytes.items.len == 0) {
+            if (self.chunk_used != 0) return self.endTextChunk();
+            return null;
+        }
+        self.chunk_used = 0;
+        self.text_continues = false;
         return .{
             .span = .{ .start = start, .end = self.source.currentOffset() },
             .data = .{ .text = .{ .bytes = self.text_bytes.items } },
@@ -1280,6 +1321,7 @@ pub const Cursor = struct {
             }
         }
         if (self.text_bytes.items.len == 0) return null;
+        self.text_continues = false;
         return .{
             .span = .{ .start = start, .end = self.source.currentOffset() },
             .data = .{ .text = .{ .bytes = self.text_bytes.items } },

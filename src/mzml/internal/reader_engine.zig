@@ -103,6 +103,8 @@ scope_declarations: struct {
     attributes: []const model.Attribute = &.{},
 } = .{},
 record_default_length: ?usize = null,
+// The current binaryDataArray's encodedLength, a size hint for its retained text.
+encoded_length: ?usize = null,
 // A call is in progress. Caller code runs inside it (selection callbacks, the input reader,
 // the allocator); reentering would reset storage the parse still uses.
 active: bool = false,
@@ -705,10 +707,17 @@ fn startNodeFor(self: *Engine, storage: *Storage, kind_value: model.Kind, compti
     };
 }
 
+// The most retained binary text reserved from its declared encodedLength before the first
+// fragment arrives; longer text grows as it is appended. It covers the largest arrays of common
+// instrument files, while a declaration that lies cannot make a record reserve more.
+const RESERVE_BYTES = 2 * 1024 * 1024;
+
 // An element's text events, one logical fragment per next(). DecodedArrays pulls binary text
 // through it, so a payload decodes as it is read. Each fragment is checked against the text
 // limit before it is handed out and retained only on the following call, after its consumer
-// has decoded it, so errors keep the order of decoding each fragment as it arrives.
+// has decoded it, so errors keep the order of decoding each fragment as it arrives. Skipped
+// text may come in pieces of a fragment; the size is checked where each fragment ends, so the
+// verdict and the size reported are the same as for whole fragments.
 const TextSource = struct {
     reader: *Engine,
     storage: *Storage,
@@ -743,7 +752,8 @@ const TextSource = struct {
         const bytes = event.data.text.bytes;
         self.size = std.math.add(usize, self.size, bytes.len) catch return error.LimitExceeded;
         const maximum = reader.options.limits.binary_text_bytes;
-        if (self.size > maximum) return try reader.limitError(.array, .binary_text_bytes, maximum, self.size);
+        if (self.size > maximum and !reader.cursor.text_continues)
+            return try reader.limitError(.array, .binary_text_bytes, maximum, self.size);
         self.pending = bytes;
         return bytes;
     }
@@ -759,6 +769,11 @@ fn parseNodeFor(
 ) Error!model.Node {
     if (depth > schema.MAX_DEPTH) return try self.limitError(.metadata, .depth, schema.MAX_DEPTH, depth);
     const kind_value = try self.kind();
+    if (kind_value == .binary_data_array) {
+        // A hint only: an absent or invalid value gives none, and is never an error here.
+        const declared = if (payload == .retain) self.cursor.current.?.data.start_element.attribute(null, "encodedLength") else null;
+        self.encoded_length = if (declared) |attribute| cv.parseInteger(usize, attribute.value) catch null else null;
+    }
     const array_position = storage.arrays;
     var node: model.Node = .{ .kind = kind_value };
     errdefer |err| if (kind_value == .binary_data_array and storage == &self.record_store) {
@@ -775,14 +790,28 @@ fn parseNodeFor(
         }
     }
     const has_text = kind_value == .binary or kind_value == .offset or kind_value == .index_list_offset or kind_value == .file_checksum;
+    const retain_text = payload == .retain or kind_value != .binary;
+    // Skipped binary text is only counted, so it may come in pieces.
+    if (has_text) self.cursor.text_pieces = !retain_text and !self.decode_binary;
+    errdefer self.cursor.text_pieces = false;
     try self.cursor.advance(has_text);
     if (has_text) {
-        var source: TextSource = .{ .reader = self, .storage = storage, .retain = payload == .retain or kind_value != .binary };
+        var source: TextSource = .{ .reader = self, .storage = storage, .retain = retain_text };
+        if (kind_value == .binary) {
+            const hint = self.encoded_length;
+            self.encoded_length = null;
+            // Reserved once, from a declaration that is never trusted for more than RESERVE_BYTES.
+            if (retain_text) if (hint) |declared| try source.text.ensureTotalCapacityPrecise(
+                storage.arena.allocator(),
+                @min(declared, self.options.limits.binary_text_bytes, storage.limit -| storage.used, RESERVE_BYTES),
+            );
+        }
         if (kind_value == .binary and self.decode_binary) {
             try self.decoded_arrays.?.decodeText(&source);
         } else {
             while (try source.next()) |_| {}
         }
+        self.cursor.text_pieces = false;
         if (source.retain) {
             storage.used += source.text.items.len;
             node.text = source.text.items;

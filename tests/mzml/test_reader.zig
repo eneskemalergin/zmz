@@ -2769,6 +2769,195 @@ test "[failure] - [mzML reader]: releases partial allocations and enforces reten
     }));
 }
 
+// One spectrum whose only array is `binary` as uncompressed 64-bit floats, with `attribute`
+// written into the binaryDataArray start tag.
+fn arrayTextDocument(allocator: std.mem.Allocator, binary: []const u8, attribute: []const u8, length: usize) ![]u8 {
+    return std.fmt.allocPrint(allocator, support.HEADER ++
+        "<spectrumList count='1' defaultDataProcessingRef='dp'><spectrum id='x' index='0' defaultArrayLength='{d}'>" ++
+        "<binaryDataArrayList count='1'><binaryDataArray{s}>" ++
+        "<cvParam cvRef='MS' accession='MS:1000523' name='64-bit float'/>" ++
+        "<cvParam cvRef='MS' accession='MS:1000576' name='no compression'/><binary>{s}</binary>" ++
+        "</binaryDataArray></binaryDataArrayList></spectrum></spectrumList></run></mzML>", .{ length, attribute, binary });
+}
+
+const TextPath = enum { retain, skip, decode };
+
+// The first record's verdict, and a hash of the retained text or decoded values.
+const TextOutcome = struct {
+    err: ?anyerror = null,
+    limit: ?mzml.Diagnostic.Limit = null,
+    needed: ?u64 = null,
+    hash: u64 = 0,
+};
+
+// Reads the first record through a reader buffer of `buffer_len` bytes, or the whole source in
+// one buffer when null.
+fn readArrayText(source: []const u8, buffer_len: ?usize, path: TextPath, limits: mzml.StreamReader.Limits) !TextOutcome {
+    const storage = try std.testing.allocator.alloc(u8, buffer_len orelse 1);
+    defer std.testing.allocator.free(storage);
+    var whole = std.Io.Reader.fixed(source);
+    var split: std.testing.Reader = .init(storage, &.{.{ .buffer = source }});
+    return readArrayTextFrom(if (buffer_len == null) &whole else &split.interface, path, limits);
+}
+
+fn readArrayTextFrom(input: *std.Io.Reader, path: TextPath, limits: mzml.StreamReader.Limits) !TextOutcome {
+    const allocator = std.testing.allocator;
+    var reader = try mzml.StreamReader.init(allocator, input, .{
+        .limits = limits,
+        .payload = if (path == .skip) .skip else .retain,
+    });
+    defer reader.deinit();
+    var output = mzml.DecodedArrays.init(allocator, .{});
+    defer output.deinit();
+    const record = (if (path == .decode) reader.nextDecodedRecord(&output) else reader.nextRecord()) catch |err| {
+        const report = reader.diagnostic().?;
+        return .{
+            .err = err,
+            .limit = if (report.detail == .limit) report.detail.limit.name else null,
+            .needed = if (report.detail == .limit) report.detail.limit.needed else null,
+        };
+    };
+    const text = record.?.binaryArrays()[0].child(.binary).?.text;
+    return .{ .hash = switch (path) {
+        .retain => std.hash.Wyhash.hash(0, text.?),
+        .skip => @intFromBool(text == null),
+        .decode => std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(output.get(0).?.values.float64)),
+    } };
+}
+
+// 70,016 Base64 characters of zeros: one full 64 KiB chunk, then a chunk of 4,480.
+const TEXT_LENGTH = 70_016;
+const TEXT_VALUES = TEXT_LENGTH / 4 * 3 / 8;
+const TEXT_BUFFERS = [_]?usize{ null, 1024, 4096, 64 * 1024 };
+
+test "[failure] - [mzML reader]: refuses an array past binary_text_bytes with the same error and needed at 1, 4, and 64 KiB reader buffers" {
+    const text = try std.testing.allocator.alloc(u8, TEXT_LENGTH);
+    defer std.testing.allocator.free(text);
+    @memset(text, 'A');
+    // Inside the chunk that crosses the limit, so the limit is found before the character.
+    text[66_000] = '!';
+    const source = try arrayTextDocument(std.testing.allocator, text, "", TEXT_VALUES);
+    defer std.testing.allocator.free(source);
+    for (std.enums.values(TextPath)) |path| for (TEXT_BUFFERS) |buffer_len| {
+        try std.testing.expectEqualDeep(TextOutcome{
+            .err = error.LimitExceeded,
+            .limit = .binary_text_bytes,
+            .needed = TEXT_LENGTH,
+        }, try readArrayText(source, buffer_len, path, .{ .binary_text_bytes = 68_000 }));
+    };
+}
+
+test "[edge] - [mzML reader]: accepts text of exactly binary_text_bytes and refuses one byte more" {
+    const text = try std.testing.allocator.alloc(u8, TEXT_LENGTH);
+    defer std.testing.allocator.free(text);
+    @memset(text, 'A');
+    const source = try arrayTextDocument(std.testing.allocator, text, "", TEXT_VALUES);
+    defer std.testing.allocator.free(source);
+    for (std.enums.values(TextPath)) |path| for (TEXT_BUFFERS) |buffer_len| {
+        const accepted = try readArrayText(source, buffer_len, path, .{ .binary_text_bytes = TEXT_LENGTH });
+        try std.testing.expectEqual(null, accepted.err);
+        try std.testing.expectEqualDeep(TextOutcome{
+            .err = error.LimitExceeded,
+            .limit = .binary_text_bytes,
+            .needed = TEXT_LENGTH,
+        }, try readArrayText(source, buffer_len, path, .{ .binary_text_bytes = TEXT_LENGTH - 1 }));
+    };
+}
+
+test "[property] - [mzML reader]: reports the same needed for a skipped text run at every reader buffer size" {
+    // Logical chunks end at an entity, a comment, a CDATA section, and the chunk size, with
+    // line ends and tabs between; the invalid variant ends with a bracket pair before '>'.
+    var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer text.deinit();
+    try text.writer.splatByteAll('A', 40_000);
+    try text.writer.writeAll("&#65;");
+    try text.writer.splatByteAll('A', 30_000);
+    try text.writer.writeAll("<!--c-->\r\n");
+    try text.writer.splatByteAll('A', 70_000);
+    try text.writer.writeAll("<![CDATA[AAAA]]>\tAAA\n");
+    try text.writer.splatByteAll('B', 100);
+    const valid_length = text.written().len;
+    try text.writer.writeAll("A]]>");
+    const limits = [_]usize{ 1, 39_999, 40_000, 40_001, 70_001, 100_000, 140_010, 140_030, 140_200 };
+    for ([_][]const u8{ text.written()[0..valid_length], text.written() }) |binary| {
+        const source = try arrayTextDocument(std.testing.allocator, binary, "", 0);
+        defer std.testing.allocator.free(source);
+        var refused: usize = 0;
+        for (limits) |limit| {
+            const expected = try readArrayText(source, null, .skip, .{ .binary_text_bytes = limit });
+            if (expected.limit != null) refused += 1;
+            for ([_]usize{ 7, 1000, 4096, 65_536, 70_001 }) |buffer_len|
+                try std.testing.expectEqualDeep(expected, try readArrayText(source, buffer_len, .skip, .{ .binary_text_bytes = limit }));
+        }
+        try std.testing.expect(refused >= 6);
+    }
+    // A short text read in two parts split at every offset, against every limit, so each kind
+    // of chunk end falls where the buffered input ends.
+    const short = "AAAA&#65;AAAA<!--c-->AAAA\r\nAA<![CDATA[AA]]>AAAA\tA";
+    const source = try arrayTextDocument(std.testing.allocator, short, "", 0);
+    defer std.testing.allocator.free(source);
+    const text_start = std.mem.indexOf(u8, source, "<binary>").?;
+    var buffer: [4096]u8 = undefined;
+    for (0..short.len + 1) |limit| {
+        const expected = try readArrayText(source, null, .skip, .{ .binary_text_bytes = limit });
+        for (text_start..text_start + "<binary>".len + short.len + 2) |cut| {
+            var input: std.testing.Reader = .init(&buffer, &.{ .{ .buffer = source[0..cut] }, .{ .buffer = source[cut..] } });
+            try std.testing.expectEqualDeep(expected, try readArrayTextFrom(&input.interface, .skip, .{ .binary_text_bytes = limit }));
+        }
+    }
+}
+
+test "[edge] - [mzML reader]: gives the same values and errors for encodedLength absent, 0, smaller, larger, and above binary_text_bytes" {
+    const text = try std.testing.allocator.alloc(u8, TEXT_LENGTH);
+    defer std.testing.allocator.free(text);
+    @memset(text, 'A');
+    const declarations = [_][]const u8{
+        "",
+        " encodedLength='0'",
+        " encodedLength='12'",
+        " encodedLength='90000'",
+        " encodedLength='1000000'",
+        " encodedLength='x'",
+        " encodedLength='-1'",
+        " encodedLength='99999999999999999999999'",
+    };
+    const cases = [_]mzml.StreamReader.Limits{
+        .{ .binary_text_bytes = 100_000 },
+        .{ .binary_text_bytes = TEXT_LENGTH - 1 },
+        .{ .record_bytes = 50_000 },
+    };
+    const default_limits: mzml.StreamReader.Limits = .{};
+    var expected: [cases.len][std.enums.values(TextPath).len]TextOutcome = undefined;
+    for (declarations, 0..) |declaration, d| {
+        const source = try arrayTextDocument(std.testing.allocator, text, declaration, TEXT_VALUES);
+        defer std.testing.allocator.free(source);
+        for (cases, 0..) |limits, c| for (std.enums.values(TextPath), 0..) |path, p| for (TEXT_BUFFERS) |buffer_len| {
+            const outcome = try readArrayText(source, buffer_len, path, limits);
+            // The record_bytes count includes the attribute itself, so it compares per declaration.
+            if (buffer_len == null and (d == 0 or limits.record_bytes != default_limits.record_bytes)) expected[c][p] = outcome;
+            try std.testing.expectEqualDeep(expected[c][p], outcome);
+        };
+    }
+    try std.testing.expectEqual(std.hash.Wyhash.hash(0, text), expected[0][@intFromEnum(TextPath.retain)].hash);
+    try std.testing.expectEqual(error.LimitExceeded, expected[2][@intFromEnum(TextPath.retain)].err.?);
+}
+
+test "[edge] - [mzML reader]: reserves no more than 2 MiB or the record's room for a declared encodedLength" {
+    var peaks: [2][2]usize = undefined;
+    for ([_][]const u8{ "", " encodedLength='1000000000000'" }, 0..) |declaration, d| {
+        const source = try arrayTextDocument(std.testing.allocator, "AAAAAAAAAAA=", declaration, 1);
+        defer std.testing.allocator.free(source);
+        for ([_]usize{ 256 * 1024 * 1024, 64 * 1024 }, 0..) |record_bytes, r| {
+            var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+            try support.readAll(tracker.allocator(), source, .{ .limits = .{ .record_bytes = record_bytes } });
+            peaks[d][r] = tracker.peak;
+        }
+    }
+    // The record arena sizes a new chunk at half again the request, plus its bookkeeping.
+    try std.testing.expect(peaks[1][0] <= peaks[0][0] + 2 * 1024 * 1024 * 3 / 2 + 4096);
+    try std.testing.expect(peaks[1][1] <= peaks[0][1] + 64 * 1024 * 3 / 2 + 4096);
+}
+
 test "[integration] - [mzML reader]: keeps declared and observed counts separate" {
     for ([_][]const u8{ "count='0'", "count='2'" }, [_]usize{ 0, 2 }) |replacement, declared| {
         const document = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "count='1'", replacement);
