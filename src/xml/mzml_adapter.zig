@@ -432,7 +432,7 @@ pub const Cursor = struct {
         self.current = null;
         const ended_before = self.document_ended;
         while (true) {
-            const maybe_event = self.nextEvent(!text or self.skip_whitespace_text) catch |err| {
+            const produced = self.nextEvent(!text or self.skip_whitespace_text) catch |err| {
                 self.offset = self.failedAt(err);
                 if (err == error.EndOfStream) self.xml_rule = .unexpected_end;
                 return switch (err) {
@@ -442,36 +442,38 @@ pub const Cursor = struct {
             };
             // The document's end leaves no event; advancing again past it is an error only for
             // the mzML root walk.
-            const event = maybe_event orelse {
+            if (!produced) {
+                self.current = null;
                 self.offset = self.source.currentOffset();
                 if (mzml_root and ended_before) return error.UnexpectedEnd;
                 return;
-            };
+            }
+            // The event stays in `current`; only rejected or skipped events clear it.
+            const event = &self.current.?;
             self.offset = event.span.start;
             switch (event.data) {
                 .start_element => |start| {
                     if (self.depth == 1 and optionalSliceEql(start.name.expanded.namespace_uri, NAMESPACE_1_0))
                         self.mzml_namespace = NAMESPACE_1_0;
                     if (mzml_root and self.depth == 1 and
-                        !optionalSliceEql(start.name.expanded.namespace_uri, self.mzml_namespace)) return error.WrongNamespace;
-                    self.current = event;
+                        !optionalSliceEql(start.name.expanded.namespace_uri, self.mzml_namespace))
+                    {
+                        self.current = null;
+                        return error.WrongNamespace;
+                    }
                     return;
                 },
-                .end_element => {
-                    self.current = event;
-                    return;
-                },
+                .end_element => return,
                 .text => |value| {
                     // Text outside the root element must be whitespace and is never returned.
                     if (text and self.depth != 0) {
-                        if (self.skip_whitespace_text and isXmlWhitespaceRun(value.bytes)) continue;
-                        self.current = event;
-                        return;
-                    }
-                    if (!isXmlWhitespaceRun(value.bytes)) {
+                        if (!self.skip_whitespace_text or !isXmlWhitespaceRun(value.bytes)) return;
+                    } else if (!isXmlWhitespaceRun(value.bytes)) {
+                        self.current = null;
                         self.xml_rule = .unexpected_text;
                         return error.InvalidXml;
                     }
+                    self.current = null;
                 },
             }
         }
@@ -501,28 +503,31 @@ pub const Cursor = struct {
         self.normal_text_brackets = 0;
     }
 
-    fn nextEvent(self: *Cursor, ignore_whitespace: bool) ParserError!?Event {
+    // Stores the next event in `current`, so it is not copied out through each caller; false when
+    // the document has ended.
+    fn nextEvent(self: *Cursor, ignore_whitespace: bool) ParserError!bool {
         try self.beginEvent();
-        if (self.document_ended) return null;
+        if (self.document_ended) return false;
         if (!self.document_started) {
             try self.prepareDocument();
             self.document_started = true;
         }
 
-        if (self.pending_empty) return try self.syntheticEnd();
+        if (self.pending_empty) return self.produce(try self.syntheticEnd());
         if (self.chunk_used != 0) {
             // Markup or the input's end closes a chunk left open by a piece, with an empty event.
             // The byte peek keeps the buffered bytes on the direct scan.
             const closes = if (try self.source.peekSingleByte()) |bytes| bytes[0] == '<' else (self.source.peekCodepoint() catch |err| switch (err) {
-                error.EndOfStream => return self.endTextChunk(),
+                error.EndOfStream => return self.produce(self.endTextChunk()),
                 else => |other| return other,
             }).value == '<';
-            if (closes) return self.endTextChunk();
+            if (closes) return self.produce(self.endTextChunk());
         }
 
         while (true) {
             if (self.in_cdata) {
-                if (try self.readCdataText()) |event| return event;
+                self.current = try self.readCdataText();
+                if (self.current != null) return true;
                 continue;
             }
             if (ignore_whitespace) self.skipBufferedWhitespace();
@@ -538,13 +543,14 @@ pub const Cursor = struct {
                         reader.toss(2);
                         try self.source.addPosition(2);
                         self.source.last_start = opening_start + 1;
-                        return try self.readEndElement(opening_start);
+                        return self.produce(try self.readEndElement(opening_start));
                     }
                     reader.toss(1);
                     try self.source.addPosition(1);
                     self.source.last_start = opening_start;
-                    if (try self.readBufferedStartElement(opening_start)) |event| return event;
-                    return try self.readStartElement(opening_start);
+                    self.current = try self.readBufferedStartElement(opening_start);
+                    if (self.current != null) return true;
+                    return self.produce(try self.readStartElement(opening_start));
                 }
                 // Buffered text needs no codepoint read before the text reader either.
                 buffered_text = bytes.len != 0 and bytes[0] != '<';
@@ -553,23 +559,25 @@ pub const Cursor = struct {
                 error.EndOfStream => {
                     if (self.root_seen and self.root_closed and self.depth == 0) {
                         self.document_ended = true;
-                        return null;
+                        return false;
                     }
                     return self.malformed(.unexpected_end);
                 },
                 else => |other| return other,
             }).value;
             if (buffered_text or first != '<') {
-                if (try self.readScalarText()) |event| return event;
+                self.current = try self.readScalarText();
+                if (self.current != null) return true;
                 continue;
             }
             self.normal_text_brackets = 0;
 
             const opening = try self.requiredCodepoint();
-            if (try self.readBufferedStartElement(opening.start)) |event| return event;
+            self.current = try self.readBufferedStartElement(opening.start);
+            if (self.current != null) return true;
             const marker = try self.requiredCodepoint();
             switch (marker.value) {
-                '/' => return try self.readEndElement(opening.start),
+                '/' => return self.produce(try self.readEndElement(opening.start)),
                 '?' => {
                     try self.readProcessingInstruction(false);
                     continue;
@@ -590,10 +598,15 @@ pub const Cursor = struct {
                 },
                 else => {
                     try self.source.unread(marker);
-                    return try self.readStartElement(opening.start);
+                    return self.produce(try self.readStartElement(opening.start));
                 },
             }
         }
+    }
+
+    fn produce(self: *Cursor, event: Event) bool {
+        self.current = event;
+        return true;
     }
 
     fn prepareDocument(self: *Cursor) ParserError!void {
@@ -782,13 +795,7 @@ pub const Cursor = struct {
                 name[length] = @intCast(value);
                 length += 1;
             }
-            const entities = [_]struct { []const u8, u21 }{
-                .{ "amp", '&' }, .{ "lt", '<' }, .{ "gt", '>' }, .{ "apos", '\'' }, .{ "quot", '"' },
-            };
-            for (entities) |entity| {
-                if (std.mem.eql(u8, name[0..length], entity[0])) return entity[1];
-            }
-            return self.malformedAt(.unknown_entity, start);
+            return namedEntity(name[0..length]) orelse self.malformedAt(.unknown_entity, start);
         }
 
         var value = (try self.requiredCodepoint()).value;
@@ -801,13 +808,10 @@ pub const Cursor = struct {
         var digits: usize = 0;
         while (value != ';') : (value = (try self.requiredCodepoint()).value) {
             if (value > 0x7F) return self.malformedAt(.invalid_character_reference, start);
-            const digit = digitValue(@intCast(value), base) orelse return self.malformedAt(.invalid_character_reference, start);
-            number = number * base + digit;
-            if (number > 0x10FFFF) return self.malformedAt(.invalid_character_reference, start);
+            number = referenceDigit(number, @intCast(value), base) orelse return self.malformedAt(.invalid_character_reference, start);
             digits += 1;
         }
-        if (digits == 0 or !isXmlChar(@intCast(number))) return self.malformedAt(.invalid_character_reference, start);
-        return @intCast(number);
+        return referenceValue(number, digits) orelse self.malformedAt(.invalid_character_reference, start);
     }
 
     fn bufferedName(self: *Cursor, bytes: []const u8, position: *usize, used: *usize) ?NameRange {
@@ -846,6 +850,7 @@ pub const Cursor = struct {
         var used: usize = 0;
         const name_range = self.bufferedName(bytes, &position, &used) orelse return null;
         var empty = false;
+        var entities = false;
 
         // Do not consume input or grow storage until the complete tag is known.
         // The incremental parser preserves failure order on every declined tag.
@@ -875,7 +880,13 @@ pub const Cursor = struct {
             position += 1;
             const start = position;
             position += ordinaryAttributeRun(bytes[position..], quote);
+            if (position != bytes.len and bytes[position] == '&') {
+                position = bufferedEntityValue(bytes, position, quote) orelse return null;
+                entities = true;
+            }
             if (position == bytes.len or bytes[position] != quote) return null;
+            // Charged at the raw length, never below the decoded one, so a tag accepted here is
+            // within the limit; one declined here is decided on decoded lengths.
             const length = position - start;
             const capacity = @min(self.max_attribute_bytes, self.event_bytes.capacity);
             if (length > capacity -| used) return null;
@@ -895,7 +906,52 @@ pub const Cursor = struct {
         const end = std.math.add(u64, self.source.position, position) catch return null;
         reader.toss(position);
         self.source.position = end;
+        if (entities) return try self.finishBufferedEntities(bytes, start_offset, name_offset, name_range, empty);
         return try self.finishStartElement(bytes, start_offset, name_offset, name_range, empty);
+    }
+
+    // A tag with entities is decoded into the event's bytes, within the capacity checked while
+    // scanning it; the decoded total is at most the raw one. Out of line, so tags without
+    // entities keep the start-tag scan as it was. The decode reads `bytes` before anything else
+    // touches the reader's buffer, so the toss before it does not invalidate them.
+    noinline fn finishBufferedEntities(
+        self: *Cursor,
+        bytes: []const u8,
+        start_offset: u64,
+        name_offset: u64,
+        name_range: NameRange,
+        empty: bool,
+    ) AdvanceError!Event {
+        const element = self.decodeBufferedTag(bytes, name_range);
+        return self.finishStartElement(self.event_bytes.items, start_offset, name_offset, element, empty);
+    }
+
+    // Copies a buffered tag's names and decoded values into event_bytes and points its ranges
+    // there. The tag was accepted, so every entity in it decodes.
+    fn decodeBufferedTag(self: *Cursor, bytes: []const u8, name_range: NameRange) NameRange {
+        const element: NameRange = .{ .start = 0, .len = name_range.len, .prefix_len = name_range.prefix_len };
+        self.event_bytes.appendSliceAssumeCapacity(bytes[name_range.start..][0..name_range.len]);
+        for (self.attribute_ranges.items) |*range| {
+            const name_start = self.event_bytes.items.len;
+            self.event_bytes.appendSliceAssumeCapacity(bytes[range.name.start..][0..range.name.len]);
+            range.name.start = name_start;
+            const value_start = self.event_bytes.items.len;
+            var raw = bytes[range.value.start..][0..range.value.len];
+            while (raw.len != 0) {
+                if (raw[0] != '&') {
+                    const run = std.mem.indexOfScalar(u8, raw, '&') orelse raw.len;
+                    self.event_bytes.appendSliceAssumeCapacity(raw[0..run]);
+                    raw = raw[run..];
+                    continue;
+                }
+                const entity = bufferedEntity(raw).?;
+                var encoded: [4]u8 = undefined;
+                self.event_bytes.appendSliceAssumeCapacity(encodeChar(entity.value, &encoded).?);
+                raw = raw[entity.len..];
+            }
+            range.value = .{ .start = value_start, .len = self.event_bytes.items.len - value_start };
+        }
+        return element;
     }
 
     fn readStartElement(self: *Cursor, start_offset: u64) ParserError!Event {
@@ -1954,6 +2010,60 @@ fn encodeChar(value: u21, buffer: *[4]u8) ?[]const u8 {
     return buffer[0 .. std.unicode.utf8Encode(value, buffer) catch return null];
 }
 
+fn namedEntity(name: []const u8) ?u21 {
+    const entities = [_]struct { []const u8, u21 }{
+        .{ "amp", '&' }, .{ "lt", '<' }, .{ "gt", '>' }, .{ "apos", '\'' }, .{ "quot", '"' },
+    };
+    for (entities) |entity| {
+        if (std.mem.eql(u8, name, entity[0])) return entity[1];
+    }
+    return null;
+}
+
+// A character reference's value after one more digit, or null for a byte that is not a digit
+// in the base or a value past the last codepoint.
+fn referenceDigit(number: u32, value: u8, base: u32) ?u32 {
+    const next = number * base + (digitValue(value, base) orelse return null);
+    return if (next > 0x10FFFF) null else next;
+}
+
+// A complete character reference's codepoint, or null when it has no digits or names no XML
+// character.
+fn referenceValue(number: u32, digits: usize) ?u21 {
+    if (digits == 0 or !isXmlChar(@intCast(number))) return null;
+    return @intCast(number);
+}
+
+// The end of a buffered attribute value from its first entity: the position of the closing quote,
+// or null when an entity the per-codepoint path would refuse, or one cut by the buffer's end,
+// declines the tag; that path then reports it. Out of line, so values without entities keep
+// the start-tag scan as it was.
+noinline fn bufferedEntityValue(bytes: []const u8, from: usize, quote: u8) ?usize {
+    var position = from;
+    while (true) {
+        if (position == bytes.len) return null;
+        if (bytes[position] == quote) return position;
+        if (bytes[position] != '&') return null;
+        position += (bufferedEntity(bytes[position..]) orelse return null).len;
+        position += ordinaryAttributeRun(bytes[position..], quote);
+    }
+}
+
+// An entity or character reference at the start of buffered bytes, decoded by the rules of
+// Cursor.readEntity: its codepoint and raw length, or null when it is invalid or not complete
+// in the bytes.
+fn bufferedEntity(bytes: []const u8) ?struct { value: u21, len: usize } {
+    std.debug.assert(bytes[0] == '&');
+    const end = std.mem.indexOfScalarPos(u8, bytes, 1, ';') orelse return null;
+    const body = bytes[1..end];
+    if (body.len == 0 or body[0] != '#') return .{ .value = namedEntity(body) orelse return null, .len = end + 1 };
+    const base: u32 = if (body.len > 1 and body[1] == 'x') 16 else 10;
+    const digits = body[if (base == 16) 2 else 1..];
+    var number: u32 = 0;
+    for (digits) |digit| number = referenceDigit(number, digit, base) orelse return null;
+    return .{ .value = referenceValue(number, digits.len) orelse return null, .len = end + 1 };
+}
+
 fn digitValue(value: u8, base: u32) ?u32 {
     const digit: u32 = if (value >= '0' and value <= '9')
         value - '0'
@@ -2811,7 +2921,11 @@ test "[property] - [mzML XML cursor]: buffered opening tags match incremental pa
         .{ "child \r\n a = 'one>two' b=\"\"/>", true },
         .{ "child a='one' b='two'>", true },
         .{ "child a='one'a='two'>", false },
-        .{ "child a='one' b='&amp;'>", false },
+        .{ "child a='one' b='&amp;'>", true },
+        .{ "child a='x&#x1F600;y' b='&#38;&lt;'>", true },
+        .{ "child a='one' b='&unknown;'>", false },
+        .{ "child a='one' b='&#0;'>", false },
+        .{ "child a='one' b='&amp'>", false },
         .{ "child a='one' b='\r\ntwo'>", false },
         .{ "child a='one' b='\xc2\xb5'>", false },
         .{ "child a='one' b='\xff'>", false },
@@ -2841,6 +2955,8 @@ test "[property] - [mzML XML cursor]: buffered opening tags match incremental pa
                 if (limit == 128 and attributes == 4) try std.testing.expectEqual(case[1], event != null);
                 if (event) |actual| {
                     try std.testing.expectEqualDeep(try reference.readStartElement(0), actual);
+                    // A tag with entities is decoded into the event's bytes; others borrow the input.
+                    if (std.mem.indexOfScalar(u8, case[0], '&') != null) continue;
                     try std.testing.expectEqual(@as(usize, 0), cursor.event_bytes.items.len);
                     const base = @intFromPtr(case[0].ptr);
                     const name = actual.data.start_element.name.raw;
@@ -3347,6 +3463,83 @@ test "[failure] - [mzML XML cursor]: rejects a lone UTF-16 surrogate after the r
             if (cursor.current == null) break;
         };
         try std.testing.expectError(error.InvalidEncoding, result);
+    }
+}
+
+// Every event of `input` as text: kind, span, name, attributes, and text; or the error, its
+// offset, and the rule or limit it reports.
+fn describeEvents(input: *std.Io.Reader, out: *std.Io.Writer, max_attribute_bytes: usize) !void {
+    var cursor = try Cursor.init(std.testing.allocator, input, 64, max_attribute_bytes);
+    defer cursor.deinit();
+    while (true) {
+        cursor.advance(true) catch |err| {
+            try out.print("error {s} at {d} rule {any} limit {any} needed {any}\n", .{
+                @errorName(err), cursor.offset, cursor.xml_rule, cursor.limit_failure, cursor.limit_needed,
+            });
+            return;
+        };
+        const event = cursor.current orelse return;
+        try out.print("{d}-{d} ", .{ event.span.start, event.span.end });
+        switch (event.data) {
+            .start_element => |start| {
+                try out.print("<{s}", .{start.name.raw});
+                for (start.attributes) |attribute| try out.print(" {s}=[{s}]@{d}", .{ attribute.name.raw, attribute.value, attribute.offset });
+                try out.writeAll(">\n");
+            },
+            .end_element => |end| try out.print("</{s}>\n", .{end.name.raw}),
+            .text => |text| try out.print("text [{s}]\n", .{text.bytes}),
+        }
+    }
+}
+
+// A document whose start tags carry `attributes`, read whole and in two parts split at every
+// offset (or, when `every` is false, inside each run tag), must describe the same events.
+fn expectSameEventsAtSplits(attributes: []const u8, max_attribute_bytes: usize, every: bool) !void {
+    var document_bytes: [1024]u8 = undefined;
+    const document = try std.fmt.bufPrint(&document_bytes, "<mzML xmlns='" ++ NAMESPACE ++ "'><run {s}/><run {s}>x</run></mzML>", .{ attributes, attributes });
+    var whole_bytes: [4096]u8 = undefined;
+    var whole_out = std.Io.Writer.fixed(&whole_bytes);
+    var whole = std.Io.Reader.fixed(document);
+    try describeEvents(&whole, &whole_out, max_attribute_bytes);
+    var buffer: [1024]u8 = undefined;
+    for (0..document.len + 1) |cut| {
+        if (!every and !(cut > 0 and std.mem.startsWith(u8, document[cut - 1 ..], "<run "))) continue;
+        var split_bytes: [4096]u8 = undefined;
+        var split_out = std.Io.Writer.fixed(&split_bytes);
+        var split: std.testing.Reader = .init(&buffer, &.{ .{ .buffer = document[0..cut] }, .{ .buffer = document[cut..] } });
+        try describeEvents(&split.interface, &split_out, max_attribute_bytes);
+        try std.testing.expectEqualStrings(whole_out.buffered(), split_out.buffered());
+    }
+}
+
+test "[property] - [mzML XML cursor]: returns the same events and spans for entities split at every refill" {
+    for ([_][]const u8{
+        "a='x&quot;y' b=\"&#x1F600;\" c='&#38;&amp;&lt;&gt;&apos;'",
+        "a='&#65;&#x42;&#0067;' b='plain'",
+        "a='&quot;' b='&quot;&quot;'",
+    }) |attributes| try expectSameEventsAtSplits(attributes, 1024, true);
+}
+
+test "[edge] - [mzML XML cursor]: declines or refuses numeric references that overflow, that are zero, or that name surrogates, as the per-codepoint path does" {
+    for ([_][]const u8{
+        "a='&#0;'",       "a='&#x0;'",          "a='&#xD800;'",  "a='&#xDFFF;'",
+        "a='&#x110000;'", "a='&#99999999999;'", "a='&#;'",       "a='&#x;'",
+        "a='&#xFFFE;'",   "a='&#12a;'",         "a='&unknown;'", "a='&amp'",
+        "a='&#x10FFFF;'", "a='&#xD7FF;'",       "a='&#xE000;'",  "a='&'",
+    }) |attributes| try expectSameEventsAtSplits(attributes, 1024, true);
+}
+
+test "[failure] - [mzML XML cursor]: reports the same error kind and needed for entity attribute values over the limit" {
+    // The root needs 36 bytes. Each run tag decodes to more than that and its raw text is longer
+    // still, so the limits swept land below the decoded total, between it and the raw total, and
+    // above both.
+    for ([_][]const u8{
+        "a='" ++ "&amp;" ** 40 ++ "'",
+        "a='" ++ "&#x1F600;" ** 10 ++ "' b='&quot;'",
+        "a='" ++ "x&lt;y" ** 14 ++ "'",
+    }) |attributes| {
+        // A split inside each run tag sends it down the per-codepoint path.
+        for (36..210) |limit| try expectSameEventsAtSplits(attributes, limit, false);
     }
 }
 

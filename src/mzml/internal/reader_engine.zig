@@ -311,7 +311,7 @@ fn readHeaderInner(self: *Engine) Error!void {
         const before = document_params;
         const current = self.cursor.current orelse return error.UnexpectedEnd;
         if (current.data != .start_element) return error.InvalidStructure;
-        if (self.paramKind(current.data.start_element) != null and
+        if (self.paramKind(&current.data.start_element) != null and
             metadata.items.len != 0 and content.items.len == 0)
             try self.startContent(&content, document_params, metadata.items.len);
         try self.parseParams(&self.header_store, true, &document_params);
@@ -343,7 +343,7 @@ fn readHeaderInner(self: *Engine) Error!void {
     while (true) {
         const before = param_count;
         const current = self.cursor.current orelse return error.UnexpectedEnd;
-        if (current.data == .start_element and self.paramKind(current.data.start_element) != null and
+        if (current.data == .start_element and self.paramKind(&current.data.start_element) != null and
             metadata.items.len != 0 and content.items.len == 0)
             try self.startContent(&content, param_count, metadata.items.len);
         try self.parseParams(&self.header_store, true, &param_count);
@@ -488,9 +488,9 @@ fn kind(self: *Engine) Error!model.Kind {
 }
 
 fn knownKind(self: *Engine) ?model.Kind {
-    const event = self.cursor.current orelse return null;
+    const event = if (self.cursor.current) |*current| current else return null;
     if (event.data != .start_element) return null;
-    const name = event.data.start_element.name.expanded;
+    const name = &event.data.start_element.name.expanded;
     if (!std.mem.eql(u8, name.namespace_uri orelse "", self.cursor.mzml_namespace)) return null;
     const value = schema.kindOf(name.local) orelse return null;
     self.current_kind = value;
@@ -693,10 +693,10 @@ fn shiftOffsets(node: *model.Node, delta: u64) Error!void {
 fn startNodeFor(self: *Engine, storage: *Storage, kind_value: model.Kind, comptime retain: bool) Error!model.Node {
     if (storage.nodes == self.options.limits.nodes) return try self.limitError(.metadata, .nodes, self.options.limits.nodes, null);
     storage.nodes += 1;
-    const event = self.cursor.current orelse return error.UnexpectedEnd;
+    const event = if (self.cursor.current) |*current| current else return error.UnexpectedEnd;
     const attributes = try self.copyAttributes(
         storage,
-        event.data.start_element,
+        &event.data.start_element,
         kind_value == .referenceable_param_group or kind_value == .spectrum or kind_value == .chromatogram,
         retain,
     );
@@ -886,9 +886,9 @@ fn parseNodeFor(
         var child_count: usize = 0;
         // The array's encoding terms classified so far, so each later run is classified once.
         var array_terms: ?encoding.Terms = null;
-        while (self.cursor.current) |event| {
+        while (self.cursor.current) |*event| {
             if (event.data == .end_element) break;
-            if (event.data == .start_element and self.paramKind(event.data.start_element) != null) {
+            if (event.data == .start_element and self.paramKind(&event.data.start_element) != null) {
                 if (retention == .tree and child_count != 0 and content.items.len == 0)
                     try self.startContent(&content, param_count, child_count);
                 const before = param_count;
@@ -948,7 +948,7 @@ fn parseNodeFor(
             node.content = try saveContent(storage, content.items);
         }
     }
-    const end = self.cursor.current orelse return error.UnexpectedEnd;
+    const end = if (self.cursor.current) |*current| current else return error.UnexpectedEnd;
     node.end_offset = end.span.end;
     try self.consumeEnd(kind_value, advance_after);
     return node;
@@ -974,7 +974,7 @@ const PARAM_ATTRIBUTES = [_]struct { []const u8, std.meta.FieldEnum(ParamAttribu
     .{ "unitName", .unit_name }, .{ "type", .value_type },       .{ "ref", .ref },
 };
 
-fn paramKind(self: *const Engine, start: xml.StartElement) ?ParamKind {
+fn paramKind(self: *const Engine, start: *const xml.StartElement) ?ParamKind {
     if (!std.mem.eql(u8, start.name.expanded.namespace_uri orelse "", self.cursor.mzml_namespace)) return null;
     const local = start.name.expanded.local;
     if (std.mem.eql(u8, local, "referenceableParamGroupRef")) return .group_ref;
@@ -985,9 +985,11 @@ fn paramKind(self: *const Engine, start: xml.StartElement) ?ParamKind {
 
 fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *usize) Error!void {
     const entries = &self.param_scratch;
-    while (self.cursor.current) |event| {
+    // The event is read where the cursor keeps it, not copied: it was just written there, and a
+    // wider copy would wait on those stores.
+    while (self.cursor.current) |*event| {
         if (event.data != .start_element) break;
-        const start = event.data.start_element;
+        const start = &event.data.start_element;
         const selected = self.paramKind(start) orelse break;
         if (count.* == self.options.limits.list_entries)
             return try self.limitError(.metadata, .list_entries, self.options.limits.list_entries, null);
@@ -995,7 +997,7 @@ fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *
         var has_extra = retain and self.cursor.hasAdditionalNamespaces();
         const attrs = try copyParamAttributes(storage, start, selected, retain, &has_extra);
         const has_content = !start.empty_element_syntax;
-        const extra = if (retain and (has_extra or has_content)) try self.copyParamExtra(storage, start, selected) else null;
+        const extra = if (retain and (has_extra or has_content)) try self.copyParamExtra(storage, start.*, selected) else null;
         const unit: cv.Unit = .{
             .cv_ref = attrs.unit_cv_ref,
             .name = attrs.unit_name,
@@ -1068,15 +1070,14 @@ fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *
 
 fn copyParamAttributes(
     storage: *Storage,
-    start: xml.StartElement,
+    start: *const xml.StartElement,
     selected: ParamKind,
     comptime retain: bool,
     has_extra: *bool,
 ) Error!ParamAttributes {
     var result: ParamAttributes = .{};
-    for (start.attributes) |attribute| {
-        const name = attribute.name.expanded;
-        const field = parameterAttribute(name, selected) orelse {
+    for (start.attributes) |*attribute| {
+        const field = parameterAttribute(&attribute.name.expanded, selected) orelse {
             has_extra.* = true;
             continue;
         };
@@ -1102,7 +1103,7 @@ fn copyParamAttributes(
     return result;
 }
 
-fn parameterAttribute(name: xml.ExpandedName, selected: ParamKind) ?std.meta.FieldEnum(ParamAttributes) {
+fn parameterAttribute(name: *const xml.ExpandedName, selected: ParamKind) ?std.meta.FieldEnum(ParamAttributes) {
     if (name.namespace_uri != null) return null;
     const field = inline for (PARAM_ATTRIBUTES) |entry| {
         if (std.mem.eql(u8, name.local, entry[0])) break entry[1];
@@ -1145,19 +1146,19 @@ fn groupPosition(self: *Engine, ref: ?[]const u8) Error!?usize {
 fn copyAttributes(
     self: *Engine,
     storage: *Storage,
-    start: xml.StartElement,
+    start: *const xml.StartElement,
     requires_id: bool,
     comptime retain: bool,
 ) Error![]const model.Attribute {
     if (requires_id and start.attribute(null, "id") == null) return try self.attributeError(error.MissingAttribute, .id);
-    if (retain and self.cursor.hasAdditionalNamespaces()) return self.copyForeignAttributes(storage, start, null);
+    if (retain and self.cursor.hasAdditionalNamespaces()) return self.copyForeignAttributes(storage, start.*, null);
     var byte_count: usize = 0;
     var attribute_count: usize = 0;
     for (start.attributes) |attribute| {
         const name = attribute.name.expanded;
         if (name.namespace_uri) |uri| {
             if (!std.mem.eql(u8, uri, xml.XSI) or !std.mem.eql(u8, name.local, "schemaLocation"))
-                return if (retain) self.copyForeignAttributes(storage, start, null) else &.{};
+                return if (retain) self.copyForeignAttributes(storage, start.*, null) else &.{};
         }
         if (retain) {
             attribute_count += 1;
@@ -1194,7 +1195,7 @@ fn copyForeignAttributes(self: *Engine, storage: *Storage, start: xml.StartEleme
     const scope = try self.scopeDeclarations(storage);
     var own: usize = 0;
     for (start.attributes) |attribute| {
-        if (parameter) |selected| if (parameterAttribute(attribute.name.expanded, selected) != null) continue;
+        if (parameter) |selected| if (parameterAttribute(&attribute.name.expanded, selected) != null) continue;
         own += 1;
     }
     if (own == 0) return scope;
@@ -1202,7 +1203,7 @@ fn copyForeignAttributes(self: *Engine, storage: *Storage, start: xml.StartEleme
     @memcpy(result[0..scope.len], scope);
     var i = scope.len;
     for (start.attributes) |attribute| {
-        if (parameter) |selected| if (parameterAttribute(attribute.name.expanded, selected) != null) continue;
+        if (parameter) |selected| if (parameterAttribute(&attribute.name.expanded, selected) != null) continue;
         result[i] = .{
             .name = try storage.copy(u8, attribute.name.raw),
             .namespace_uri = if (attribute.name.expanded.namespace_uri) |uri| try storage.copy(u8, uri) else null,

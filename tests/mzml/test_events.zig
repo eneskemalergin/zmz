@@ -55,6 +55,48 @@ test "[unit] - [mzML events]: report source spans of every element in any root a
     }
 }
 
+// The outcome of reading every event under an attribute byte limit: the error and its need, or
+// the decoded value of the run tag's attribute.
+fn attributeLimitOutcome(input: *std.Io.Reader, limit: usize, out: *std.Io.Writer) !void {
+    var events = try mzml.Events.init(std.testing.allocator, input, .{ .attribute_bytes = limit });
+    defer events.deinit();
+    while (true) {
+        const event = events.next() catch |err| {
+            const report = events.diagnostic().?;
+            try out.print("{s} {any}", .{ @errorName(err), report.detail });
+            return;
+        } orelse return;
+        if (event.data == .start_element) for (event.data.start_element.attributes) |attribute| try out.print("{s}={s};", .{ attribute.name.raw, attribute.value });
+    }
+}
+
+test "[edge] - [mzML events]: applies attribute byte limits to the same totals when raw and decoded lengths differ" {
+    const namespace = "http://psi.hupo.org/ms/mzml";
+    // Entities make the raw value longer than the decoded one; a line feed and a tab stay one
+    // byte each but leave the buffered path.
+    for ([_][]const u8{ "a='&amp;&amp;&lt;&gt;'", "a='&#x1F600;'", "a='x&#10;y\tz'" }) |attributes| {
+        const document = try std.fmt.allocPrint(std.testing.allocator, "<mzML xmlns='{s}'><run {s}/></mzML>", .{ namespace, attributes });
+        defer std.testing.allocator.free(document);
+        var refused: usize = 0;
+        for (30..60) |limit| {
+            var whole_bytes: [512]u8 = undefined;
+            var whole_out = std.Io.Writer.fixed(&whole_bytes);
+            var whole = std.Io.Reader.fixed(document);
+            try attributeLimitOutcome(&whole, limit, &whole_out);
+            if (std.mem.startsWith(u8, whole_out.buffered(), "LimitExceeded")) refused += 1;
+            // Cut inside the run tag, so it is parsed a codepoint at a time.
+            const cut = std.mem.indexOf(u8, document, "<run ").? + 5;
+            var buffer: [256]u8 = undefined;
+            var split: std.testing.Reader = .init(&buffer, &.{ .{ .buffer = document[0..cut] }, .{ .buffer = document[cut..] } });
+            var split_bytes: [512]u8 = undefined;
+            var split_out = std.Io.Writer.fixed(&split_bytes);
+            try attributeLimitOutcome(&split.interface, limit, &split_out);
+            try std.testing.expectEqualStrings(whole_out.buffered(), split_out.buffered());
+        }
+        try std.testing.expect(refused != 0 and refused != 30);
+    }
+}
+
 test "[regression] - [mzML events]: an undeclared default namespace is null in both spellings" {
     var input = std.Io.Reader.fixed("<r xmlns='urn:r'><a xmlns=''/><b/></r>");
     var events = try mzml.Events.init(std.testing.allocator, &input, .{});
