@@ -3652,6 +3652,44 @@ fn repeatedSpectra(allocator: std.mem.Allocator, count: usize) ![]u8 {
     return document.toOwnedSlice();
 }
 
+// Spectra shaped like support's, the first with `params` extra user parameters.
+fn spectraWithLargeFirst(allocator: std.mem.Allocator, params: usize) ![]u8 {
+    var document: std.Io.Writer.Allocating = .init(allocator);
+    errdefer document.deinit();
+    const body = support.SPECTRUM["<spectrum id='native=a&amp;b' index='0' defaultArrayLength='1'>".len..];
+    try document.writer.print("{s}<spectrumList count='4' defaultDataProcessingRef='dp'>", .{support.HEADER});
+    for (0..4) |i| {
+        try document.writer.print("<spectrum id='scan={d}' index='{d}' defaultArrayLength='1'>", .{ i + 1, i });
+        if (i == 0) for (0..params) |_| try document.writer.writeAll("<userParam name='p' value='1'/>");
+        try document.writer.writeAll(body);
+    }
+    try document.writer.writeAll("</spectrumList></run></mzML>");
+    return document.toOwnedSlice();
+}
+
+// The bytes the reader still holds after its last record.
+fn heldAfterRecords(source: []const u8) !usize {
+    var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+    var input = std.Io.Reader.fixed(source);
+    var reader = try mzml.StreamReader.init(tracker.allocator(), &input, .{});
+    defer reader.deinit();
+    var records: usize = 0;
+    while (try reader.nextRecord()) |_| records += 1;
+    try std.testing.expectEqual(@as(usize, 4), records);
+    return tracker.held;
+}
+
+test "[regression] - [mzML reader]: returns to the small footprint after one large record" {
+    const small = try spectraWithLargeFirst(std.testing.allocator, 0);
+    defer std.testing.allocator.free(small);
+    const large = try spectraWithLargeFirst(std.testing.allocator, 90_000);
+    defer std.testing.allocator.free(large);
+    const baseline = try heldAfterRecords(small);
+    // The record arena keeps at most 1 MiB, and scratch lists above 1 MiB are freed; the
+    // large record alone needs several MiB.
+    try std.testing.expect(try heldAfterRecords(large) <= baseline + 1024 * 1024 + 64 * 1024);
+}
+
 test "[property] - [mzML reader]: holds no more memory for ten times the records" {
     var peaks: [2]usize = undefined;
     for ([_]usize{ 300, 3_000 }, &peaks) |count, *peak| {

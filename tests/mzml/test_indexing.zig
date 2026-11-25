@@ -2152,6 +2152,35 @@ test "[integration] - [mzML indexed writer]: streams multi-chunk output through 
     try std.testing.expectError(error.FailedState, writer.finish());
 }
 
+// Opens the index under every policy from a file and reads a record by position and by ID.
+fn openOnThread(file: std.Io.File, outcome: *anyerror!void) void {
+    outcome.* = openAndRead(file);
+}
+
+fn openAndRead(file: std.Io.File) !void {
+    for (std.enums.values(mzml.IndexedReader.Policy)) |policy| {
+        var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .file = .{ .handle = file, .io = std.testing.io } }, .{ .policy = policy });
+        defer index.deinit();
+        var first = (try index.at(std.testing.allocator, .spectrum, 0)).?;
+        defer first.deinit();
+        var named = (try index.byId(std.testing.allocator, first.value.id)).?;
+        defer named.deinit();
+        try std.testing.expectEqual(first.value.node.start_offset, named.value.node.start_offset);
+    }
+}
+
+test "[edge] - [mzML index]: opens an indexed file on a thread with a 256 KiB stack" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const file = try directory.dir.createFile(std.testing.io, "stack.mzML", .{ .read = true });
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, @embedFile("data/writer_indexed.mzML"));
+    var outcome: anyerror!void = {};
+    const thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, openOnThread, .{ file, &outcome });
+    thread.join();
+    try outcome;
+}
+
 test "[failure] - [mzML index]: bounds embedded offset text by binary_text_bytes and reports the need" {
     // Padding inside the index keeps every offset valid; open_embedded does not check the checksum.
     const source = try std.mem.replaceOwned(u8, std.testing.allocator, @embedFile("data/writer_indexed.mzML"), ">1242</offset>", ">" ++ " " ** 100 ++ "1242</offset>");

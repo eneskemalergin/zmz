@@ -1610,11 +1610,17 @@ fn ordinaryRun(comptime max_width: usize, bytes: []const u8, stops: [3]u8) usize
         if (mask != 0) return length + @ctz(mask);
         length += width;
     }
-    while (length < bytes.len) : (length += 1) {
-        const byte = bytes[length];
-        if (byte < 0x20 or byte >= 0x80 or byte == stops[0] or byte == stops[1] or byte == stops[2]) break;
-    }
-    return length;
+    if (length == bytes.len) return length;
+    // The tail, shorter than a vector, takes one step on a copy padded with an ordinary byte, so
+    // short values such as most attribute values skip a byte-at-a-time loop.
+    const tail = bytes[length..];
+    var padded: [width]u8 = @splat('a');
+    @memcpy(padded[0..tail.len], tail);
+    const run: Vector = padded;
+    var exceptional = (run < @as(Vector, @splat(0x20))) | (run >= @as(Vector, @splat(0x80)));
+    inline for (stops) |stop| exceptional |= run == @as(Vector, @splat(stop));
+    const mask: std.meta.Int(.unsigned, width) = @bitCast(exceptional);
+    return if (mask != 0) length + @ctz(mask) else bytes.len;
 }
 
 const Source = struct {
@@ -3019,6 +3025,49 @@ test "[property] - [mzML XML writer]: preserves text runs, split brackets, and l
             }
         }
     }
+}
+
+// Escapes an attribute value one byte at a time: the expected output for valid ASCII and UTF-8.
+fn escapeAttributeScalar(output: *std.Io.Writer, value: []const u8) !void {
+    for (value) |byte| try output.writeAll(switch (byte) {
+        '&' => "&amp;",
+        '<' => "&lt;",
+        '"' => "&quot;",
+        '\t' => "&#x9;",
+        '\n' => "&#xA;",
+        '\r' => "&#xD;",
+        else => &.{byte},
+    });
+}
+
+test "[property] - [mzML XML writer]: escapes attribute values of lengths 0 to 40 with each stop byte at each position as the scalar escape does" {
+    const stops = [_][]const u8{ "&", "<", "\"", "\t", "\n", "\r", ">", "]", "\xc2\xb5", "\x01", "\x80" };
+    var value_bytes: [40]u8 = undefined;
+    var expected_bytes: [512]u8 = undefined;
+    var output: [1024]u8 = undefined;
+    for (0..41) |length| for (stops) |stop| for (0..length + 1) |position| {
+        // Position `length` leaves the value without a stop.
+        if (position < length and position + stop.len > length) continue;
+        const value = value_bytes[0..length];
+        @memset(value, 'a');
+        if (position < length) @memcpy(value[position..][0..stop.len], stop);
+        var sink = std.Io.Writer.fixed(&output);
+        var writer = Writer.init(std.testing.allocator, &sink, .{});
+        defer writer.deinit();
+        try writer.startDocument();
+        try writer.startElement("x");
+        const written = writer.attribute("v", value);
+        if (position < length and (stop[0] == 0x01 or stop[0] == 0x80)) {
+            try std.testing.expectError(error.InvalidCharacter, written);
+            continue;
+        }
+        try written;
+        var expected = std.Io.Writer.fixed(&expected_bytes);
+        try expected.writeAll(" v=\"");
+        try escapeAttributeScalar(&expected, value);
+        try expected.writeAll("\"");
+        try std.testing.expect(std.mem.endsWith(u8, sink.buffered(), expected.buffered()));
+    };
 }
 
 test "[unit] - [mzML XML writer]: emits escaped values and flushes empty text" {

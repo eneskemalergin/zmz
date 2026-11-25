@@ -76,6 +76,9 @@ metadata: ?owned.Header = null,
 contexts: [2]?FragmentAncestors = .{ null, null },
 counts: [2]usize = .{ 0, 0 },
 lookup_reader: ?Engine = null,
+// The index trailer and each record fragment are read through this buffer, allocated on first
+// use; on the heap rather than the stack, opening and lookups fit small thread stacks.
+fragment_buffer: []u8 = &.{},
 active: bool = false,
 lookup_kind: ?model.Kind = null,
 failure: ?Diagnostic = null,
@@ -116,13 +119,15 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     };
     errdefer self.deinit();
     errdefer failure.* = self.failure;
-    var buffer: [64 * 1024]u8 = undefined;
+    // A file is read through a heap buffer; bytes need none.
+    const buffer: []u8 = if (source == .file) try allocator.alloc(u8, BUFFER_BYTES) else &.{};
+    defer allocator.free(buffer);
     var fixed = std.Io.Reader.fixed(if (source == .bytes) source.bytes else &.{});
     var file_reader: std.Io.File.Reader = undefined;
     const input = switch (source) {
         .bytes => &fixed,
         .file => |file| blk: {
-            file_reader = file.handle.reader(file.io, &buffer);
+            file_reader = file.handle.reader(file.io, buffer);
             file_reader.mode = .positional_simple;
             break :blk &file_reader.interface;
         },
@@ -162,9 +167,19 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     return self;
 }
 
+// Input buffer size for the source file and for fragments.
+const BUFFER_BYTES = 64 * 1024;
+
+// The fragment buffer, cut to `len` bytes of input when that is shorter.
+fn fragmentBuffer(self: *IndexedReader, len: usize) Error![]u8 {
+    if (self.fragment_buffer.len == 0) self.fragment_buffer = try self.allocator.alloc(u8, BUFFER_BYTES);
+    return self.fragment_buffer[0..@max(4, @min(BUFFER_BYTES, len))];
+}
+
 /// Leaves the source and returned records alive.
 pub fn deinit(self: *IndexedReader) void {
     if (self.lookup_reader) |*reader| reader.deinit();
+    self.allocator.free(self.fragment_buffer);
     if (self.metadata) |*metadata| metadata.deinit();
     self.entry_list.deinit(self.allocator);
     for (&self.ids) |*ids| ids.deinit(self.allocator);
@@ -367,8 +382,7 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
     const trailer_len = std.math.cast(usize, self.size - start) orelse return error.LimitExceeded;
     if (trailer_len > self.options.index_bytes) return try self.limitError(.index_bytes, self.options.index_bytes, trailer_len);
     const bytes_len = std.math.add(usize, prefix_len, trailer_len) catch return error.LimitExceeded;
-    var buffer: [64 * 1024]u8 = undefined;
-    var input = FragmentInput.init(self, prefix, start, trailer_len, &.{}, buffer[0..@max(4, @min(buffer.len, bytes_len))]);
+    var input = FragmentInput.init(self, prefix, start, trailer_len, &.{}, try self.fragmentBuffer(bytes_len));
     self.readEmbeddedEntries(
         &input.interface,
         start,
@@ -399,7 +413,7 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
                 last.start,
                 span,
                 &.{},
-                buffer[0..@max(4, @min(buffer.len, fragment_len))],
+                try self.fragmentBuffer(fragment_len),
             );
             reader.resumeFollowingList(&fragment.interface, context.ancestors, last.start, context.prefix.len) catch |err| {
                 self.failure = reader.diagnostic();
@@ -725,7 +739,7 @@ fn readEntry(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry, o
     if (length > self.options.record_span_bytes) return try self.limitError(.record_span_bytes, self.options.record_span_bytes, length);
     const prefix_end = std.math.add(usize, context.prefix.len, length) catch return error.LimitExceeded;
     const total = std.math.add(usize, prefix_end, context.suffix.len) catch return error.LimitExceeded;
-    var buffer: [64 * 1024]u8 = undefined;
+    const buffer = try self.fragmentBuffer(total);
     const reuse_ancestors = self.lookup_kind == entry.kind;
     self.lookup_kind = null;
     var input = FragmentInput.init(
@@ -734,7 +748,7 @@ fn readEntry(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry, o
         entry.start,
         length,
         context.suffix,
-        buffer[0..@max(4, @min(buffer.len, total))],
+        buffer,
     );
     if (self.lookup_reader == null) {
         var empty_input = std.Io.Reader.fixed(&.{});

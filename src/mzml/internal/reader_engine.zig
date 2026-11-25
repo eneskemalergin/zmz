@@ -200,6 +200,7 @@ fn nextItemFor(self: *Engine, comptime retention: Retention, comptime retain_xml
     errdefer |err| self.fail(err, if (retain_xml) .read_item else .read_record);
     _ = try self.ensureHeader();
     self.record_store.reset();
+    self.releaseScratch();
     if (self.done) return null;
     return self.nextItemInner(retention, retain_xml);
 }
@@ -705,6 +706,18 @@ fn startNodeFor(self: *Engine, storage: *Storage, kind_value: model.Kind, compti
         .start_offset = event.span.start,
         .content_offset = event.span.end,
     };
+}
+
+// Memory a record's storage and scratch lists keep for the next record. Above a normal record's
+// metadata, so reading reuses it, and far below an outlier's, which is released after it.
+const RETAINED_BYTES = 1024 * 1024;
+
+// Frees a scratch list that grew past RETAINED_BYTES; it is empty between records.
+fn releaseScratch(self: *Engine) void {
+    inline for (.{ &self.child_scratch, &self.param_scratch }) |list| {
+        std.debug.assert(list.items.len == 0);
+        if (list.capacity * @sizeOf(@TypeOf(list.items[0])) > RETAINED_BYTES) list.clearAndFree(self.allocator);
+    }
 }
 
 // The most retained binary text reserved from its declared encodedLength before the first
@@ -1323,7 +1336,7 @@ const Storage = struct {
     }
 
     fn reset(self: *Storage) void {
-        _ = self.arena.reset(.retain_capacity);
+        _ = self.arena.reset(.{ .retain_with_limit = RETAINED_BYTES });
         self.used = 0;
         self.nodes = 0;
         self.arrays = 0;

@@ -14,7 +14,7 @@ flowchart LR
     inflate --> out["DecodedArrays<br/>reused every record"]
 ```
 
-- **One pass, one record.** The reader holds the current record and nothing else. Storage for a record is reused for the next, so after the first few records a read loop stops allocating.
+- **One pass, one record.** The reader holds the current record and nothing else. Storage for a record is reused for the next, so after the first few records a read loop stops allocating. Up to 1 MiB of it is kept; an outlier record's larger storage is released after it, so one huge record does not raise the memory held for the rest of the file.
 - **No copies you did not ask for.** Records borrow from the reader's storage; that is the deal described in [Ownership and lifetimes](Ownership-and-lifetimes).
 - **Arrays decode as they stream.** Base64 text goes through a fixed 64 KiB window into zlib or Numpress and straight into the typed output. A 200 MB compressed array never exists in memory as a 200 MB string.
 - **Skipping is cheap.** A skipped array's text is scanned to find its end and nothing else: no Base64, no zlib, no storage.
