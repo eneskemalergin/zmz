@@ -26,6 +26,7 @@ The result is that peak memory follows the largest record, not the file. In the 
 Three hot paths have faster versions for newer CPUs:
 
 - **Base64 decoding** uses AVX2 on x86-64.
+- **XML text scanning**, which finds where long text such as Base64 ends, uses AVX2 on x86-64.
 - **SHA-1**, for indexed output's checksum, uses the x86 SHA extensions.
 - **zlib decoding** uses a decoder built for x86-64-v3, from [zipir](https://github.com/eneskemalergin/zipir).
 

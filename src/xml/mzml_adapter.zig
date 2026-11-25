@@ -7,7 +7,10 @@
 
 const std = @import("std");
 const base64 = @import("../binary/base64.zig");
-const overlaps = @import("../binary/core.zig").overlaps;
+const builtin = @import("builtin");
+const core = @import("../binary/core.zig");
+const kernel = @import("kernel_options");
+const overlaps = core.overlaps;
 
 pub const NAMESPACE = "http://psi.hupo.org/ms/mzml";
 pub const NAMESPACE_1_0 = "http://psi.hupo.org/schema_revision/mzML_1.0.0";
@@ -1589,7 +1592,84 @@ fn isNameDelimiter(value: u21) bool {
 
 // Text runs are long (Base64), so they scan 32 bytes at a time; attribute values are short.
 fn ordinaryTextRun(bytes: []const u8, limit: usize) usize {
-    return ordinaryRun(32, bytes[0..@min(bytes.len, limit)], .{ '<', '&', ']' });
+    const bounded = bytes[0..@min(bytes.len, limit)];
+    if (comptime USE_AVX2) {
+        // Long runs, such as Base64 payloads, scan 32 bytes a step; the tail takes the portable
+        // scan. The first 32 bytes take it too, so short runs such as indentation, the most
+        // common text events, never pay for the kernel's call and setup.
+        if (bounded.len >= 96) {
+            const first = ordinaryRun(32, bounded[0..32], .{ '<', '&', ']' });
+            if (first < 32 or !core.hasAvx2()) {
+                if (first < 32) return first;
+                return 32 + ordinaryRun(32, bounded[32..], .{ '<', '&', ']' });
+            }
+            const scanned = 32 + textRunAvx2(bounded[32..]);
+            if (scanned != bounded.len - (bounded.len - 32) % 32) return scanned;
+            return scanned + ordinaryRun(32, bounded[scanned..], .{ '<', '&', ']' });
+        }
+    }
+    return ordinaryRun(32, bounded, .{ '<', '&', ']' });
+}
+
+// An AVX2 text scan, chosen at run time like the Base64 kernels, in builds that dispatch.
+const USE_AVX2 = builtin.cpu.arch == .x86_64 and kernel.dispatch and builtin.zig_backend == .stage2_llvm;
+
+// Bytes above 0x1f as signed bytes are 0x20 to 0x7f, so one compare excludes control bytes and
+// every byte from 0x80; three more find <, &, and ].
+const TEXT_AVX2: [4][32]u8 align(32) = .{ @splat(0x1f), @splat('<'), @splat('&'), @splat(']') };
+
+// Pointer-only assembly keeps AVX instructions out of the baseline calling convention. Scans
+// whole 32-byte blocks only, every load inside the slice: the offset of the first byte that ends
+// the run, or the bytes in whole blocks when none does.
+noinline fn textRunAvx2(bytes: []const u8) usize {
+    var source: usize = undefined;
+    var remaining: usize = undefined;
+    var mask: u32 = undefined;
+    asm volatile (
+        \\vmovdqa 0(%[tables]), %%ymm4
+        \\vmovdqa 32(%[tables]), %%ymm5
+        \\vmovdqa 64(%[tables]), %%ymm6
+        \\vmovdqa 96(%[tables]), %%ymm7
+        \\mov $-1, %[mask]
+        \\test %[remaining], %[remaining]
+        \\jz 2f
+        \\1:
+        \\vmovdqu (%[source]), %%ymm0
+        \\vpcmpgtb %%ymm4, %%ymm0, %%ymm1
+        \\vpcmpeqb %%ymm5, %%ymm0, %%ymm2
+        \\vpcmpeqb %%ymm6, %%ymm0, %%ymm3
+        \\vpor %%ymm3, %%ymm2, %%ymm2
+        \\vpcmpeqb %%ymm7, %%ymm0, %%ymm3
+        \\vpor %%ymm3, %%ymm2, %%ymm2
+        \\vpandn %%ymm1, %%ymm2, %%ymm1
+        \\vpmovmskb %%ymm1, %[mask]
+        \\cmp $-1, %[mask]
+        \\jne 2f
+        \\add $32, %[source]
+        \\dec %[remaining]
+        \\jnz 1b
+        \\2:
+        \\vzeroupper
+        : [source] "=&r" (source),
+          [remaining] "=&r" (remaining),
+          [mask] "=&r" (mask),
+        : [_] "0" (@intFromPtr(bytes.ptr)),
+          [_] "1" (bytes.len / 32),
+          [tables] "r" (&TEXT_AVX2),
+        : .{
+          .ymm0 = true,
+          .ymm1 = true,
+          .ymm2 = true,
+          .ymm3 = true,
+          .ymm4 = true,
+          .ymm5 = true,
+          .ymm6 = true,
+          .ymm7 = true,
+          .cc = true,
+          .memory = true,
+        });
+    const offset = source - @intFromPtr(bytes.ptr);
+    return if (mask == 0xffff_ffff) offset else offset + @ctz(~mask);
 }
 
 fn ordinaryAttributeRun(bytes: []const u8, quote: u8) usize {
@@ -2655,6 +2735,43 @@ test "[property] - [mzML XML cursor]: preserves attribute openings across refill
             }
         }
     }
+}
+
+// The text-run rule one byte at a time: printable ASCII other than <, &, and ], up to `limit`.
+fn scalarTextRun(bytes: []const u8, limit: usize) usize {
+    var length: usize = 0;
+    while (length < @min(bytes.len, limit)) : (length += 1) {
+        const byte = bytes[length];
+        if (byte < 0x20 or byte >= 0x80 or byte == '<' or byte == '&' or byte == ']') break;
+    }
+    return length;
+}
+
+test "[property] - [mzML XML cursor]: stops at the same byte as the scalar scan for every byte value at offsets 0 to 63 and at each buffer end" {
+    var buffer: [200]u8 = undefined;
+    for (0..256) |value| for (0..64) |offset| for ([_]usize{ 0, 64, 128 }) |block| {
+        @memset(&buffer, 'A');
+        const position = block + offset;
+        buffer[position] = @intCast(value);
+        for ([_]usize{ position + 1, position + 33, 100, 160, 200 }) |length| {
+            if (length > buffer.len or length <= position) continue;
+            for ([_]usize{ length, position, 70 }) |limit| {
+                const bytes = buffer[0..length];
+                try std.testing.expectEqual(scalarTextRun(bytes, limit), ordinaryTextRun(bytes, limit));
+            }
+        }
+    };
+    @memset(&buffer, 'A');
+    for (0..buffer.len + 1) |length| try std.testing.expectEqual(length, ordinaryTextRun(buffer[0..length], length));
+}
+
+test "[edge] - [mzML XML cursor]: scans tails under 32 bytes like the scalar loop" {
+    var buffer: [128]u8 = undefined;
+    for (64..128) |length| for (length - 32..length) |position| for ([_]u8{ '<', '&', ']', 0x1f, 0x80, 0xff }) |stop| {
+        @memset(&buffer, 'z');
+        buffer[position] = stop;
+        try std.testing.expectEqual(position, ordinaryTextRun(buffer[0..length], length));
+    };
 }
 
 test "[property] - [mzML XML cursor]: quoted runs stop at the first exceptional byte" {

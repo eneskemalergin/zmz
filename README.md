@@ -143,7 +143,7 @@ zmz checks what it needs to read and write correctly. Validating a file against 
 - `zig build check-mzml -- FILE.mzML ...`: reads, decodes, and index-checks real files, then prints totals.
 - `zig build vocabulary -- ...` and `zig build libm-data -- ...`: maintain the generated vocabulary and SLOF tables.
 
-CPU-specific code (AVX2 Base64, SHA-1 extensions, an x86-64-v3 zlib decoder) is chosen at run time; `-Dkernel-backend=portable` leaves it out. Builds target the baseline CPU unless you pass `-Dcpu=native`.
+CPU-specific code (AVX2 Base64 and XML text scanning, SHA-1 extensions, an x86-64-v3 zlib decoder) is chosen at run time; `-Dkernel-backend=portable` leaves it out. Builds target the baseline CPU unless you pass `-Dcpu=native`.
 
 ## Contributing
 
