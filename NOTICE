@@ -86,10 +86,11 @@ states.
 
 == Zig logo (CC BY-SA 4.0), assets/ ==
 
-The Z in assets/zmz-icon.svg, assets/logo-readme.svg, and assets/social-preview.svg (and its PNG
-export) is the logomark of the Zig logo, https://github.com/ziglang/logo, by the Zig Software
-Foundation, licensed under the Creative Commons Attribution-ShareAlike 4.0 International License,
-https://creativecommons.org/licenses/by-sa/4.0/.
+The Z in assets/zmz-icon.svg, the README logos (assets/logo-readme-dark.svg, -light.svg, and their
+wide alternates in assets/alt/), the dividers (assets/footer-dark.svg, -light.svg), and
+assets/social-preview.svg (and its PNG export) is the logomark of the Zig logo,
+https://github.com/ziglang/logo, by the Zig Software Foundation, licensed under the Creative Commons
+Attribution-ShareAlike 4.0 International License, https://creativecommons.org/licenses/by-sa/4.0/.
 
 Changes: the Z is scaled and recolored, and combined with zmz's own drawing. These adapted files
 are licensed under CC BY-SA 4.0 as well, not under the Apache License; the assets/ directory is not
