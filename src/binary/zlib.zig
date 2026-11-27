@@ -400,17 +400,14 @@ fn readCallback(context: *anyopaque, buffer: [*]u8, capacity: usize, filled: *us
 
 fn decompressWith(use_fast: bool, output: []u8, source: []const u8) DecompressError![]u8 {
     if (overlaps(output, source)) return error.OverlappingBuffers;
-    // zipir asserts distinct addresses even for empty slices, which are disjoint here.
-    if (source.len == 0) return error.TruncatedInput;
-    const destination = if (output.len == 0) @constCast(source[0..0]) else output;
     if (FAST_LINKED and use_fast) {
         var written: usize = 0;
-        try fastResult(fast.decode(source.ptr, source.len, destination.ptr, destination.len, &written));
+        try fastResult(fast.decode(source.ptr, source.len, output.ptr, output.len, &written));
         return output[0..written];
     }
     // zipir's decoding workspace lives on the stack; nothing is allocated.
     var decoder: zipir.zlib.SliceDecoder = .{};
-    const length = decoder.decode(source, destination) catch |err| return mapped(err);
+    const length = decoder.decode(source, output) catch |err| return mapped(err);
     return output[0..length];
 }
 
