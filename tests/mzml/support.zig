@@ -367,3 +367,88 @@ fn sizeDependentValue(tag: []const u8) !?usize {
     if (std.mem.startsWith(u8, tag, "<offset ")) return (std.mem.indexOfScalar(u8, tag, '>') orelse return error.TestUnexpectedResult) + 1;
     return null;
 }
+
+pub fn expectDecodedNode(expected: mzml.model.Node, actual: mzml.model.Node) !void {
+    try std.testing.expectEqual(expected.kind, actual.kind);
+    try std.testing.expectEqualDeep(expected.attributes, actual.attributes);
+    try std.testing.expectEqualDeep(expected.params, actual.params);
+    try std.testing.expectEqualDeep(expected.content, actual.content);
+    try std.testing.expectEqual(expected.start_offset, actual.start_offset);
+    try std.testing.expectEqual(expected.content_offset, actual.content_offset);
+    try std.testing.expectEqual(expected.end_offset, actual.end_offset);
+    try std.testing.expectEqualDeep(if (expected.kind == .binary) null else expected.text, actual.text);
+    try std.testing.expectEqual(expected.children.len, actual.children.len);
+    for (expected.children, actual.children) |left, right| try expectDecodedNode(left, right);
+}
+
+pub fn expectDecodedRecord(record: mzml.model.Record, groups: []const mzml.cv.Group, actual: mzml.model.Record, output: *const mzml.DecodedArrays) !void {
+    try expectDecodedNode(record.node, actual.node);
+    try std.testing.expectEqualStrings(record.id, actual.id);
+    try std.testing.expectEqual(record.index, actual.index);
+    try std.testing.expectEqual(record.default_array_length, actual.default_array_length);
+    try std.testing.expectEqual(record.binaryArrays().len, output.len());
+    var arrays = record.arrays(groups);
+    var position: usize = 0;
+    while (try arrays.next()) |array| : (position += 1) {
+        const decoded = output.get(position).?;
+        try std.testing.expectEqual(position, decoded.source_position);
+        try std.testing.expectEqualDeep(array.encoding, decoded.encoding);
+        switch (decoded.values) {
+            inline else => |values| {
+                const T = @typeInfo(@TypeOf(values)).pointer.child;
+                const expected = try std.testing.allocator.alloc(T, array.length);
+                defer std.testing.allocator.free(expected);
+                const wire_buffer = try std.testing.allocator.alloc(u8, array.node.child(.binary).?.text.?.len);
+                defer std.testing.allocator.free(wire_buffer);
+                const transformed = try std.testing.allocator.alloc(u8, try mzml.arrays.wireBound(T, array.length, array.encoding.pipeline));
+                defer std.testing.allocator.free(transformed);
+                _ = try array.decode(T, expected, .{ .wire = wire_buffer, .transformed = transformed });
+                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(values));
+            },
+        }
+    }
+}
+
+// Builds an index that must fail on the named limit.
+pub fn expectBuildLimit(source: mzml.IndexedReader.Source, options: mzml.IndexedReader.Options, name: mzml.Diagnostic.Limit) !void {
+    var report: ?mzml.Diagnostic = null;
+    try std.testing.expectError(error.LimitExceeded, mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, source, options, &report));
+    try std.testing.expectEqual(name, report.?.detail.limit.name);
+}
+
+pub const IndentedDocument = struct { bytes: []u8, spectrum_start: usize, chromatogram_start: usize, index_start: usize };
+
+pub fn indentedDocument(allocator: std.mem.Allocator, endian: ?std.builtin.Endian, padded: bool, spectra: usize) !IndentedDocument {
+    const spaces: [65537]u8 = @splat(' ');
+    const padding: usize = if (padded) spaces.len else 0;
+    const width: usize = if (endian != null) 2 else 1;
+    const bom: usize = if (endian != null) 2 else 0;
+    var source: std.Io.Writer.Allocating = .init(allocator);
+    defer source.deinit();
+    try source.writer.writeAll("<p:indexedmzML xmlns:p='http://psi.hupo.org/ms/mzml'>" ++ HEADER);
+    try source.writer.print("<spectrumList count='{d}' defaultDataProcessingRef='dp'>", .{spectra});
+    const spectrum_start = bom + width * source.written().len;
+    if (spectra != 0) try source.writer.writeAll("\r\n \t<spectrum id='a&amp;b' index='0' defaultArrayLength='0'/>");
+    try source.writer.writeAll(spaces[0..padding]);
+    try source.writer.writeAll("</spectrumList><chromatogramList xmlns:q='http://psi.hupo.org/ms/mzml' count='1' defaultDataProcessingRef='dp'>");
+    const chromatogram_start = bom + width * source.written().len;
+    try source.writer.writeAll(spaces[0..padding]);
+    try source.writer.writeAll("\r\n \t<q:chromatogram id='tic' index='0' defaultArrayLength='1'>" ++ ARRAYS ++ "</q:chromatogram></chromatogramList></run></mzML>");
+    const index_start = bom + width * source.written().len;
+    try source.writer.writeAll(spaces[0..padding]);
+    try source.writer.print("\r\n \t<p:indexList count='2'><p:index name='chromatogram'><p:offset idRef='tic'>{d}</p:offset></p:index><p:index name='spectrum'>", .{chromatogram_start});
+    try source.writer.writeAll(spaces[0..padding]);
+    if (spectra != 0) try source.writer.print("<p:offset idRef='a&amp;b'>{d}</p:offset>", .{spectrum_start});
+    try source.writer.print("</p:index></p:indexList><p:indexListOffset>{d}</p:indexListOffset><p:fileChecksum>0000000000000000000000000000000000000000</p:fileChecksum></p:indexedmzML><!-- <indexListOffset>fake -->", .{index_start});
+    const bytes = try allocator.alloc(u8, bom + width * source.written().len);
+    errdefer allocator.free(bytes);
+    if (endian) |order| utf16(bytes, source.written(), order) else @memcpy(bytes, source.written());
+    const checksum_start = bom + width * ((std.mem.indexOf(u8, source.written(), "<p:fileChecksum>") orelse return error.TestUnexpectedResult) + "<p:fileChecksum>".len);
+    var digest: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(bytes[0..checksum_start], &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    if (endian) |order| {
+        for (hex, 0..) |byte, i| std.mem.writeInt(u16, bytes[checksum_start + 2 * i ..][0..2], byte, order);
+    } else @memcpy(bytes[checksum_start..][0..hex.len], &hex);
+    return .{ .bytes = bytes, .spectrum_start = spectrum_start, .chromatogram_start = chromatogram_start, .index_start = index_start };
+}

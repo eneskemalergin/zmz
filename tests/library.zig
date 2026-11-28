@@ -6,9 +6,10 @@ const group = @import("suite_group").name;
 comptime {
     if (is("indexing")) {
         _ = @import("mzml/test_indexing.zig");
+    } else if (is("lookup")) {
+        _ = @import("mzml/test_encoded_lookup.zig");
     } else if (is("reading")) {
         _ = @import("mzml/test_reader.zig");
-        _ = @import("mzml/test_ownership.zig");
         _ = @import("mzml/test_events.zig");
         _ = @import("mzml/test_metadata.zig");
     } else if (is("writing")) {
@@ -17,6 +18,7 @@ comptime {
         _ = @import("binary/test_numpress.zig");
     } else if (is("building")) {
         _ = @import("mzml/test_construction.zig");
+        _ = @import("mzml/test_ownership.zig");
         _ = @import("cv/test_cv.zig");
         _ = package;
     } else @compileError("unknown suite group: " ++ group);

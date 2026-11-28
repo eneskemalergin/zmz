@@ -39,7 +39,7 @@ pub fn build(b: *std.Build) void {
     declared_version.addOption([]const u8, "text", @import("build.zig.zon").version);
     // The library suites in groups of similar run time, one executable each, so the build runs
     // them in parallel; a test runner runs one executable's tests one after another.
-    for ([_][]const u8{ "indexing", "reading", "writing", "building" }) |group| {
+    for ([_][]const u8{ "indexing", "lookup", "reading", "writing", "building" }) |group| {
         const library_tests_module = b.createModule(.{
             .root_source_file = b.path("tests/library.zig"),
             .target = target,

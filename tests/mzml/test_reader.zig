@@ -643,7 +643,7 @@ test "[regression] - [parameter namespaces]: parameters share their scope's decl
 
 test "[regression] - [mzML parameters]: group references resolve without searching every group" {
     const allocator = std.testing.allocator;
-    const groups = 20_000;
+    const groups = 2_000;
     var source: std.Io.Writer.Allocating = .init(allocator);
     defer source.deinit();
     const list_start = std.mem.indexOf(u8, support.HEADER, "<referenceableParamGroup id='encoding'>").?;
@@ -652,11 +652,12 @@ test "[regression] - [mzML parameters]: group references resolve without searchi
     try source.writer.writeAll(support.HEADER[list_start..]);
     try source.writer.writeAll("<spectrumList count='1' defaultDataProcessingRef='dp'><spectrum id='s' index='0' defaultArrayLength='1'>" ++
         "<binaryDataArrayList count='1'><binaryDataArray encodedLength='12'><referenceableParamGroupRef ref='encoding'/>");
-    // 50 references to the last group: without the cached group positions, R * (G + 3)
+    // 500 references to the last group: without the cached group positions, R * (G + 3)
     // comparisons would exceed the expansion budget.
-    for (0..50) |_| try source.writer.writeAll("<referenceableParamGroupRef ref=' g19999 '/>");
+    comptime std.debug.assert(500 * (groups + 3) > mzml.cv.EXPANSION_WORK);
+    for (0..500) |_| try source.writer.writeAll("<referenceableParamGroupRef ref=' g1999 '/>");
     try source.writer.writeAll("<binary>AAAAAAAA8D8=</binary></binaryDataArray></binaryDataArrayList></spectrum></spectrumList></run></mzML>");
-    const document = try std.mem.replaceOwned(u8, allocator, source.written(), "referenceableParamGroupList count='1'", "referenceableParamGroupList count='20001'");
+    const document = try std.mem.replaceOwned(u8, allocator, source.written(), "referenceableParamGroupList count='1'", "referenceableParamGroupList count='2001'");
     defer allocator.free(document);
 
     var input = std.Io.Reader.fixed(document);
@@ -670,7 +671,7 @@ test "[regression] - [mzML parameters]: group references resolve without searchi
     try std.testing.expectEqual(@as(?usize, groups - 1), record.binaryArrays()[0].params[1].group_ref.position);
 
     // A repeated ID gets no position, so referencing it still reports the duplicate.
-    const repeated = try std.mem.replaceOwned(u8, allocator, document, "id='g19998'", "id='g19999'");
+    const repeated = try std.mem.replaceOwned(u8, allocator, document, "id='g1998'", "id='g1999'");
     defer allocator.free(repeated);
     var repeated_input = std.Io.Reader.fixed(repeated);
     var repeated_reader = try mzml.StreamReader.init(allocator, &repeated_input, .{});
@@ -2886,7 +2887,8 @@ test "[property] - [mzML reader]: reports the same needed for a skipped text run
         for (limits) |limit| {
             const expected = try readArrayText(source, null, .skip, .{ .binary_text_bytes = limit });
             if (expected.limit != null) refused += 1;
-            for ([_]usize{ 7, 1000, 4096, 65_536, 70_001 }) |buffer_len|
+            // Tiny buffers are covered by the short text below, split at every offset.
+            for ([_]usize{ 1000, 4096, 65_536, 70_001 }) |buffer_len|
                 try std.testing.expectEqualDeep(expected, try readArrayText(source, buffer_len, .skip, .{ .binary_text_bytes = limit }));
         }
         try std.testing.expect(refused >= 6);
@@ -2931,7 +2933,8 @@ test "[edge] - [mzML reader]: gives the same values and errors for encodedLength
     for (declarations, 0..) |declaration, d| {
         const source = try arrayTextDocument(std.testing.allocator, text, declaration, TEXT_VALUES);
         defer std.testing.allocator.free(source);
-        for (cases, 0..) |limits, c| for (std.enums.values(TextPath), 0..) |path, p| for (TEXT_BUFFERS) |buffer_len| {
+        // Buffer splits are the other tests' subject; one whole read and one split read suffice here.
+        for (cases, 0..) |limits, c| for (std.enums.values(TextPath), 0..) |path, p| for ([_]?usize{ null, 1024 }) |buffer_len| {
             const outcome = try readArrayText(source, buffer_len, path, limits);
             // The record_bytes count includes the attribute itself, so it compares per declaration.
             if (buffer_len == null and (d == 0 or limits.record_bytes != default_limits.record_bytes)) expected[c][p] = outcome;
