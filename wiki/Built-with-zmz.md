@@ -5,7 +5,9 @@ zmz exists because I kept writing the same mzML layer for every tool I built. Th
 <p align="center">
   <a href="https://github.com/eneskemalergin/mzValidate"><img src="https://raw.githubusercontent.com/eneskemalergin/mzValidate/main/assets/mzvalidate-icon.svg" alt="mzValidate" width="96"></a>
   &nbsp;&nbsp;
-  <a href="https://github.com/eneskemalergin/mzarc"><img src="https://raw.githubusercontent.com/eneskemalergin/mzarc/main/assets/mzarc-orbit-mark.svg" alt="mzarc" width="96"></a>
+  <a href="https://github.com/eneskemalergin/mzarc"><img src="https://raw.githubusercontent.com/eneskemalergin/mzarc/main/assets/mzarc-icon.svg" alt="mzArc" width="96"></a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/eneskemalergin/mzDiff"><img src="https://raw.githubusercontent.com/eneskemalergin/mzDiff/main/assets/mzdiff-icon.svg" alt="mzDiff" width="96"></a>
 </p>
 
 ## mzValidate
@@ -23,6 +25,20 @@ zmz exists because I kept writing the same mzML layer for every tool I built. Th
 - `StreamReader` with an array selector, so it decodes only the arrays it archives;
 - `DecodedArrays`, reused for the whole file, so a run of any size compresses in flat memory;
 - the record helpers and `model.Terms` for the metadata each archived spectrum keeps.
+
+## mzDiff
+
+[mzDiff](https://github.com/eneskemalergin/mzDiff) compares a reference mzML with an output under test and reports every difference that changes what a reader would get, classed by severity. It needs both files' numbers side by side and ignores the bookkeeping two converters never agree on:
+
+- `StreamReader` with `DecodedArrays`, so it compares decoded values, not their Base64 or compression;
+- `cv` lookups, so a parameter compares by its term, not by how a file spells its name.
+
+## Not public yet
+
+Three more tools are built on zmz and will be published later:
+
+- **mzBridge** converts Thermo `.raw` files and Bruker timsTOF `.d` directories to indexed mzML. It writes through `Builder` and `Writer`, with each array encoded while it is written.
+- **mzVigil**, a DIA extraction engine, and **mzScry**, a DDA search engine, read their runs through `StreamReader` and `DecodedArrays`, with `cv` for the metadata they rely on.
 
 ## Add yours
 

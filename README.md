@@ -125,13 +125,24 @@ Six mzML libraries read the same real files through their own public APIs. Every
 <p align="center">
   <a href="https://github.com/eneskemalergin/mzValidate"><img src="https://raw.githubusercontent.com/eneskemalergin/mzValidate/main/assets/mzvalidate-icon.svg" alt="mzValidate" width="72"></a>
   &nbsp;
-  <a href="https://github.com/eneskemalergin/mzarc"><img src="https://raw.githubusercontent.com/eneskemalergin/mzarc/main/assets/mzarc-orbit-mark.svg" alt="mzarc" width="72"></a>
+  <a href="https://github.com/eneskemalergin/mzarc"><img src="https://raw.githubusercontent.com/eneskemalergin/mzarc/main/assets/mzarc-icon.svg" alt="mzArc" width="72"></a>
+  &nbsp;
+  <a href="https://github.com/eneskemalergin/mzDiff"><img src="https://raw.githubusercontent.com/eneskemalergin/mzDiff/main/assets/mzdiff-icon.svg" alt="mzDiff" width="72"></a>
+  &nbsp;
+  <img src="assets/built-with/mzbridge-private.svg" alt="mzBridge (private)" width="72">
+  &nbsp;
+  <img src="assets/built-with/mzvigil-private.svg" alt="mzVigil (private)" width="72">
+  &nbsp;
+  <img src="assets/built-with/mzscry-private.svg" alt="mzScry (private)" width="72">
 </p>
 
 - **[mzValidate](https://github.com/eneskemalergin/mzValidate)** validates mzML files in one streaming pass, on zmz's XML events, Base64, zlib, and SHA-1.
-- **[mzarc](https://github.com/eneskemalergin/mzarc)** compresses mass-spectrometry spectra with domain-specific codecs, decoding only the arrays it archives.
+- **[mzArc](https://github.com/eneskemalergin/mzarc)** compresses mass-spectrometry spectra with domain-specific codecs, decoding only the arrays it archives.
+- **[mzDiff](https://github.com/eneskemalergin/mzDiff)** compares two mzML files and reports every difference a reader would see, spectrum by spectrum and array by array.
+- **mzBridge** converts Thermo `.raw` files and Bruker timsTOF `.d` directories to indexed mzML, writing through zmz.
+- **mzVigil** is a DIA extraction engine, and **mzScry** a DDA search engine; both read their mzML runs through zmz.
 
-Both move to zmz in their next releases. [Built with zmz](https://github.com/eneskemalergin/zmz/wiki/Built-with-zmz) says what each one uses; open an issue to add yours.
+The tools with a lock are not public yet. [Built with zmz](https://github.com/eneskemalergin/zmz/wiki/Built-with-zmz) says what each one uses; open an issue to add yours.
 
 ## Status and limits
 
