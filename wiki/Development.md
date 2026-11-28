@@ -22,7 +22,7 @@ Build options:
 
 ```mermaid
 flowchart TD
-    root["src/root.zig<br/>exports mzml"] --> mzml
+    root["src/root.zig<br/>exports mzml<br/>and the shared modules"] --> mzml
     subgraph mzml ["src/mzml: the mzML layer"]
         direction LR
         readers["stream_reader, events,<br/>indexed_reader"]
@@ -34,6 +34,7 @@ flowchart TD
     mzml --> xml["src/xml/mzml_adapter<br/>XML cursor and writer"]
     mzml --> binary["src/binary<br/>base64, zlib, numpress,<br/>arrays, encoding, sha1"]
     mzml --> cv["src/cv<br/>parameters, vocabulary,<br/>resolver, OBO parser"]
+    mzml --> shared["src/number, id_index,<br/>input, diagnostic_id"]
     binary --> zipir[(zipir)]
 ```
 
@@ -41,6 +42,7 @@ flowchart TD
 - **`src/binary`** has the codecs. Nothing in it allocates except the zlib state and `arrays.Encoder`.
 - **`src/cv`** has parameters as written (`source.zig`), the vocabulary tables and their generated data, the OBO parser, and the resolver.
 - **`src/mzml`** builds the format on top: the model, the readers sharing one engine, the writer, and the builder.
+- **The shared files at the top of `src/`** serve every format: `number.zig` (the strict decimal grammar), `id_index.zig` (the compact ID index), `input.zig` (bytes or a file to read spans from), and `diagnostic_id.zig` (the numbered causes every format reports). `root.zig` exports `cv` and the codecs at the top as well, so `zmz.cv` and `zmz.mzml.cv` are the same module.
 - **`tests/`** holds tests of public behavior, one suite per area, with small fixtures under `tests/mzml/data`. Tests never read files outside the repository.
 - **`examples/`**, **`tools/`**, and **`bench/`** are programs built with the library and tested with it.
 - **`vocabularies/`** records where the bundled tables came from: manifest, release history, and the update procedure.

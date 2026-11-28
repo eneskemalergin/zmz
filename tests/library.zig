@@ -38,4 +38,9 @@ const package = struct {
         const text = try std.fmt.bufPrint(&buffer, "{f}", .{zmz.version});
         try std.testing.expectEqualStrings(@import("declared_version").text, text);
     }
+
+    test "[unit] - [package]: names shared modules at the root and in the mzML namespace alike" {
+        inline for (.{ "cv", "base64", "zlib", "numpress", "arrays", "sha1" }) |name|
+            try std.testing.expect(@field(zmz, name) == @field(zmz.mzml, name));
+    }
 };

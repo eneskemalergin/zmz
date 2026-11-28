@@ -13,15 +13,13 @@ const StreamReader = @import("stream_reader.zig").StreamReader;
 const DecodedArrays = @import("decoded_arrays.zig");
 const Diagnostic = @import("diagnostic.zig");
 const Engine = @import("internal/reader_engine.zig");
-const IdIndex = @import("internal/id_index.zig").IdIndex;
+const IdIndex = @import("../id_index.zig").IdIndex;
+const seekable = @import("../input.zig");
 
 const IndexedReader = @This();
 
 /// Immutable bytes or a regular-file handle, borrowed until `deinit`.
-pub const Source = union(enum) {
-    bytes: []const u8,
-    file: struct { handle: std.Io.File, io: std.Io },
-};
+pub const Source = seekable.Source;
 
 pub const Policy = enum { rebuild, open_embedded };
 
@@ -103,17 +101,13 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     // Entry positions and ID offsets are 32 bits.
     if (options.records > std.math.maxInt(u32) or options.index_bytes > std.math.maxInt(u32))
         return error.InvalidOptions;
-    const stamp = switch (source) {
-        .bytes => null,
-        .file => |file| try file.handle.stat(file.io),
-    };
-    if (stamp) |stat| if (stat.kind != .file) return error.UnsupportedSource;
+    const stamp = try seekable.stamp(source);
     var self: IndexedReader = .{
         .allocator = allocator,
         .arena = .init(allocator),
         .source = source,
         .options = options,
-        .size = if (stamp) |stat| stat.size else source.bytes.len,
+        .size = seekable.size(source, stamp),
         .stamp = stamp,
         .remaining = options.index_bytes,
     };
@@ -876,21 +870,11 @@ fn inputError(self: *IndexedReader, input: *const FragmentInput, err: Error) Err
 }
 
 fn checkSource(self: *const IndexedReader) Error!void {
-    if (self.source == .file) {
-        const file = self.source.file;
-        const current = try file.handle.stat(file.io);
-        const original = self.stamp.?;
-        if (current.size != original.size or current.inode != original.inode or
-            !std.meta.eql(current.mtime, original.mtime)) return error.StaleSource;
-    }
+    try seekable.check(self.source, self.stamp);
 }
 
 fn readAt(self: *const IndexedReader, output: []u8, offset: u64) Error!void {
-    if (offset > self.size or output.len > self.size - offset) return error.TruncatedSource;
-    switch (self.source) {
-        .bytes => |bytes| @memcpy(output, bytes[@intCast(offset)..][0..output.len]),
-        .file => |file| if (try file.handle.readPositionalAll(file.io, output, offset) != output.len) return error.TruncatedSource,
-    }
+    try seekable.readAt(self.source, self.size, output, offset);
 }
 
 fn charge(self: *IndexedReader, bytes: usize) Error!void {

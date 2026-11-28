@@ -1,10 +1,18 @@
-//! Exposes the package's format modules. Targets are little-endian: array bytes are used in
-//! place, with no byte swapping.
+//! Exposes the package's format modules and the modules they share. Targets are little-endian:
+//! array bytes are used in place, with no byte swapping.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
 pub const mzml = @import("mzml/mzml.zig");
+
+// Shared by every format; `zmz.mzml` re-exports the same declarations, which its types use.
+pub const cv = @import("cv/cv.zig");
+pub const base64 = @import("binary/base64.zig");
+pub const zlib = @import("binary/zlib.zig");
+pub const numpress = @import("binary/numpress.zig");
+pub const arrays = @import("binary/arrays.zig");
+pub const sha1 = @import("binary/sha1.zig");
 
 /// The package version, as build.zig.zon declares it.
 pub const version: std.SemanticVersion = std.SemanticVersion.parse(@import("package_options").version) catch
@@ -18,7 +26,9 @@ test {
     _ = @import("binary/core.zig");
     _ = @import("binary/zlib.zig");
     _ = @import("mzml/decoded_arrays.zig");
-    _ = @import("mzml/internal/id_index.zig");
+    _ = @import("id_index.zig");
+    _ = @import("number.zig");
+    _ = @import("input.zig");
     _ = @import("mzml/internal/reader_engine.zig");
     _ = @import("xml/mzml_adapter.zig");
 }

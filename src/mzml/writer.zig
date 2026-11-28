@@ -17,7 +17,7 @@ const xml = @import("../xml/mzml_adapter.zig");
 const model = @import("model.zig");
 const schema = @import("schema.zig");
 const Diagnostic = @import("diagnostic.zig");
-const IdIndex = @import("internal/id_index.zig").IdIndex;
+const IdIndex = @import("../id_index.zig").IdIndex;
 
 const Writer = @This();
 

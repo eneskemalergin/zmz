@@ -3,7 +3,7 @@
 //! matches the previous ID's is stored as the change of each integer, one or two bytes each; any
 //! other ID, and the first of every block, is stored whole. Decoding an ID reads at most `BLOCK`
 //! records, and reading IDs in order reads one each. A position is the ID's insertion order, so
-//! positions and the map's keys are 32 bits. The module is internal: the writer and
+//! positions and the map's keys are 32 bits. The module is internal: the mzML writer and
 //! `IndexedReader` index records with it.
 
 const std = @import("std");
