@@ -8,6 +8,7 @@ pub const Block = @import("block.zig");
 pub const Diagnostic = @import("diagnostic.zig");
 pub const Line = Block.Line;
 pub const Kind = Block.Kind;
+pub const Param = Block.Param;
 pub const Precursor = Block.Precursor;
 pub const PeakOutput = Block.PeakOutput;
 pub const Range = Block.Range;

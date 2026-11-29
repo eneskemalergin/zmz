@@ -38,7 +38,7 @@ pub const Id = enum(u16) {
         return switch (self) {
             .out_of_memory => "allocation failed",
             .limit_exceeded => "configured limit exceeded",
-            .xml_encoding_unavailable => "XML character encoding is not supported",
+            .xml_encoding_unavailable => "character encoding is not supported",
             .array_encoding_unavailable => "array encoding is not supported",
             .missing_attribute => "operation needs an absent attribute",
             .invalid_base64 => "Base64 decoding failed",

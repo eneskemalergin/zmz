@@ -78,6 +78,8 @@ After its first failure, a `StreamReader`, `Events`, or `Writer` returns `Failed
 
 ## The IDs
 
+The same IDs serve [MGF](MGF) as well, so a code means the same thing in either format.
+
 | ID | Name |
 |---|---|
 | ZMZ0001 | `out_of_memory` |

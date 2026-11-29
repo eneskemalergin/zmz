@@ -46,6 +46,7 @@ pub fn idOf(code: anyerror) Id {
         error.OutputTooSmall => .buffer_error,
         error.StaleSource => .source_changed,
         error.UnsupportedSource => .unsupported_source,
+        error.UnsupportedEncoding => .xml_encoding_unavailable,
         else => .io_failed,
     };
 }

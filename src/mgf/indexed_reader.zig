@@ -35,7 +35,7 @@ pub const OwnedBlock = struct {
 
     pub fn deinit(self: *OwnedBlock) void {
         self.allocator.free(self.block.bytes);
-        self.allocator.free(self.block.spans);
+        self.allocator.free(self.block.params);
         self.* = undefined;
     }
 };
@@ -62,6 +62,14 @@ pub fn build(allocator: std.mem.Allocator, source: Source, options: Options) Err
 /// As `build`, and saves the failure's report in `failure`.
 pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options: Options, failure: *?Diagnostic) Error!IndexedReader {
     failure.* = null;
+    // Every failure saves a report, those before reading starts too.
+    return buildReporting(allocator, source, options, failure) catch |err| {
+        if (failure.* == null) failure.* = .{ .id = Diagnostic.idOf(err), .code = err, .operation = .index };
+        return err;
+    };
+}
+
+fn buildReporting(allocator: std.mem.Allocator, source: Source, options: Options, failure: *?Diagnostic) Error!IndexedReader {
     // Block positions are 32 bits.
     if (options.records > std.math.maxInt(u32)) return error.InvalidOptions;
     const stamp = try seekable.stamp(source);
@@ -116,17 +124,19 @@ pub fn diagnostic(self: *const IndexedReader) ?Diagnostic {
     return self.failure;
 }
 
-/// The block at `position`, or null past the end.
+/// The block at `position`, or null past the end. Each lookup's failure replaces the report.
 pub fn at(self: *IndexedReader, allocator: std.mem.Allocator, position: usize) Error!?OwnedBlock {
+    self.failure = null;
     if (position >= self.entries.items.len) return null;
-    return try self.load(allocator, self.entries.items[position]);
+    return self.load(allocator, self.entries.items[position]) catch |err| self.fail(err, .none);
 }
 
 /// The block whose TITLE is `title`, or null when no block has it; AmbiguousId when several do.
 pub fn byTitle(self: *IndexedReader, allocator: std.mem.Allocator, title: []const u8) Error!?OwnedBlock {
+    self.failure = null;
     if (self.repeated.contains(title)) return self.fail(error.AmbiguousId, .none);
     const found = self.titles.find(title) orelse return null;
-    return try self.load(allocator, self.entries.items[self.title_blocks.items[found]]);
+    return self.load(allocator, self.entries.items[self.title_blocks.items[found]]) catch |err| self.fail(err, .none);
 }
 
 fn add(self: *IndexedReader, block: *const Block) Error!void {
@@ -157,33 +167,22 @@ fn load(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry) Error!
     const bytes = try allocator.alloc(u8, entry.len);
     errdefer allocator.free(bytes);
     try seekable.readAt(self.source, self.size, bytes, entry.offset);
-    // The span holds the lines before the block and the block, as the reader returned them.
-    var spans: std.ArrayList(Block.Span) = .empty;
-    errdefer spans.deinit(allocator);
-    var in_block = false;
-    var peaks: usize = 0;
-    var start: usize = 0;
-    while (start < bytes.len) {
-        const newline = std.mem.indexOfScalarPos(u8, bytes, start, '\n');
-        const next = if (newline) |n| n + 1 else bytes.len;
-        var text_end = if (newline) |n| n else bytes.len;
-        if (text_end > start and bytes[text_end - 1] == '\r') text_end -= 1;
+    // The span holds the lines before the block and the block, as the reader returned them; the
+    // builder reads them as the reader did.
+    var params: std.ArrayList(Block.Param) = .empty;
+    errdefer params.deinit(allocator);
+    var builder: Block.Builder = .init(false);
+    var position: usize = 0;
+    while (position < bytes.len) {
+        const start = position;
+        const end = Block.nextLine(bytes, start);
+        position = end.next;
         var text_start = start;
-        if (entry.offset == 0 and start == 0 and std.mem.startsWith(u8, bytes[0..text_end], "\xEF\xBB\xBF")) text_start = 3;
-        const kind = Block.classify(bytes[text_start..text_end], in_block);
-        if (kind == .begin) in_block = true;
-        peaks += @intFromBool(kind == .peak);
-        try spans.append(allocator, .{ .start = @intCast(text_start), .len = @intCast(text_end - text_start), .kind = kind });
-        start = next;
+        if (start == 0 and entry.offset == 0 and std.mem.startsWith(u8, bytes[0..end.text_end], Block.BOM)) text_start = Block.BOM.len;
+        _ = try builder.add(allocator, &params, bytes[text_start..end.text_end], @intCast(text_start), @intCast(end.next));
     }
-    const owned_spans = try spans.toOwnedSlice(allocator);
-    return .{ .allocator = allocator, .block = .{
-        .bytes = bytes,
-        .spans = owned_spans,
-        .peak_count = peaks,
-        .first_line = entry.first_line,
-        .offset = entry.offset,
-    } };
+    const owned = try params.toOwnedSlice(allocator);
+    return .{ .allocator = allocator, .block = builder.block(bytes, owned, entry.first_line, entry.offset) };
 }
 
 fn charge(self: *IndexedReader, bytes: usize) Error!void {

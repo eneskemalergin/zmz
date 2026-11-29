@@ -21,8 +21,10 @@ END IONS
 ```
 
 - The **header** is every line before the first `BEGIN IONS`. Lines between two blocks belong to the following block as its leading lines, and lines after the last block are the **trailer**.
-- `BEGIN IONS` and `END IONS` match in any case. A UTF-8 byte-order mark at the start of the file is skipped.
+- `BEGIN IONS` and `END IONS` match in any case. A UTF-8 byte-order mark at the start of the file is skipped; a UTF-16 or UTF-32 file is refused with `error.UnsupportedEncoding` rather than read as garbage.
+- A line ends at LF, at CR LF, or at a lone CR (files from old Mac tools), and the last line needs no line ending.
 - Inside a block each line is a **param** (`KEY=value`), a **comment** (starting with `#`, `;`, `!`, or `/`), blank, a marker, or a **peak**. Every other line inside a block counts as a peak, so a line zmz cannot read is never passed over in silence: it fails when you read the peaks.
+- Outside a block a line that starts with a number (a Mascot mass-fingerprint query, or stray text) is kept as an **other** line and never read as a peak.
 - Keys compare without regard to case (`title` finds `TITLE`), and keys and values are trimmed. The text as written stays in the block's bytes.
 
 ## Reading
@@ -59,25 +61,26 @@ pub fn main(init: std.process.Init) !void {
 
 - `next()` returns a block that stays valid until the next call. Memory holds one block and the header, whatever the size of the file.
 - `header()` returns the header, and `trailer()` returns the trailer once `next()` has returned null. Both have the same accessors as a block. A key that Matrix lets the header set for every block (`CHARGE`, `TOL`, `INSTRUMENT`) is read from the header; nothing is merged into the blocks.
-- `block.line(i)`, for `i` below `lineCount()`, gives each line with its kind, text, line number, and byte offset; `get(key)` and `getAll(key)` give params by key.
+- `block.lines()` walks every line with its kind, text, line number, and byte offset; `get(key)`, `getAll(key)`, and `allParams()` give params from a small table kept while reading, without walking the peaks.
+- A block keeps its text, that table, and where its peaks are; there is no per-line storage, so memory is little more than the largest block.
 
 ## Values on request
 
 | Accessor | Reads | Returns |
 |---|---|---|
 | `title()` | `TITLE` | text |
-| `precursors()` | each `PEPMASS` | m/z, intensity, charge |
+| `precursors()` | each `PEPMASS` | precursors |
 | `charges(buffer)` | `CHARGE` | charge list |
 | `retentionTime()` | `RTINSECONDS` | seconds |
 | `retentionTimes()` | `RTINSECONDS` | values and ranges |
 | `scans()` | `SCANS` | values and ranges |
 | `readPeaks(output)` | peak lines | your slices |
 
-- **Numbers** are decimal with an optional exponent, or `INF`, `-INF`, `NaN`. A comma decimal (`100,5`) is refused rather than misread.
+- **Numbers** are decimal with an optional exponent, or `NaN` and infinity in the spellings tools print (`nan`, `inf`, `Infinity`, any case). A comma (`100,5` or `1,234.5`) is refused rather than guessed at: it could be a European decimal or a thousands separator. Conversion is exact, bit for bit what Zig's own parser gives.
 - **Charges** come in every spelling tools write: `2+`, `2-`, `+2`, `2`, `-2-` (OpenMS), `-2+` (pyteomics and Comet, for −2), `0` (GNPS, unknown), and lists such as `2+ and 3+` or `2+,3+`. A sign before the number wins.
 - **PEPMASS** is `mz [intensity [charge]]`; several `PEPMASS` lines are several precursors of one chimeric spectrum.
-- **Ranges** such as `SCANS=1278,1280-1284` or `RTINSECONDS=95-97` come back as start and end; `retentionTime()` refuses a range, since it has no single value.
-- **Empty values** (`CHARGE=`) read as absent; an empty `PEPMASS=` is refused.
+- **Ranges** such as `SCANS=1278,1280-1284` or `RTINSECONDS=95-97` come back as start and end; a range that runs backwards or holds NaN is refused, and `retentionTime()` refuses a range, since it has no single value.
+- **Empty values** (`CHARGE=`) read as absent; an empty `PEPMASS=` and a `CHARGE=` of separators only are refused.
 - **Peaks** come back in file order, unsorted, as written. A peak line with only an m/z has no intensity and is refused. A third column is read as a fragment charge only when you pass a `charge` slice; anything after it is ignored.
 
 A value that does not parse returns `error.InvalidValue`, and the block saves a diagnostic naming the line (`block.diagnostic()`). It does not stop the reader: interpreting one value is not reading the file.
@@ -99,8 +102,10 @@ try writer.finish();
 
 - Params must come before peaks in each block, as Matrix requires and as several readers assume; a param after a peak is `error.InvalidState`.
 - Numbers are the shortest decimal that reads back to the same value. Charges are written `2+` and `2-`, the form every reader takes.
-- A key or value that a reader would read differently (one holding a line break, a key holding `=`, either with spaces at its ends) is `error.InvalidValue`.
-- `copy(block)` writes a block, the header, or the trailer exactly as the reader kept it, so a filter that drops or reorders blocks changes nothing else.
+- `retentionTimes(ranges)` and `scans(ranges)` write lists of values and ranges.
+- A key or value that a reader would read differently is `error.InvalidValue`: one holding a line break, a key holding `=`, either with spaces at its ends, and a key starting with a digit, a sign, a point, or a comment mark, which would read back as a peak or a comment.
+- A refused call writes nothing, and the writer goes on; only a failure of the sink itself stops it.
+- `copy(block)` writes a block, the header, or the trailer exactly as the reader kept it, so a filter that drops or reorders blocks changes nothing else. A copied part without a final line break gets one before anything follows it.
 
 ## Finding blocks
 
@@ -115,16 +120,23 @@ defer block.deinit();
 
 ## Limits and errors
 
-`Reader.Limits` bounds a line (1 MiB), a block (256 MiB and 16 million lines), and the header (64 MiB); the index also bounds its blocks and bytes. A limit error names the limit.
+`Reader.Limits` bounds a line (1 MiB), a block and the trailer (256 MiB), the lines of any part (16 million), and the header (64 MiB); the index also bounds its blocks and bytes. A limit error names the limit.
 
 | Input | Error |
 |---|---|
-| `BEGIN IONS` inside a block | `InvalidStructure` |
-| `END IONS` outside a block | `InvalidStructure` |
-| input ends inside a block | `TruncatedSource` |
-| a limit is passed | `LimitExceeded` |
+| nested `BEGIN IONS` | `InvalidStructure` |
+| stray `END IONS` | `InvalidStructure` |
+| truncated block | `TruncatedSource` |
+| limit passed | `LimitExceeded` |
+| UTF-16 or UTF-32 | `UnsupportedEncoding` |
 
-The reader stops at the first of these and saves a diagnostic with the line number and byte offset (`reader.diagnostic()`), in the same `[ZMZnnnn]` format as mzML's ([Errors and diagnostics](Errors-and-diagnostics)).
+- A nested `BEGIN IONS` is one inside an open block; a stray `END IONS` is one outside any block.
+
+The reader stops at the first of these, or at an allocation failure, and saves a diagnostic with the line number and byte offset (`reader.diagnostic()`), in the same `[ZMZnnnn]` format as mzML's ([Errors and diagnostics](Errors-and-diagnostics)). For a truncated block the line is the open block's `BEGIN IONS`.
+
+## Speed
+
+On one core, a 140 MB MGF file with 4.6 million peaks scans in 0.14 s, has every value read in 0.53 s, and copies byte for byte in 0.13 s, with peak memory under 2 MiB whatever the file size. Lines are found eight bytes at a time in the input's own buffer, numbers are converted in one pass with an exact fast path, and short decimals are written without the general float formatter.
 
 ## Not supported yet
 

@@ -1,10 +1,12 @@
 //! Streams MGF from a `std.Io.Reader`: the header (every line before the first `BEGIN IONS`), then
 //! each block with the lines before it, then the trailer. Every byte is kept: a block's bytes run
-//! from its first leading line through its `END IONS` line ending. Memory is bounded by the largest
-//! block and the header, under `Limits`.
+//! from its first leading line through its `END IONS` line ending. Memory is the largest block and
+//! the header, under `Limits`; lines are found in the input's buffer, many per refill, and copied
+//! into the block once.
 //!
 //! A `BEGIN IONS` inside a block or an `END IONS` outside one is InvalidStructure; the input ending
-//! inside a block is TruncatedSource; each saves a `Diagnostic` and the first error sticks.
+//! inside a block is TruncatedSource; input that starts with a UTF-16 or UTF-32 byte-order mark is
+//! UnsupportedEncoding. Each saves a `Diagnostic`, and the first error sticks.
 
 const std = @import("std");
 const Block = @import("block.zig");
@@ -15,61 +17,70 @@ const Reader = @This();
 pub const Limits = struct {
     /// Bytes in one line, its line ending included.
     line_bytes: usize = 1024 * 1024,
-    /// Bytes in one block, its leading lines included.
+    /// Bytes in one block, its leading lines included, and in the trailer.
     block_bytes: usize = 256 * 1024 * 1024,
-    /// Lines in one block, its leading lines included.
+    /// Lines in one block, its leading lines included, in the header, and in the trailer.
     lines: usize = 16_000_000,
-    /// Bytes in the header, and separately in the trailer.
+    /// Bytes in the header.
     header_bytes: usize = 64 * 1024 * 1024,
 };
 
 pub const Options = struct { limits: Limits = .{} };
 
-pub const Error = error{ OutOfMemory, ReadFailed, LimitExceeded, InvalidStructure, TruncatedSource, FailedState };
+pub const Error = error{ OutOfMemory, ReadFailed, LimitExceeded, InvalidStructure, TruncatedSource, UnsupportedEncoding, FailedState };
 
 const Part = struct {
     bytes: std.ArrayList(u8) = .empty,
-    spans: std.ArrayList(Block.Span) = .empty,
-    block: Block = .{ .bytes = &.{}, .spans = &.{}, .peak_count = 0, .first_line = 1, .offset = 0 },
+    params: std.ArrayList(Block.Param) = .empty,
+    builder: Block.Builder = .init(false),
+    first_line: u64 = 1,
+    offset: u64 = 0,
+    block: Block = .{ .bytes = &.{}, .params = &.{}, .line_count = 0, .peak_count = 0, .first_line = 1, .offset = 0 },
 
     fn deinit(self: *Part, allocator: std.mem.Allocator) void {
         self.bytes.deinit(allocator);
-        self.spans.deinit(allocator);
+        self.params.deinit(allocator);
     }
 
-    fn clear(self: *Part) void {
+    fn reset(self: *Part, in_block: bool, first_line: u64, offset: u64) void {
         self.bytes.clearRetainingCapacity();
-        self.spans.clearRetainingCapacity();
+        self.params.clearRetainingCapacity();
+        self.builder = .init(in_block);
+        self.first_line = first_line;
+        self.offset = offset;
     }
 
-    fn finish(self: *Part, first_line: u64, offset: u64) *Block {
-        var peaks: usize = 0;
-        for (self.spans.items) |span| peaks += @intFromBool(span.kind == .peak);
-        self.block = .{ .bytes = self.bytes.items, .spans = self.spans.items, .peak_count = peaks, .first_line = first_line, .offset = offset };
+    fn finish(self: *Part) *Block {
+        self.block = self.builder.block(self.bytes.items, self.params.items, self.first_line, self.offset);
         return &self.block;
     }
 };
 
-const State = enum { start, between, in_block, done, failed };
+const Stage = enum { start, header, leading, in_block, done, failed };
+const Which = enum { head, current };
 
 allocator: std.mem.Allocator,
 input: *std.Io.Reader,
 options: Options,
-state: State = .start,
+stage: Stage = .start,
 head: Part = .{},
 current: Part = .{},
 tail: Part = .{},
-/// The number of the next line to read, and the input offset of its first byte.
+/// The number of the next line, and the input offset of the next unread byte.
 line_number: u64 = 1,
 offset: u64 = 0,
+/// A line begun in the part's bytes at `pending` whose end is not read yet; `pending_cr` when its
+/// bytes end with a CR that an LF may still follow.
+pending: ?usize = null,
+pending_cr: bool = false,
 failure: ?Diagnostic = null,
 
 /// Call deinit even after a failure.
 pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader, options: Options) error{InvalidOptions}!Reader {
     const limits = options.limits;
-    // Line spans are 32 bits.
+    // Offsets in a part and line indexes are 32 bits.
     if (limits.block_bytes > std.math.maxInt(u32) or limits.header_bytes > std.math.maxInt(u32) or
-        limits.line_bytes == 0 or limits.lines == 0) return error.InvalidOptions;
+        limits.lines > std.math.maxInt(u32) or limits.line_bytes == 0 or limits.lines == 0) return error.InvalidOptions;
     return .{ .allocator = allocator, .input = input, .options = options };
 }
 
@@ -82,34 +93,27 @@ pub fn deinit(self: *Reader) void {
 
 /// The lines before the first block, read on the first call.
 pub fn header(self: *Reader) Error!*Block {
-    if (self.state == .start) try self.readHeader();
-    if (self.state == .failed) return error.FailedState;
+    if (self.stage == .start) try self.readHeader();
+    if (self.stage == .failed) return error.FailedState;
     return &self.head.block;
 }
 
 /// The next block, valid until the next call or deinit; null at the end of the input.
 pub fn next(self: *Reader) Error!?*Block {
-    if (self.state == .start) try self.readHeader();
-    switch (self.state) {
+    if (self.stage == .start) try self.readHeader();
+    switch (self.stage) {
         .failed => return error.FailedState,
         .done => return null,
-        .start => unreachable,
-        .between => {
-            self.current.clear();
-            const first_line = self.line_number;
-            const offset = self.offset;
-            if (!try self.readLeading()) {
-                std.mem.swap(Part, &self.current, &self.tail);
-                _ = self.tail.finish(first_line, offset);
-                self.state = .done;
-                return null;
-            }
-            self.current.block.first_line = first_line;
-            self.current.block.offset = offset;
-        },
+        .leading => self.current.reset(false, self.line_number, self.offset),
         .in_block => {},
+        .start, .header => unreachable,
     }
-    return try self.readBlock();
+    if (try self.guard(self.run(.current))) return self.current.finish();
+    // The input ended before a marker: the lines read are the trailer.
+    std.mem.swap(Part, &self.current, &self.tail);
+    _ = self.tail.finish();
+    self.stage = .done;
+    return null;
 }
 
 /// The lines after the last block; empty until next() has returned null.
@@ -123,117 +127,269 @@ pub fn diagnostic(self: *const Reader) ?Diagnostic {
 }
 
 fn readHeader(self: *Reader) Error!void {
-    while (try self.readLine(&self.head, self.options.limits.header_bytes, .header_bytes)) |kind_line| {
-        const kind = Block.classify(kind_line.text, false);
-        if (kind == .end) return self.fail(error.InvalidStructure, kind_line, .none);
-        if (kind == .begin) {
-            // The marker starts the first block; it leaves the header's bytes.
-            self.current.clear();
-            try self.current.bytes.appendSlice(self.allocator, self.head.bytes.items[kind_line.start..]);
-            try self.current.spans.append(self.allocator, .{ .start = kind_line.text_start - kind_line.start, .len = @intCast(kind_line.text.len), .kind = .begin });
-            self.head.bytes.shrinkRetainingCapacity(kind_line.start);
-            _ = self.head.finish(1, 0);
-            self.current.block.first_line = kind_line.number;
-            self.current.block.offset = kind_line.offset;
-            self.state = .in_block;
-            return;
-        }
-        try self.head.spans.append(self.allocator, .{ .start = kind_line.text_start, .len = @intCast(kind_line.text.len), .kind = kind });
+    self.head.reset(false, 1, 0);
+    self.stage = .header;
+    if (!try self.guard(self.run(.head))) {
+        // No block: the header is the whole input, and the trailer is empty.
+        _ = self.head.finish();
+        self.tail.reset(false, self.line_number, self.offset);
+        _ = self.tail.finish();
+        self.stage = .done;
     }
-    _ = self.head.finish(1, 0);
-    _ = self.tail.finish(self.line_number, self.offset);
-    self.state = .done;
 }
 
-// Reads the lines before a block's marker into `current`; false at the end of input.
-fn readLeading(self: *Reader) Error!bool {
-    while (try self.readLine(&self.current, self.options.limits.block_bytes, .block_bytes)) |found| {
-        const kind = Block.classify(found.text, false);
-        if (kind == .end) return self.fail(error.InvalidStructure, found, .none);
-        try self.appendSpan(found, kind);
-        if (kind == .begin) return true;
+fn partOf(self: *Reader, which: Which) *Part {
+    return if (which == .head) &self.head else &self.current;
+}
+
+fn budgetOf(self: *const Reader, which: Which) struct { bytes: usize, name: Diagnostic.Limit } {
+    return if (which == .head)
+        .{ .bytes = self.options.limits.header_bytes, .name = .header_bytes }
+    else
+        .{ .bytes = self.options.limits.block_bytes, .name = .block_bytes };
+}
+
+// Reads lines into the part until the header meets its first `BEGIN IONS` (which starts `current`
+// and ends the header) or a block's `END IONS`; true then, false at the end of input.
+fn run(self: *Reader, start_which: Which) Error!bool {
+    var which = start_which;
+    while (true) {
+        if (self.pending != null) {
+            switch (try self.continuePending(which)) {
+                .more => continue,
+                .eof => return self.atEnd(which),
+                .line => |line| {
+                    try self.checkPending(which, line);
+                    if (try self.handle(&which, line)) return true;
+                    continue;
+                },
+            }
+        }
+        const available = self.input.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => return self.atEnd(which),
+            error.ReadFailed => return self.fail(error.ReadFailed, self.line_number, self.offset, .none),
+        };
+        var position: usize = 0;
+        while (position < available.len) {
+            const found = Block.findBreak(available, position);
+            const at = found orelse break;
+            // A CR that ends the buffer may be followed by an LF in the next one.
+            if (available[at] == '\r' and at + 1 == available.len) break;
+            const end: usize = if (available[at] == '\r' and available[at + 1] == '\n') at + 2 else at + 1;
+            if (end - position > self.options.limits.line_bytes) return self.lineLimit(end - position);
+            const part = self.partOf(which);
+            const part_start = part.bytes.items.len + position;
+            const line: RawLine = .{ .text = available[position..at], .part_start = part_start, .line_end = part_start + (end - position), .input_offset = self.offset, .number = self.line_number };
+            // The header's first marker starts a block in `current`, so copy what came before it.
+            if (which == .head and Block.classify(stripBom(line).text, false) == .begin) {
+                try self.copy(which, available[0..position]);
+                _ = self.head.finish();
+                self.current.reset(true, line.number, line.input_offset);
+                self.advance(end - position);
+                _ = try self.addLine(&self.current, .{ .text = line.text, .part_start = 0, .line_end = end - position, .input_offset = line.input_offset, .number = line.number });
+                try self.copy(.current, available[position..end]);
+                self.input.toss(end);
+                self.stage = .in_block;
+                return true;
+            }
+            try self.checkBudget(which, part.bytes.items.len + end);
+            self.advance(end - position);
+            const stop = try self.handle(&which, line);
+            position = end;
+            if (stop) {
+                try self.copy(which, available[0..position]);
+                self.input.toss(position);
+                return true;
+            }
+        }
+        // The rest is a line whose end is not here yet; it counts against the part's budget once
+        // complete (checkPending), when it is known whether it is the header's first marker.
+        try self.checkBudget(which, self.partOf(which).bytes.items.len + position);
+        try self.copy(which, available[0..position]);
+        if (position < available.len) {
+            const part = self.partOf(which);
+            if (available.len - position > self.options.limits.line_bytes) return self.lineLimit(available.len - position);
+            self.pending = part.bytes.items.len;
+            try self.copy(which, available[position..]);
+            self.pending_cr = available[available.len - 1] == '\r';
+        }
+        self.input.toss(available.len);
+    }
+}
+
+const RawLine = struct {
+    /// The text with a byte-order mark not yet removed, its start and end in the part's bytes,
+    /// the input offset of its first byte, and its line number.
+    text: []const u8,
+    part_start: usize,
+    line_end: usize,
+    input_offset: u64,
+    number: u64,
+};
+
+const Continued = union(enum) { more, eof, line: RawLine };
+
+// Reads more of the pending line; a line once its end is found.
+fn continuePending(self: *Reader, which: Which) Error!Continued {
+    const part = self.partOf(which);
+    const start = self.pending.?;
+    const available = self.input.peekGreedy(1) catch |err| switch (err) {
+        error.EndOfStream => return .eof,
+        error.ReadFailed => return self.fail(error.ReadFailed, self.line_number, self.offset, .none),
+    };
+    var take: usize = undefined;
+    var text_end: usize = undefined;
+    if (self.pending_cr) {
+        // The line ended with its CR; an LF here belongs to it.
+        text_end = part.bytes.items.len - 1;
+        take = @intFromBool(available[0] == '\n');
+    } else if (Block.findBreak(available, 0)) |at| {
+        if (available[at] == '\r' and at + 1 == available.len) {
+            try self.extendPending(which, available, available.len);
+            self.pending_cr = true;
+            return .more;
+        }
+        text_end = part.bytes.items.len + at;
+        take = if (available[at] == '\r' and available[at + 1] == '\n') at + 2 else at + 1;
+    } else {
+        try self.extendPending(which, available, available.len);
+        return .more;
+    }
+    try self.extendPending(which, available, take);
+    return .{ .line = self.takePending(part, start, text_end) };
+}
+
+// A pending line counts against its part's budget once it is complete, as a line read whole does:
+// the header's first marker belongs to the block, not the header.
+fn checkPending(self: *Reader, which: Which, line: RawLine) Error!void {
+    if (which == .head and Block.classify(stripBom(line).text, false) == .begin) return;
+    try self.checkBudget(which, self.partOf(which).bytes.items.len);
+}
+
+fn extendPending(self: *Reader, which: Which, available: []const u8, take: usize) Error!void {
+    const part = self.partOf(which);
+    const line_len = part.bytes.items.len - self.pending.? + take;
+    if (line_len > self.options.limits.line_bytes) return self.lineLimit(line_len);
+    try self.copy(which, available[0..take]);
+    self.input.toss(take);
+}
+
+fn takePending(self: *Reader, part: *Part, start: usize, text_end: usize) RawLine {
+    const line_len = part.bytes.items.len - start;
+    const line: RawLine = .{ .text = part.bytes.items[start..text_end], .part_start = start, .line_end = part.bytes.items.len, .input_offset = self.offset, .number = self.line_number };
+    self.pending = null;
+    self.pending_cr = false;
+    self.advance(line_len);
+    return line;
+}
+
+// The input ended: a pending line is the last one, then the stage decides.
+fn atEnd(self: *Reader, which: Which) Error!bool {
+    var current_which = which;
+    if (self.pending) |start| {
+        const part = self.partOf(which);
+        const text_end = part.bytes.items.len - @intFromBool(self.pending_cr);
+        const line = self.takePending(part, start, text_end);
+        try self.checkPending(which, line);
+        if (try self.handle(&current_which, line)) return true;
+    }
+    if (current_which == .current and self.stage == .in_block) {
+        // The report names the open block's marker.
+        const part = &self.current;
+        return self.fail(error.TruncatedSource, part.first_line + part.builder.begin_line, part.offset + part.builder.begin_start, .none);
     }
     return false;
 }
 
-fn readBlock(self: *Reader) Error!*Block {
-    while (try self.readLine(&self.current, self.options.limits.block_bytes, .block_bytes)) |found| {
-        const kind = Block.classify(found.text, true);
-        if (kind == .begin) return self.fail(error.InvalidStructure, found, .none);
-        try self.appendSpan(found, kind);
-        if (kind == .end) {
-            self.state = .between;
-            return self.current.finish(self.current.block.first_line, self.current.block.offset);
-        }
+// Adds one complete line to the part of `which`; true when it ends what `run` was reading.
+fn handle(self: *Reader, which: *Which, line: RawLine) Error!bool {
+    if (which.* == .head and Block.classify(stripBom(line).text, false) == .begin) {
+        // Only a pending line reaches here: move its bytes to `current`.
+        // A pending line's text starts at its first byte.
+        const head = &self.head;
+        self.current.reset(true, line.number, line.input_offset);
+        try self.current.bytes.appendSlice(self.allocator, head.bytes.items[line.part_start..line.line_end]);
+        head.bytes.shrinkRetainingCapacity(line.part_start);
+        const moved: RawLine = .{ .text = self.current.bytes.items[0..line.text.len], .part_start = 0, .line_end = line.line_end - line.part_start, .input_offset = line.input_offset, .number = line.number };
+        _ = try self.addLine(&self.current, moved);
+        _ = head.finish();
+        which.* = .current;
+        self.stage = .in_block;
+        return true;
     }
-    return self.fail(error.TruncatedSource, null, .none);
+    const kind = try self.addLine(self.partOf(which.*), line);
+    switch (self.stage) {
+        .header => if (kind == .end) return self.fail(error.InvalidStructure, line.number, line.input_offset, .none),
+        .leading => switch (kind) {
+            .end => return self.fail(error.InvalidStructure, line.number, line.input_offset, .none),
+            .begin => self.stage = .in_block,
+            else => {},
+        },
+        .in_block => switch (kind) {
+            .begin => return self.fail(error.InvalidStructure, line.number, line.input_offset, .none),
+            .end => {
+                self.stage = .leading;
+                return true;
+            },
+            else => {},
+        },
+        else => unreachable,
+    }
+    return false;
 }
 
-fn appendSpan(self: *Reader, found: RawLine, kind: Block.Kind) Error!void {
-    const limit = self.options.limits.lines;
-    if (self.current.spans.items.len == limit)
-        return self.fail(error.LimitExceeded, found, .{ .limit = .{ .name = .lines, .maximum = limit, .needed = limit + 1 } });
-    try self.current.spans.append(self.allocator, .{ .start = found.text_start, .len = @intCast(found.text.len), .kind = kind });
+fn stripBom(line: RawLine) RawLine {
+    var result = line;
+    if (line.input_offset == 0 and std.mem.startsWith(u8, line.text, Block.BOM)) result.text = line.text[Block.BOM.len..];
+    return result;
 }
 
-const RawLine = struct {
-    /// Where the line's bytes start in its part, and where its text starts (after a byte-order mark).
-    start: u32,
-    text_start: u32,
-    text: []const u8,
-    number: u64,
-    offset: u64,
-};
-
-// Appends one line's bytes to `part`; null at the end of input with nothing read.
-fn readLine(self: *Reader, part: *Part, budget: usize, budget_name: Diagnostic.Limit) Error!?RawLine {
-    const list = &part.bytes;
-    const start = list.items.len;
-    const line_limit = self.options.limits.line_bytes;
-    while (true) {
-        const available = self.input.peekGreedy(1) catch |err| switch (err) {
-            error.EndOfStream => break,
-            error.ReadFailed => return self.fail(error.ReadFailed, null, .none),
-        };
-        const newline = std.mem.indexOfScalar(u8, available, '\n');
-        const take = if (newline) |at| at + 1 else available.len;
-        const line_len = list.items.len - start + take;
-        if (line_len > line_limit)
-            return self.fail(error.LimitExceeded, null, .{ .limit = .{ .name = .line_bytes, .maximum = line_limit } });
-        if (list.items.len + take > budget)
-            return self.fail(error.LimitExceeded, null, .{ .limit = .{ .name = budget_name, .maximum = budget } });
-        try list.appendSlice(self.allocator, available[0..take]);
-        self.input.toss(take);
-        if (newline != null) break;
+fn addLine(self: *Reader, part: *Part, raw: RawLine) Error!Block.Kind {
+    // The first line is complete here whatever the refill size, so its start shows a UTF-16 or
+    // UTF-32 byte-order mark (UTF-16's line feed is two bytes, one of them LF).
+    if (raw.input_offset == 0 and (std.mem.startsWith(u8, raw.text, "\xFF\xFE") or std.mem.startsWith(u8, raw.text, "\xFE\xFF") or
+        std.mem.startsWith(u8, raw.text, "\x00\x00\xFE\xFF")))
+        return self.fail(error.UnsupportedEncoding, 1, 0, .none);
+    const line = stripBom(raw);
+    if (part.builder.lines == self.options.limits.lines) {
+        const limit = self.options.limits.lines;
+        return self.fail(error.LimitExceeded, raw.number, raw.input_offset, .{ .limit = .{ .name = .lines, .maximum = limit, .needed = limit + 1 } });
     }
-    const end = list.items.len;
-    if (end == start) return null;
-    var text_end = end;
-    if (list.items[text_end - 1] == '\n') text_end -= 1;
-    if (text_end > start and list.items[text_end - 1] == '\r') text_end -= 1;
-    var text_start = start;
-    if (self.offset == 0 and std.mem.startsWith(u8, list.items[start..text_end], "\xEF\xBB\xBF")) text_start += 3;
-    const found: RawLine = .{
-        .start = @intCast(start),
-        .text_start = @intCast(text_start),
-        .text = list.items[text_start..text_end],
-        .number = self.line_number,
-        .offset = self.offset,
-    };
+    const text_start = raw.part_start + (raw.text.len - line.text.len);
+    return part.builder.add(self.allocator, &part.params, line.text, @intCast(text_start), @intCast(raw.line_end));
+}
+
+fn copy(self: *Reader, which: Which, bytes: []const u8) Error!void {
+    try self.partOf(which).bytes.appendSlice(self.allocator, bytes);
+}
+
+fn checkBudget(self: *Reader, which: Which, needed: usize) Error!void {
+    const budget = self.budgetOf(which);
+    if (needed > budget.bytes)
+        return self.fail(error.LimitExceeded, self.line_number, self.offset, .{ .limit = .{ .name = budget.name, .maximum = budget.bytes, .needed = needed } });
+}
+
+fn lineLimit(self: *Reader, needed: usize) Error {
+    const limit = self.options.limits.line_bytes;
+    return self.fail(error.LimitExceeded, self.line_number, self.offset, .{ .limit = .{ .name = .line_bytes, .maximum = limit, .needed = needed } });
+}
+
+fn advance(self: *Reader, bytes: usize) void {
     self.line_number += 1;
-    self.offset += end - start;
-    return found;
+    self.offset += bytes;
 }
 
-fn fail(self: *Reader, err: anytype, at: ?RawLine, detail: Diagnostic.Detail) @TypeOf(err) {
-    if (self.failure == null) self.failure = .{
-        .id = Diagnostic.idOf(err),
-        .code = err,
-        .operation = .read,
-        .line = if (at) |found| found.number else self.line_number,
-        .offset = if (at) |found| found.offset else self.offset,
-        .detail = detail,
+// Every error stops the reader: one `fail` did not report (out of memory) is reported here, since
+// the lines read before it are gone and reading on would skip them.
+fn guard(self: *Reader, result: Error!bool) Error!bool {
+    return result catch |err| {
+        if (self.stage != .failed) return self.fail(err, self.line_number, self.offset, .none);
+        return err;
     };
-    self.state = .failed;
+}
+
+fn fail(self: *Reader, err: anytype, line: u64, offset: u64, detail: Diagnostic.Detail) @TypeOf(err) {
+    if (self.failure == null) self.failure = .{ .id = Diagnostic.idOf(err), .code = err, .operation = .read, .line = line, .offset = offset, .detail = detail };
+    self.stage = .failed;
     return err;
 }
