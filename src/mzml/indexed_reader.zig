@@ -394,7 +394,14 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
         // Chromatograms listed in the index must follow an open spectrum list.
         if (reader.active_list != .spectrum_list) return error.InvalidIndex;
         if (self.counts[0] == 0) {
-            try reader.finishEmptySpectrumList();
+            // A spectrum list that still holds a spectrum is the index's fault: it lists none.
+            reader.finishEmptySpectrumList() catch |err| switch (err) {
+                error.InvalidStructure => {
+                    self.capture(error.InvalidIndex, .index, .none);
+                    return error.InvalidIndex;
+                },
+                else => |other| return other,
+            };
         } else {
             const last = self.entry_list.items[self.counts[0] - 1];
             const context = self.contexts[0] orelse return error.InvalidIndex;

@@ -2029,3 +2029,22 @@ test "[failure] - [mzML index]: chromatograms listed in the index but missing fr
     try std.testing.expectError(error.InvalidIndex, mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = source }, .{ .policy = .open_embedded }, &failure));
     try std.testing.expectEqual(mzml.Diagnostic.Id.invalid_index, failure.?.id);
 }
+
+test "[failure] - [mzML index]: an embedded index that lists no spectrum of a file that has one is an index fault" {
+    const allocator = std.testing.allocator;
+    const plain = support.HEADER ++ "<spectrumList count='1' defaultDataProcessingRef='dp'>" ++ support.SPECTRUM ++
+        "</spectrumList><chromatogramList count='1' defaultDataProcessingRef='dp'><chromatogram id='tic' index='0' defaultArrayLength='1'>" ++
+        support.ARRAYS ++ "</chromatogram></chromatogramList></run></mzML>";
+    var sink: std.Io.Writer.Allocating = .init(allocator);
+    defer sink.deinit();
+    try support.rewriteDocument(allocator, plain, &sink.writer, true);
+    // The spectrum index element goes; the index list's offset, before it, stays right.
+    const written = sink.written();
+    const start = std.mem.indexOf(u8, written, "<index name=\"spectrum\">").?;
+    const end = std.mem.indexOfPos(u8, written, start, "</index>").? + "</index>".len;
+    const bytes = try std.mem.concat(allocator, u8, &.{ written[0..start], written[end..] });
+    defer allocator.free(bytes);
+    var report: ?mzml.Diagnostic = null;
+    try std.testing.expectError(error.InvalidIndex, mzml.IndexedReader.buildWithDiagnostic(allocator, .{ .bytes = bytes }, .{}, &report));
+    try std.testing.expectEqual(mzml.Diagnostic.Id.invalid_index, report.?.id);
+}
