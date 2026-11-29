@@ -317,10 +317,16 @@ fn firstDifference(a: []const u8, b: []const u8, from: usize) ?usize {
     return null;
 }
 
+// A digit run's value; null when it is empty, too long, has a leading zero, or holds a byte that
+// is not a digit (matchSameLength passes the previous ID's run positions, which the new ID may
+// fill with other bytes after its first changed digit).
 fn parseRun(run: []const u8) ?u64 {
     if (run.len == 0 or run.len > MAX_DIGITS or (run.len > 1 and run[0] == '0')) return null;
     var value: u64 = 0;
-    for (run) |digit| value = value * 10 + (digit - '0');
+    for (run) |digit| {
+        if (!std.ascii.isDigit(digit)) return null;
+        value = value * 10 + (digit - '0');
+    }
     return value;
 }
 
@@ -464,6 +470,14 @@ test "[edge] - [mzML ID index]: gives back every ID exactly, whatever its digits
         "a10b",
         "a",
         "",
+        // Equally long neighbours whose first difference is a digit but whose run turns to other
+        // bytes after it: stored whole, not parsed as digits.
+        "9355",
+        "5.a6",
+        "1000 scan",
+        "2a00 scan",
+        "scan=12345",
+        "scan=2x345",
     });
 }
 
@@ -492,6 +506,34 @@ test "[property] - [mzML ID index]: keeps sequential IDs across many blocks and 
     defer sequential.deinit(allocator);
     for (ids.items, 0..) |id, i| if (i % 4 == 1) try sequential.append(allocator, id);
     try expectRoundTrip(sequential.items);
+}
+
+test "[property] - [mzML ID index]: gives back equally long neighbours whose digit runs change in several bytes" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x1d1d_0001);
+    const random = prng.random();
+    const alphabet = "0123456789012345678901234567890123456789.a =";
+    for (0..300) |_| {
+        var index: IdIndex = .{};
+        defer index.deinit(allocator);
+        var ids: std.ArrayList([]u8) = .empty;
+        defer {
+            for (ids.items) |id| allocator.free(id);
+            ids.deinit(allocator);
+        }
+        var current: [12]u8 = undefined;
+        for (&current) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+        for (0..64) |_| {
+            for (0..1 + random.uintLessThan(usize, 4)) |_| current[random.uintLessThan(usize, current.len)] = alphabet[random.uintLessThan(usize, alphabet.len)];
+            if (index.find(&current) != null) continue;
+            try index.add(allocator, &current, index.prepare(&current));
+            try ids.append(allocator, try allocator.dupe(u8, &current));
+        }
+        for (ids.items, 0..) |id, position| {
+            try std.testing.expectEqualStrings(id, index.get(position));
+            try std.testing.expectEqual(@as(?u32, @intCast(position)), index.find(id));
+        }
+    }
 }
 
 test "[edge] - [mzML ID index]: tells IDs apart when their stored hashes collide" {
@@ -543,7 +585,8 @@ fn idsAgainstReference(_: void, smith: *std.testing.Smith) !void {
         const len = if (added.items.len != 0 and smith.boolWeighted(1, 3)) len: {
             const last = added.items[added.items.len - 1];
             @memcpy(buffer[0..last.len], last);
-            buffer[smith.index(last.len + 1) -| 1] = smith.valueWeighted(u8, &weights);
+            // One to four bytes, so a changed digit can sit beside other changed bytes in its run.
+            for (0..1 + smith.index(4)) |_| buffer[smith.index(last.len + 1) -| 1] = smith.valueWeighted(u8, &weights);
             break :len last.len;
         } else smith.sliceWeightedBytes(&buffer, &weights);
         const id = buffer[0..len];
