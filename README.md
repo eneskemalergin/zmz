@@ -34,13 +34,14 @@
   </picture>
 </p>
 
-zmz reads and writes mass-spectrometry data in Zig, starting with mzML. It streams files of any size in flat memory, looks records up through their index, decodes and encodes binary arrays, and writes plain or indexed mzML. I built it as the mzML layer for my own Zig tools; it takes its model ideas from [mzdata](https://github.com/mobiusklein/mzdata), a Rust library for the same formats.
+zmz reads and writes mass-spectrometry data in Zig, starting with mzML. It streams files of any size in flat memory, looks records up through their index, decodes and encodes binary arrays, and writes plain or indexed mzML. It also reads and writes MGF peak lists, keeping every line as written. I built it as the mzML layer for my own Zig tools; it takes its model ideas from [mzdata](https://github.com/mobiusklein/mzdata), a Rust library for the same formats.
 
 - **Reading:** forward streaming, with or without array decoding; `Events` for every XML event with its source offsets; indexed lookup by ID or position through an embedded or rebuilt index.
 - **Writing:** plain and indexed mzML, from records you read, edited, or built.
 - **Arrays:** 32- and 64-bit floats and integers; zlib; MS-Numpress Linear, PIC, and SLOF, alone or with zlib.
 - **Metadata:** every parameter kept as written, scientific fields (MS level, scan time, precursors), and optional PSI-MS and Unit Ontology lookup, bundled or loaded from a newer OBO release.
 - **Files:** mzML 1.1 and the original 1.0, in UTF-8, UTF-16, or ISO-8859-1.
+- **MGF:** peak lists read and written byte for byte, values (precursors, every charge spelling, ranges, peaks) read on request, and lookup by title ([wiki](https://github.com/eneskemalergin/zmz/wiki/MGF)).
 
 ## Install
 
@@ -150,7 +151,7 @@ zmz is in early development. Until 1.0 the API can change between versions. CI r
 
 Not supported yet:
 
-- formats other than mzML;
+- formats other than mzML and MGF;
 - whole-file gzip (planned for 0.2.0) and Zstandard-compressed arrays;
 - pre-release mzML drafts (0.93 and 0.99), which use their own namespaces.
 

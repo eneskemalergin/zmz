@@ -31,6 +31,7 @@ flowchart LR
 - [Binary arrays](Binary-arrays): primitives, zlib, MS-Numpress, and Base64, including the math behind Numpress.
 - [Metadata and parameters](Metadata-and-parameters): parameters, groups, and the scientific fields.
 - [Vocabulary](Vocabulary): resolving terms, units, and versions against PSI-MS and the Unit Ontology.
+- [MGF peak lists](MGF): reading and writing MGF, every line kept, values read on request.
 
 ## When things go wrong
 
