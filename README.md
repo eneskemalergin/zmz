@@ -163,6 +163,7 @@ zmz checks what it needs to read and write correctly. Validating a file against 
 - `zig build examples`: builds the example programs; `zig build test-examples` runs them on small fixtures.
 - `zig build bench`: the benchmark above.
 - `zig build check-mzml -- FILE.mzML ...`: reads, decodes, and index-checks real files, then prints totals.
+- `zig build check-mgf -- FILE.mgf ...`: reads every value of real MGF files, checks the copy is byte for byte and the index agrees, then prints totals and the first malformed value.
 - `zig build vocabulary -- ...` and `zig build libm-data -- ...`: maintain the generated vocabulary and SLOF tables.
 
 CPU-specific code (AVX2 Base64 and XML text scanning, SHA-1 extensions, an x86-64-v3 zlib decoder) is chosen at run time; `-Dkernel-backend=portable` leaves it out. Builds target the baseline CPU unless you pass `-Dcpu=native`.

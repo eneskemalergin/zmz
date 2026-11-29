@@ -10,6 +10,7 @@ All you need is Zig 0.16.0. zipir, the only dependency, is fetched by hash on th
 - `zig build examples`: builds the five [example programs](https://github.com/eneskemalergin/zmz/blob/main/examples/README.md) into `zig-out/bin/`. `zig build test-examples` runs them on small fixtures.
 - `zig build bench`: the [benchmark](Performance#measuring).
 - `zig build check-mzml -- FILE.mzML ...`: reads real files end to end (see below).
+- `zig build check-mgf -- FILE.mgf ...`: the same for MGF: every value read, the copy compared byte for byte, and index lookups checked.
 - `zig build vocabulary -- ...`: maintains the bundled vocabulary tables; see the [vocabulary README](https://github.com/eneskemalergin/zmz/blob/main/vocabularies/README.md#offline-updates).
 - `zig build libm-data -- MUSL_MATH_DIR OUTPUT.zig`: regenerates the `exp` and `log` tables SLOF uses, from a musl source tree.
 
@@ -59,6 +60,14 @@ zig build check-mzml -Doptimize=ReleaseFast -- run1.mzML run2.mzML
 ```
 
 For each file it rebuilds the index, streams every record, reads its metadata, decodes its arrays, and compares the first, middle, and last records with their indexed lookups, then prints the totals. A malformed selected-ion or isolation-window field is counted and the check moves on; any other failure stops that file with its diagnostic and exits with status 1.
+
+`check-mgf` does the same for MGF:
+
+```sh
+zig build check-mgf -Doptimize=ReleaseFast -- peaks.mgf
+```
+
+For each file it builds the index, reads every block and every value (precursors, charges, retention times, scans, peaks and their fragment charges), copies every part through the writer and checks the copy hashes like the file, and compares the first, middle, and last blocks with their lookups. A value that does not parse is counted, and the first one is printed with its line; a structural failure (a nested or missing marker, a limit) stops the file with its diagnostic and exits with status 1.
 
 > [!TIP]
 > Got a file that zmz reads wrong, or refuses? That is the most useful bug report there is. Run `check-mzml` on it and attach the output to an issue; even without the file, the diagnostic usually says enough to start.

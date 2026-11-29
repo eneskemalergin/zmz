@@ -1,7 +1,7 @@
 //! Defines the zmz module and its `-Dkernel-backend` option (`dispatch` also builds a separate
-//! x86-64-v3 zlib decoder object), the example programs, the `check-mzml`, `vocabulary`, and
-//! `libm-data` tool steps, the `bench` step, and the test steps. `-Dtest-filter=TEXT` (repeatable)
-//! runs only the tests whose names contain one of the texts.
+//! x86-64-v3 zlib decoder object), the example programs, the `check-mzml`, `check-mgf`,
+//! `vocabulary`, and `libm-data` tool steps, the `bench` step, and the test steps.
+//! `-Dtest-filter=TEXT` (repeatable) runs only the tests whose names contain one of the texts.
 
 const std = @import("std");
 
@@ -120,6 +120,32 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "check_test_options", .module = check_test_options.createModule() }},
     }) });
     if (tool_tests) test_step.dependOn(&b.addRunArtifact(check_cli_tests).step);
+
+    const mgf_check = b.addExecutable(.{
+        .name = "check-mgf",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/check_mgf.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .imports = &.{.{ .name = "zmz", .module = zmz }},
+        }),
+    });
+    const check_mgf_file = b.addRunArtifact(mgf_check);
+    if (b.args) |args| check_mgf_file.addArgs(args);
+    const check_mgf_step = b.step("check-mgf", "Read every value, copy, and compare indexed lookups in explicit MGF files");
+    check_mgf_step.dependOn(&check_mgf_file.step);
+    check_mgf_step.dependOn(&b.addInstallArtifact(mgf_check, .{}).step);
+    const check_mgf_options = b.addOptions();
+    check_mgf_options.addOptionPath("executable", mgf_check.getEmittedBin());
+    const check_mgf_tests = b.addTest(.{ .filters = test_filters, .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/cli/test_check_mgf.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{.{ .name = "check_test_options", .module = check_mgf_options.createModule() }},
+    }) });
+    if (tool_tests) test_step.dependOn(&b.addRunArtifact(check_mgf_tests).step);
 
     // Always ReleaseFast, the library and its dependency included: the numbers describe release
     // builds whatever -Doptimize says.
