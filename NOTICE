@@ -5,7 +5,7 @@ zmz is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This product includes the following third-party software. Each notice is reproduced in full.
 
-== zipir 0.3.1 (MIT License), used for zlib decoding and encoding ==
+== zipir 0.4.0 (MIT License), used for zlib decoding and encoding ==
 
 MIT License
 
@@ -28,10 +28,12 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ---
 
-zipir's decoding tables, their builder, and the decode loops in its src/engine/decode.zig are derived
-from libdeflate (https://github.com/ebiggers/libdeflate), under the following license:
+zipir's decoding table layout, the table builder, and the decode loops in its src/engine/decode.zig and
+src/kernel/huff_loop.zig are derived from libdeflate 1.26 (https://github.com/ebiggers/libdeflate), under
+the following license, reproduced from its COPYING file:
 
 Copyright 2016 Eric Biggers
+Copyright 2024 Google LLC
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
