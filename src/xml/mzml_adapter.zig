@@ -467,7 +467,7 @@ pub const Cursor = struct {
                 .text => |value| {
                     // Text outside the root element must be whitespace and is never returned.
                     if (text and self.depth != 0) {
-                        if (!self.skip_whitespace_text or !isXmlWhitespaceRun(value.bytes)) return;
+                        if (!self.skip_whitespace_text or !isXmlWhitespaceRun(value.bytes) or self.textGoesOn()) return;
                     } else if (!isXmlWhitespaceRun(value.bytes)) {
                         self.current = null;
                         self.xml_rule = .unexpected_text;
@@ -672,6 +672,17 @@ pub const Cursor = struct {
         const bytes = encodeChar(value, &encoded) orelse return self.malformed(.invalid_character);
         std.debug.assert(bytes.len <= self.textRoom());
         try self.text_bytes.appendSlice(self.allocator, bytes);
+    }
+
+    // Whether a copied whitespace-only text run is the start of text that goes on: a run ends
+    // before a reference, so whitespace followed by `&` is kept when whitespace-only runs are
+    // skipped. The `&` is already in the input buffer, so the peek reads no more input; a run
+    // returned in place ends at `<` or a full chunk. Out of line, so the text path stays as it is.
+    noinline fn textGoesOn(self: *Cursor) bool {
+        @branchHint(.cold);
+        if (self.source.borrowed_len != 0) return false;
+        const next = self.source.peekCodepoint() catch return false;
+        return next.value == '&';
     }
 
     fn skipWhitespace(self: *Cursor) ParserError!void {

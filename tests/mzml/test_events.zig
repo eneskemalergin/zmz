@@ -701,3 +701,32 @@ test "[integration] - [mzML events]: decode arrays from text runs as the readers
         try std.testing.expectEqual(expected.items.len, position);
     }
 }
+
+// The text a document's root holds, joined across text events, with whitespace-only events left
+// out as `skip_whitespace_text` leaves them.
+fn rootText(document: []const u8, skip: bool) ![]u8 {
+    var input = std.Io.Reader.fixed(document);
+    var events = try mzml.Events.init(std.testing.allocator, &input, .{ .skip_whitespace_text = skip });
+    defer events.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(std.testing.allocator);
+    while (try events.next()) |event| switch (event.data) {
+        .text => |value| try text.appendSlice(std.testing.allocator, value.bytes),
+        else => {},
+    };
+    return text.toOwnedSlice(std.testing.allocator);
+}
+
+test "[regression] - [mzML events]: skipping whitespace text keeps whitespace that a reference continues" {
+    const cases = [_]struct { document: []const u8, text: []const u8 }{
+        .{ .document = "<a> &amp;</a>", .text = " &" },
+        .{ .document = "<a>&#32;&#120;</a>", .text = " x" },
+        .{ .document = "<a>  &#32;x</a>", .text = "   x" },
+        .{ .document = "<a>\n  <b/>\n</a>", .text = "" },
+    };
+    for (cases) |case| {
+        const skipped = try rootText(case.document, true);
+        defer std.testing.allocator.free(skipped);
+        try std.testing.expectEqualStrings(case.text, skipped);
+    }
+}
