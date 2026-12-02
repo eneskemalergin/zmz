@@ -279,7 +279,9 @@ pub fn writeItem(self: *Writer, item: model.Item) Error!void {
 }
 
 /// Writes a record with one payload per modeled array, written as Base64 in place of any
-/// binary text. The array count must match; wire and source values must not share memory with
+/// binary text. The array count must match, and a source or stream must hold as many values as
+/// its array declares (its `arrayLength`, or the record's `defaultArrayLength`; `CountMismatch`
+/// before the record's first byte otherwise); wire and source values must not share memory with
 /// the output buffers (`OverlappingBuffers` otherwise).
 pub fn writeRecordWithArrays(self: *Writer, node: model.Node, payloads: []const ArrayPayload) Error!void {
     try self.enter();
@@ -471,8 +473,16 @@ fn writeRecordInner(self: *Writer, node: model.Node, comptime replace_arrays: bo
                     _ = try self.textLength(wire.len);
                     break :plan .{ .wire = wire };
                 },
-                .source => |source| try self.planSource(source, payloads),
-                .stream => |stream| try self.planStream(stream),
+                .source => |source| plan: {
+                    try self.checkArrayLength(node, array, switch (source.values) {
+                        inline else => |values| values.len,
+                    });
+                    break :plan try self.planSource(source, payloads);
+                },
+                .stream => |stream| plan: {
+                    try self.checkArrayLength(node, array, stream.count);
+                    break :plan try self.planStream(stream);
+                },
             });
         }
     }
@@ -509,6 +519,18 @@ fn writeRecordInner(self: *Writer, node: model.Node, comptime replace_arrays: bo
     try self.writeNode(node, replace_arrays, &remaining, &budget);
     if (remaining.len != 0) return try self.sizeError(error.CountMismatch, payloads.len - remaining.len, payloads.len, .arrays);
     self.written_count += 1;
+}
+
+// A payload must hold as many values as its array declares, its own `arrayLength` or else the
+// record's `defaultArrayLength`; otherwise the file would not decode. An array that declares
+// neither is left to the reader, which refuses it as it would refuse it from any file.
+fn checkArrayLength(self: *Writer, record: model.Node, array: model.Node, count: usize) Error!void {
+    const text = array.attribute("arrayLength") orelse record.attribute("defaultArrayLength") orelse return;
+    const declared = cv.parseInteger(usize, text) catch |err| {
+        self.capture(err, .array, .{ .attribute = if (array.attribute("arrayLength") != null) .array_length else .default_array_length });
+        return @as(Error!void, err);
+    };
+    if (declared != count) return try self.sizeError(error.CountMismatch, declared, count, .values);
 }
 
 fn textLength(self: *Writer, wire_length: usize) Error!usize {
@@ -566,6 +588,9 @@ fn planStream(self: *Writer, stream: ValueStream) Error!Plan {
     const pipeline = stream.options.pipeline;
     if (pipeline.hasZlib() and stream.encoder == null) return error.MissingCompressor;
     if (pipeline.isNumpress() or (pipeline.hasZlib() and self.file_sink == null)) return error.InvalidOptions;
+    // Only Numpress, refused above, takes a fixed point: the check `Builder.prepareStreamArray`
+    // makes, for a stream built directly.
+    if (stream.options.fixed_point != null) return error.UnexpectedFixedPoint;
     const size: usize = switch (stream.primitive) {
         inline else => |tag| @sizeOf(@typeInfo(@FieldType(arrays.Values, @tagName(tag))).pointer.child),
     };
@@ -846,6 +871,16 @@ noinline fn writeXml(self: *Writer, bytes: []const u8, budget: *usize) Error!voi
     }
     try cursor.advanceFragment(true);
     if (cursor.current == null or cursor.current.?.data != .start_element) return error.InvalidStructure;
+    // Inside an open list, an element of that list's record kind is a record to a reader, so as
+    // retained XML it would be missing from the list's count and the index; it is written with
+    // `writeRecord`. Elsewhere, such as the other kind's list or the run, it stays retained XML.
+    if (self.phase == .list) {
+        const name = cursor.current.?.data.start_element.name;
+        const kind: model.Kind = if (self.list_kind == .spectrum_list) .spectrum else .chromatogram;
+        for ([_][]const u8{ xml.NAMESPACE, xml.NAMESPACE_1_0 }) |namespace| {
+            if (name.eql(namespace, kind.xmlName())) return error.InvalidStructure;
+        }
+    }
     try cursor.writeElement(&self.engine, budget);
     try cursor.advanceFragment(false);
     if (cursor.current != null) return error.InvalidStructure;
@@ -928,6 +963,9 @@ fn checkParts(self: *Writer, parts: anytype) !void {
 
 fn writeParams(self: *Writer, params: []const cv.Entry, budget: *usize) Error!void {
     for (params) |entry| {
+        // Each parameter is an element, so it counts against `Limits.nodes` as children do.
+        if (budget.* == 0) return try self.limitError(.metadata, .nodes, self.limits.nodes, null);
+        budget.* -= 1;
         const extra = switch (entry) {
             .group_ref => |ref| ref.xml,
             .cv => |param| param.xml,
@@ -1070,7 +1108,8 @@ fn writeIndex(self: *Writer, state: *Index) Error!void {
 }
 
 // Indexed stream output is hashed and forwarded, and file output reread, in chunks of this
-// size. Rewrite time was flat from 8 to 256 KiB; 16 KiB kept peak RSS at the unhashed level.
+// size: large enough that rewriting is not slower than with larger chunks, small enough to add
+// no peak memory over writing without a hash.
 const CHUNK_BYTES = 16 * 1024;
 
 const Index = struct {

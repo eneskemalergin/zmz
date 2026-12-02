@@ -202,11 +202,6 @@ pub fn number(self: *Builder, parameter: cv.Param, value: f64) copy.Error!cv.Par
     return result.params[0].cv;
 }
 
-/// Builds array metadata with its primitive and codec terms, and a payload that the writer
-/// encodes while writing (with encoder's compressor or buffer when needed). Options are
-/// checked here; Numpress value errors surface when the record is written. Default arrays
-/// (m/z, intensity, time) omit `arrayLength`; others carry it. The metadata has no
-/// `encodedLength`: the writer writes it first, from the text it writes.
 /// Builds array metadata for `count` values the writer pulls from `next` in pieces while it
 /// writes the record, so the caller never holds the array whole (`Writer.ValueStream`). The
 /// metadata is as `prepareArray` builds it. Numpress, which needs the whole array, is
@@ -237,6 +232,11 @@ pub fn prepareStreamArray(
     };
 }
 
+/// Builds array metadata with its primitive and codec terms, and a payload that the writer
+/// encodes while writing (with encoder's compressor or buffer when needed). Options are
+/// checked here; Numpress value errors surface when the record is written. Default arrays
+/// (m/z, intensity, time) omit `arrayLength`; others carry it. The metadata has no
+/// `encodedLength`: the writer writes it first, from the text it writes.
 pub fn prepareArray(
     self: *Builder,
     comptime T: type,
