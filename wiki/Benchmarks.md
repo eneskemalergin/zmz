@@ -2,11 +2,11 @@
 
 Speed numbers are easy to produce and easy to fool yourself with. A reader that skips half the arrays, rounds everything to 32 bits, or stops quietly at a damaged spectrum will look fast. So the comparison here checks correctness first and times second: a library is timed on a file only when it returned the same data as everyone else.
 
-The short version: zmz was the fastest reader on every file, used a few MiB of memory where the others used tens to thousands, and read every file, damaged or unusual, correctly. The rest of this page shows how that was measured and what the other libraries got wrong.
+The short version: zmz was the fastest reader on every file, used a few MiB of memory where the others used tens to thousands, and read every file, damaged or unusual, correctly.
 
 ## How it was measured
 
-The comparison comes from mzml-bench, a separate benchmark project that will be published in its own repository. Every library reads the same real mzML files through its own public API, and an independent reference reader (built only on lxml, zlib, and the C++ MS-Numpress reference) says what each file contains.
+The comparison comes from a separate cross-tool benchmark. Every library reads the same real mzML files through its own public API, and an independent reference reader (built only on lxml, zlib, and the C++ MS-Numpress reference) says what each file contains.
 
 ```mermaid
 flowchart LR
@@ -41,7 +41,7 @@ Throughput in MB/s of mzML, on the timing files (higher is better):
 | 4.0 GB | **254** |    175 |         97 |        - |           - |
 
 - "Best Python" is the fastest of pyteomics, pymzML, and mzmlpy on that file; it was mzmlpy every time.
-- Across these files, mzdata took 1.6 times as long as zmz, pyopenms 4.5 times, and the Python readers 7.7 to 23 times.
+- Across these files, mzdata took 1.6 times as long as zmz, pyopenms 4.5 times, and the Python readers 7.7 times (mzmlpy, the fastest of them) to 23 times (the slowest), each the median over these files.
 - Per decoded value, zmz retired about 540 instructions, mzdata 720, pyopenms 1,600, and the Python readers 3,300 to 8,500.
 
 I'm proud of the 4 GB row: zmz read the whole file in 15.9 seconds. mzdata took 23.1 seconds, and OpenMS 41.6 natively and 44.8 in its streaming mode.
@@ -133,6 +133,6 @@ zmz was not exempt. The benchmark found three of its own bugs (an `us-ascii` dec
 
 ## Run it yourself
 
-`zig build bench` measures zmz alone on generated files, with nothing to download: forward reading, full decoding, XML events, indexed lookup, copying, and writing, each in its own process. It prints wall time, throughput, peak memory, and a checksum of what each case read. See [Performance](Performance#measuring).
+`zig build bench` measures zmz alone on generated files, with nothing to download: forward reading, full decoding, XML events, indexed lookup, copying, and writing of mzML, and scanning, reading every value, copying, writing, and lookup of an MGF peak list, each in its own process. It prints wall time, throughput, peak memory, and a checksum of what each case read. See [Performance](Performance#measuring).
 
-The comparison above needs the other libraries and the real files; mzml-bench's own repository will have the setup, the corpus list with checksums, and the full report, and this page will link to it.
+The comparison above needs the other libraries and the real files, so it runs outside this repository.

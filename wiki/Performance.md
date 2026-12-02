@@ -1,6 +1,6 @@
 # Performance
 
-zmz is built to read a file at close to the speed the disk delivers it, in memory that does not grow with the file. This page explains where the speed comes from, how to keep it in your own code, and how to measure it.
+zmz is built to read a file at close to the speed the disk delivers it, in memory that does not grow with the file. Where that speed comes from decides how your own code keeps it or loses it.
 
 ## Where the time and memory go
 
@@ -28,7 +28,7 @@ Three hot paths have faster versions for newer CPUs:
 - **Base64 decoding** uses AVX2 on x86-64.
 - **XML text scanning**, which finds where long text such as Base64 ends, uses AVX2 on x86-64.
 - **SHA-1**, for indexed output's checksum, uses the x86 SHA extensions.
-- **zlib decoding** uses a decoder built for x86-64-v3, from [zipir](https://github.com/eneskemalergin/zipir).
+- **zlib decoding** goes through [zipir](https://github.com/eneskemalergin/zipir), with zmz's zlib layer also built as a separate x86-64-v3 object that is chosen at run time on a CPU that has it.
 
 zmz builds for the baseline CPU by default and picks these at run time, once, after checking the CPU's features and that the operating system enables them. So one binary runs everywhere and is fast where it can be. Every path produces identical results; CI runs the tests on both.
 
@@ -36,7 +36,7 @@ zmz builds for the baseline CPU by default and picks these at run time, once, af
 - `-Dcpu=native` builds the whole program for your CPU, which lets the compiler vectorize the rest too.
 
 > [!IMPORTANT]
-> Measure in ReleaseFast. A Debug build is many times slower: it runs every safety check and none of the optimizations.
+> Measure in ReleaseFast. A Debug build is many times slower: it runs every safety check and none of the optimizations, and its self-hosted code generator leaves out the AVX2 and SHA kernels, so it runs the portable code.
 
 ## Fast code in your own program
 
@@ -54,10 +54,10 @@ Most of the speed is in the library, but a few choices in your loop matter:
 zig build bench
 ```
 
-The benchmark needs nothing from outside the repository. It writes mzML of five shapes at two sizes through zmz itself, about 200 MiB in all, and times these operations on them:
+The benchmark needs nothing from outside the repository. It writes mzML of five shapes and an MGF peak list at two sizes through zmz itself, and times these operations on them:
 
 - **Shapes:** metadata-heavy, centroid, profile, zlib, and MS-Numpress.
-- **Operations:** metadata-only reading, full decoding, raw XML events, indexed lookup of every tenth spectrum, rebuilding the index by scanning, copying to plain and to indexed mzML, writing, and re-encoding every array with zlib or with MS-Numpress (Linear for m/z, SLOF for the others).
+- **Operations:** metadata-only reading, full decoding, raw XML events, indexed lookup of every tenth spectrum, rebuilding the index by scanning, copying to plain and to indexed mzML, writing, and re-encoding every array with zlib or with MS-Numpress (Linear for m/z, SLOF for the others); for MGF, scanning blocks, reading every value, copying, writing, and looking every tenth block up by position and title.
 
 Every case runs in its own process, so peak memory is per case, and always in ReleaseFast whatever you pass. Each prints a checksum of what it read; when you compare two versions, the checksums must match, or the faster one is reading something different. With `zebrac` on the `PATH` it also counts instructions, which are steadier than wall time on a busy machine.
 

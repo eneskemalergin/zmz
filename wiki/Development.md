@@ -10,7 +10,7 @@ All you need is Zig 0.16.0. zipir, the only dependency, is fetched by hash on th
 - `zig build examples`: builds the five [example programs](https://github.com/eneskemalergin/zmz/blob/main/examples/README.md) into `zig-out/bin/`. `zig build test-examples` runs them on small fixtures.
 - `zig build bench`: the [benchmark](Performance#measuring).
 - `zig build check-mzml -- FILE.mzML ...`: reads real files end to end (see below).
-- `zig build check-mgf -- FILE.mgf ...`: the same for MGF: every value read, the copy compared byte for byte, and index lookups checked.
+- `zig build check-mgf -- FILE.mgf ...`: the same for MGF: every value read, the copy's SHA-256 compared with the file's, and index lookups checked.
 - `zig build vocabulary -- ...`: maintains the bundled vocabulary tables; see the [vocabulary README](https://github.com/eneskemalergin/zmz/blob/main/vocabularies/README.md#offline-updates).
 - `zig build libm-data -- MUSL_MATH_DIR OUTPUT.zig`: regenerates the `exp` and `log` tables SLOF uses, from a musl source tree.
 
@@ -41,7 +41,7 @@ flowchart TD
     binary --> zipir[(zipir)]
 ```
 
-- **`src/xml`** reads and writes XML: well-formedness, encodings, namespaces, and the limits that keep it bounded. It knows nothing about mzML beyond element names.
+- **`src/xml`** reads and writes XML: well-formedness, encodings, namespaces, and the limits that keep it bounded. Of mzML it knows only the element names and the two namespaces, and refuses an mzML root in any other namespace.
 - **`src/binary`** has the codecs. Nothing in it allocates except the zlib state and `arrays.Encoder`.
 - **`src/cv`** has parameters as written (`source.zig`), the vocabulary tables and their generated data, the OBO parser, and the resolver.
 - **`src/mzml`** builds the format on top: the model, the readers sharing one engine, the writer, and the builder.
@@ -86,7 +86,7 @@ For each file it builds the index, reads every block and every value (precursors
 The code is ordinary Zig: `zig fmt`, explicit allocators, error unions. A few conventions recur:
 
 - Comments say why, in the format's terms: the invariant, the specification rule, the cost.
-- Tests are named `[type] - [target]: behavior`, such as `[failure] - [mzML reader]: rejects an unterminated binary element`.
+- Tests are named `[type] - [target]: behavior`, such as `[failure] - [MGF reading]: reports nested, stray, and unterminated markers with their line`.
 - Everything that grows with input has a limit.
 
-None of this is a gate for contributions; follow what is convenient.
+These conventions are not a gate for contributions; follow what is convenient. CI does check formatting (`zig fmt --check`) and the tests.

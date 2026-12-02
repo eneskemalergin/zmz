@@ -9,11 +9,11 @@ All of this is optional. Reading, writing, and decoding never touch the tables, 
 - **PSI-MS 4.2.18** (`psi-ms-core.obo`): 4,193 terms, with the release history back to 3.80.0_rc1 (December 2015).
 - **Unit Ontology, release 2026-10-12**: 574 terms, with releases back to March 2011.
 
-Both ship as generated Zig tables that compile into your program; nothing is downloaded or read at run time. The tables are split by use, so lookup alone adds about 0.2 MB to a stripped binary, resolution about 0.4 MB, and every definition and synonym about 1 MB. A weekly workflow in the repository proposes an update when either vocabulary has a new release.
+Both ship as generated Zig tables that compile into your program; nothing is downloaded or read at run time. The tables are split by use, so in a stripped ReleaseSmall build lookup alone adds about 80 KB, resolution about 165 KB, and every definition, synonym, and parent about 800 KB. A weekly workflow in the repository proposes an update when either vocabulary has a new release.
 
 ## Checking a file's parameters
 
-The resolver reads the file's `cvList` declarations, so it knows what `cvRef="MS"` means in this file, then looks every parameter up:
+The resolver reads the file's `cvList` declarations, so it knows what `cvRef="MS"` means in this file, then looks up every parameter the record itself holds:
 
 ```zig
 fn checkParameters(allocator: std.mem.Allocator, header: *const mzml.model.Header, record: mzml.model.Record) !void {
@@ -44,7 +44,7 @@ fn checkParameters(allocator: std.mem.Allocator, header: *const mzml.model.Heade
 The flags worth knowing:
 
 - `stale_name`: the file's name differs from the current one. With `former_name` also set, it was the right name in an older release ("Q-Tof ultima" for `MS:1000189`, for instance).
-- `obsolete`: the term is retired. `Term.replacedBy` and `Term.consider` say what to use instead.
+- `obsolete`: the term is retired. `Term.replacedBy` and `Term.consider` say what to use instead (the bundled tables record no `consider` terms, so for them it is empty).
 - `unknown_accession`, `missing_accession`, `missing_declaration`: the reference itself is broken.
 - `namespace_mismatch`: a `UO:` accession under `cvRef="MS"`, for example.
 
@@ -113,4 +113,4 @@ PSI-MS releases several times a year. To use a release newer than the one zmz wa
 zig build vocabulary -Doptimize=ReleaseFast -- scan FILE.mzML [FILE.mzML ...]
 ```
 
-`scan` reads each file through and reports every unknown, obsolete, or stale term and unit it finds, counted per physical occurrence. It is a quick way to see how well a producer's files follow the vocabulary.
+`scan` reads each file through and prints one JSON line per unknown, obsolete, or stale term or unit it finds, counted per physical occurrence. It is a quick way to see how well a producer's files follow the vocabulary.

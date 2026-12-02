@@ -1,6 +1,6 @@
 # mzML in brief
 
-mzML is the HUPO Proteomics Standards Initiative's open XML format for mass-spectrometry data. This page explains just enough of it to read the rest of the wiki. The [specification](https://www.psidev.info/mzML) is the authority.
+mzML is the HUPO Proteomics Standards Initiative's open XML format for mass-spectrometry data. The rest of this wiki needs only the parts below; the [specification](https://www.psidev.info/mzML) is the authority.
 
 ## The shape of a file
 

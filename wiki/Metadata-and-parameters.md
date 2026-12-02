@@ -1,6 +1,6 @@
 # Metadata and parameters
 
-A record in zmz is a tree of nodes that mirrors the XML, plus helpers for the scientific fields most programs want. This page covers both, and the parameter rules underneath them.
+A record in zmz is a tree of nodes that mirrors the XML, plus helpers for the scientific fields most programs want, and both rest on the same rules for parameters.
 
 ## Nodes
 
@@ -68,7 +68,7 @@ These are strict on purpose. Ambiguous metadata is an error, not a coin toss.
 
 When one bad field should not cost you the others, the `...Fields` variants (`selectedIonFields`, `isolationWindowFields`) return each field as its own error union.
 
-Historical files get a little help: the selected-ion m/z falls back to the obsolete term `MS:1000040` that older writers used, and polarity and centroid/profile flags are also found in an mzML 1.0 spectrum description.
+Historical files get a little help: the selected-ion m/z falls back to the generic term `MS:1000040` (m/z) that older writers used, and polarity and centroid/profile flags are also found in an mzML 1.0 spectrum description.
 
 ## Parameters as written
 
@@ -111,7 +111,7 @@ fn listParameters(record: mzml.model.Record, groups: []const mzml.cv.Group) !voi
 A reference to a group that does not exist is `MissingGroup`, two groups with one ID are `DuplicateGroup`, and a group that refers to another group is `NestedGroup`, which mzML does not allow. Expansion has a fixed work budget (`cv.EXPANSION_WORK`), so a file with a million references to a huge group cannot stall a reader.
 
 > [!TIP]
-> Keep the header alive while you use a record's parameters. A record's group references point into `header.groups`, and `owned.Record` does not copy them; keep an `owned.Header` beside it.
+> Keep the header alive while you use a record's parameters. A record's group references point into `header.groups`, and `owned.Record` copies the references but not the groups they name; keep an `owned.Header` beside it.
 
 ## Unmodeled XML
 

@@ -55,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-Build it with `zig build -Doptimize=ReleaseFast` and run it on a file:
+Make it your project's executable, here named `read-mzml` and installed with `b.installArtifact`, then build it with `zig build -Doptimize=ReleaseFast` and run it on a file:
 
 ```text
 $ zig-out/bin/read-mzml run.mzML
@@ -79,4 +79,4 @@ What happens here, in order:
 - Read only some arrays, copy files, or walk raw XML: [Reading](Reading).
 - Look up a spectrum by its ID: [Indexed access](Indexed-access).
 - Write mzML: [Writing](Writing).
-- The repository has [complete example programs](https://github.com/eneskemalergin/zmz/blob/main/examples/README.md) for each of these, built and tested with the library.
+- The repository has [complete example programs](https://github.com/eneskemalergin/zmz/blob/main/examples/README.md) for streaming, selecting arrays, indexed lookup, writing, and rewriting, built and tested with the library.

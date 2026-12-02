@@ -4,7 +4,7 @@
 
 ## The order of calls
 
-The writer enforces the document's shape. Calls out of order return `InvalidState`.
+The writer enforces the document's shape. Calls out of order return `InvalidState`; a record list out of order, or a second list of the same kind, is `InvalidStructure`.
 
 ```mermaid
 stateDiagram-v2
@@ -127,7 +127,7 @@ A few things worth noticing:
 
 ## Rewriting a file
 
-Reading items and writing them back gives a faithful copy: every attribute, parameter, and unfamiliar element, in source order. A rewrite is that loop with a change in the middle:
+Reading items and writing them back gives a faithful copy: every attribute, parameter, and unfamiliar element, with the same values in source order. The bytes may still differ where XML allows two spellings: a character reference is written as the character, a namespace the writer needs is declared, and a final newline is not kept. A rewrite is that loop with a change in the middle:
 
 ```mermaid
 flowchart LR
@@ -152,6 +152,8 @@ The repository's [rewrite.zig](https://github.com/eneskemalergin/zmz/blob/main/e
 
 - **Deterministic output.** The same calls produce the same bytes.
 - **Well-formed XML.** Text and attribute values are escaped, names are checked, and the writer refuses structure that mzML does not allow (`InvalidStructure`).
+- **Arrays that decode.** A payload must hold as many values as its array declares, its own `arrayLength` or the record's `defaultArrayLength`; otherwise `CountMismatch`, before the record's first byte.
+- **Counts and the index cover every record.** Retained XML is written as it was read, except a fragment that would be a record of the open list (a `<spectrum>` in a spectrum list), which is refused with `InvalidStructure`; write it with `writeRecord`.
 - **Your version.** A header read from an mzML 1.0 file is written as mzML 1.0, in its own namespace; see [Versions and compatibility](Versions-and-compatibility).
 - **No half-success.** The first failure is sticky: later calls return `FailedState`, `diagnostic()` says what went wrong, and the partial output is never a complete document. Delete it.
 

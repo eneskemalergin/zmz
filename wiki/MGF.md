@@ -76,14 +76,14 @@ pub fn main(init: std.process.Init) !void {
 | `scans()` | `SCANS` | values and ranges |
 | `readPeaks(output)` | peak lines | your slices |
 
-- **Numbers** are decimal with an optional exponent, or `NaN` and infinity in the spellings tools print (`nan`, `inf`, `Infinity`, any case). A comma (`100,5` or `1,234.5`) is refused rather than guessed at: it could be a European decimal or a thousands separator. Conversion is exact, bit for bit what Zig's own parser gives.
-- **Charges** come in every spelling tools write: `2+`, `2-`, `+2`, `2`, `-2-` (OpenMS), `-2+` (pyteomics and Comet, for −2), `0` (GNPS, unknown), and lists such as `2+ and 3+` or `2+,3+`. A sign before the number wins.
+- **Numbers** are decimal with an optional exponent, or `NaN` and infinity in the spellings tools print (`nan`, `inf`, `Infinity`, any case). A comma inside a number (`100,5`) is refused rather than guessed at: it could be a European decimal or a thousands separator. In `RTINSECONDS` and `SCANS` a comma separates list items, so `1,234.5` there reads as two values, 1 and 234.5. Conversion is exact, bit for bit what Zig's own parser gives.
+- **Charges** come in the spellings tools write: `2+`, `2-`, `+2`, `2`, `-2-` (OpenMS), `-2+` (pyteomics and Comet, for −2), `0` (GNPS, unknown), and lists such as `2+ and 3+` or `2+,3+`. A sign before the number wins.
 - **PEPMASS** is `mz [intensity [charge]]`; several `PEPMASS` lines are several precursors of one chimeric spectrum.
 - **Ranges** such as `SCANS=1278,1280-1284` or `RTINSECONDS=95-97` come back as start and end; a range that runs backwards or holds NaN is refused, and `retentionTime()` refuses a range, since it has no single value.
 - **Empty values** (`CHARGE=`) read as absent; an empty `PEPMASS=` and a `CHARGE=` of separators only are refused.
 - **Peaks** come back in file order, unsorted, as written. A peak line with only an m/z has no intensity and is refused. A third column is read as a fragment charge only when you pass a `charge` slice; anything after it is ignored.
 
-A value that does not parse returns `error.InvalidValue`, and the block saves a diagnostic naming the line (`block.diagnostic()`). It does not stop the reader: interpreting one value is not reading the file.
+A value that does not parse returns `error.InvalidValue` (`error.Overflow` for a finite number too large), and the block saves a diagnostic naming the line (`block.diagnostic()`). It does not stop the reader: interpreting one value is not reading the file.
 
 ## Writing
 
@@ -101,7 +101,7 @@ try writer.finish();
 ```
 
 - Params must come before peaks in each block, as Matrix requires and as several readers assume; a param after a peak is `error.InvalidState`.
-- Numbers are the shortest decimal that reads back to the same value. Charges are written `2+` and `2-`, the form every reader takes.
+- Numbers are the shortest decimal that reads back to the same value. Charges are written `2+` and `2-`, the form Mascot defines and pyteomics, mzdata, and ProteoWizard read.
 - `retentionTimes(ranges)` and `scans(ranges)` write lists of values and ranges.
 - A key or value that a reader would read differently is `error.InvalidValue`: one holding a line break, a key holding `=`, either with spaces at its ends, and a key starting with a digit, a sign, a point, or a comment mark, which would read back as a peak or a comment.
 - A refused call writes nothing, and the writer goes on; only a failure of the sink itself stops it.
@@ -136,7 +136,7 @@ The reader stops at the first of these, or at an allocation failure, and saves a
 
 ## Speed
 
-On one core, a 140 MB MGF file with 4.6 million peaks scans in 0.14 s, has every value read in 0.53 s, and copies byte for byte in 0.13 s, with peak memory under 2 MiB whatever the file size. Lines are found eight bytes at a time in the input's own buffer, numbers are converted in one pass with an exact fast path, and short decimals are written without the general float formatter.
+On one core, a 140 MB MGF file with 4.6 million peaks scans in 0.14 s, has every value read in 0.53 s, and copies byte for byte in 0.13 s of processor time, with peak memory under 2 MiB whatever the file size. Lines are found eight bytes at a time in the input's own buffer, numbers are converted in one pass with an exact fast path, and short decimals are written without the general float formatter.
 
 ## Not supported yet
 

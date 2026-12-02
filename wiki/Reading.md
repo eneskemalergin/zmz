@@ -1,6 +1,6 @@
 # Reading
 
-zmz reads mzML forward, in one pass, holding only the current record. This page covers the four ways to do that and how to pick one.
+zmz reads mzML forward, in one pass, holding only the current record, in one of four ways; which one fits depends on what you need from each record.
 
 ```mermaid
 flowchart TD
@@ -169,7 +169,7 @@ Each event's slices last until the next call. Keep what you need in a buffer you
 
 ## Input the reader accepts
 
-- XML 1.0 in UTF-8, UTF-16 (either byte order), or declared ISO-8859-1; text comes back as UTF-8, offsets count source bytes.
+- XML 1.0 in UTF-8, UTF-16 (either byte order), or declared ISO-8859-1; an encoding the XML declaration names must be the one the bytes are in (a UTF-16 file declaring UTF-8 is `InvalidEncoding`). Text comes back as UTF-8, and offsets count source bytes.
 - mzML 1.1 and the original 1.0, each read as written; see [Versions and compatibility](Versions-and-compatibility).
 - Elements and attributes zmz does not model are kept as XML, so copying preserves them.
 - DTDs and external entities are rejected.

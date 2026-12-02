@@ -18,7 +18,7 @@ mzML 1.0 shipped in 2008 and was replaced a year later, but converters kept writ
 
 - A spectrum's scan, precursors, and centroid or polarity flags sit inside a `spectrumDescription` element instead of directly in the spectrum.
 - Indexes can carry `nativeID` and `spotID` attributes on their offsets.
-- Older files use terms that are obsolete today, such as `MS:1000040` for a selected ion's m/z.
+- Older files use terms that later releases replaced, such as the generic `MS:1000040` (m/z) for a selected ion's m/z, where current files write `MS:1000744` (selected ion m/z).
 
 The record helpers (`scans`, `precursors`, `polarity`, `representation`, `selectedIonValues`) know both layouts, so the same code reads both versions. The model itself is not converted: a 1.0 record keeps its `spectrumDescription` node, and writing it produces 1.0 again, in the 1.0 namespace, with its index attributes.
 
@@ -30,7 +30,8 @@ The record helpers (`scans`, `precursors`, `polarity`, `representation`, `select
 - **UTF-8**: the usual case.
 - **UTF-16**, either byte order, with or without a byte-order mark: read and converted, with offsets still counting source bytes.
 - **ISO-8859-1**, when the XML declaration says so: read and converted.
-- Anything else, such as UTF-32 or a declared encoding zmz does not know: `UnsupportedEncoding`.
+- **US-ASCII**, when the declaration says so: read as is; a byte at or above 0x80 is an encoding error.
+- A declared encoding zmz does not know, such as windows-1252: `UnsupportedEncoding`. A UTF-32 document is not recognized as XML at all and is `InvalidXml`.
 
 Text comes back as UTF-8 whatever the source used, and the writer always writes UTF-8.
 
@@ -38,7 +39,7 @@ Text comes back as UTF-8 whatever the source used, and the writer always writes 
 
 - **Zig 0.16.0.** zmz follows Zig releases; each zmz version names the one Zig version it builds with.
 - **Little-endian only.** Binary arrays are little-endian by definition, and zmz reads them in place. A big-endian target fails at compile time instead of misreading numbers.
-- **Tested** on x86_64 and aarch64 Linux and on aarch64 macOS, in Debug and ReleaseFast, and with CPU-specific code turned off.
+- **Tested** on x86_64 and aarch64 Linux in Debug and ReleaseFast, on aarch64 macOS in Debug, and on x86_64 Linux with CPU-specific code turned off.
 - **No libc.** zlib comes from [zipir](https://github.com/eneskemalergin/zipir), a pure-Zig package fetched by hash.
 
 ## zmz versions
@@ -48,7 +49,7 @@ zmz follows [Semantic Versioning](https://semver.org/). Before 1.0, any version 
 What stays stable across versions:
 
 - **Diagnostic IDs.** `ZMZ0011` means the same thing in every version, and retired IDs are never reused.
-- **Decoded values.** The same file decodes to the same numbers, bit for bit, whatever version, platform, or CPU path.
+- **Decoded values.** The same file decodes to the same numbers, bit for bit, whatever platform or CPU path, and whatever version, except where a changelog entry says a version refuses input an earlier one decoded (0.1.1: a zlib stream declaring more than 30 distance codes).
 - **Output within a version.** For the same input and calls, the writer produces the same bytes. zlib-compressed bytes may change between zipir versions; they always decode to the same values.
 
 ## Vocabulary versions

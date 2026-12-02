@@ -6,7 +6,7 @@ mzML files come from instruments, converters, collaborators, and the internet. S
 
 - **No undefined behavior from input or misuse**, in any build mode, ReleaseFast included. Calling the API out of order, calling back into a reader from its own callback, or passing overlapping buffers returns an error. Lengths, offsets, and counts are checked before use; arithmetic that could overflow is checked; a bad file returns a named error.
 - **Bounded memory.** Every buffer that grows with the input has a limit, and memory for one record does not depend on the size of the file.
-- **Bounded work.** Parameter-group expansion, vocabulary comparisons, and XML nesting have fixed budgets, so no small input can make zmz loop for minutes.
+- **Bounded work.** Parameter-group expansion and XML nesting have fixed budgets, and vocabulary comparisons stop at `cv.Resolver`'s `max_work` (100,000 steps by default, adjustable), so a small input cannot make zmz loop for minutes.
 - **No network, no external files.** DTDs and external entities are rejected, never fetched. Vocabulary URIs in a file are never followed.
 
 These are tested, not just intended. Fuzz targets cover reading at every input split, events, array text in arbitrary runs, mutated indexes, written arrays read back, and OBO parsing. Allocation-failure sweeps fail each allocation of an operation in turn and check that it returns `OutOfMemory` without leaking.
@@ -38,8 +38,11 @@ Fixed bounds, not configurable:
 |---|---:|
 | Nesting depth (`MAX_DEPTH`) | 64 |
 | Group expansion work | 1,000,000 |
-| XML text run | 64 KiB |
+| XML text run | 64 KiB a piece |
 | OBO file for `parseObo` | 32 MiB |
+
+- A longer text run is not refused: `Events` delivers it in pieces of at most 64 KiB.
+- MGF has its own limits, on lines, blocks, the header, and its index ([MGF](MGF#limits-and-errors)).
 
 What the configurable limits count:
 
