@@ -33,7 +33,8 @@ pub const Payload = enum { retain, skip };
 /// What a selection callback sees. Every slice borrows only for the call.
 pub const Selection = struct {
     /// The `binaryDataArray` for select, the record for `select_record`: its attributes and the
-    /// unexpanded parameters read so far, without children or text.
+    /// unexpanded parameters read so far, without text. For `select_record`, also the children
+    /// read so far, each complete, in source order.
     node: model.Node,
     /// Zero-based array position within the record; zero for `select_record`.
     position: usize = 0,
@@ -48,8 +49,10 @@ pub const Selection = struct {
 pub const ArraySelector = struct {
     user_data: ?*anyopaque = null,
     select: *const fn (?*anyopaque, Selection) model.MetadataError!Payload,
-    /// Called once before the array list. Returning skip skips every array without calling
-    /// select. Neither callback sees later parameters; selection never removes metadata.
+    /// Called once before the array list, only for a record that has one. Returning skip skips
+    /// every array without calling select. It sees the children before the array list, such as
+    /// the precursors; neither callback sees later parameters or children, and selection never
+    /// removes metadata.
     select_record: ?*const fn (?*anyopaque, Selection) model.MetadataError!Payload = null,
 };
 
@@ -928,6 +931,7 @@ fn parseNodeFor(
                     if (selector.select_record) |select| {
                         var view = node;
                         view.params = self.param_scratch.items[params_start..];
+                        view.children = self.child_scratch.items[children_start..];
                         child_payload = try select(selector.user_data, .{ .node = view, .groups = self.header.groups });
                     }
                 }

@@ -111,6 +111,7 @@ The same IDs serve [MGF](MGF) as well, so a code means the same thing in either 
 | ZMZ0027 | `io_failed` |
 | ZMZ0028 | `canceled` |
 | ZMZ0029 | `count_mismatch` |
+| ZMZ0031 | `source_failed` |
 
 - `Diagnostic.Id.description()` gives each one's sentence, as the formatted report shows it.
 - ZMZ0030 is intentionally unused. New IDs are added at the end.
@@ -120,6 +121,7 @@ The same IDs serve [MGF](MGF) as well, so a code means the same thing in either 
 - **`LimitExceeded` (ZMZ0002)**: the input needs more than a configured limit allows. The diagnostic names the limit, its maximum, and often what was needed. Raise that one limit if the file is legitimate; see [Limits and safety](Limits-and-safety).
 - **`UnsupportedEncoding` (ZMZ0003 or ZMZ0004)**: a character encoding zmz does not read (such as UTF-32), or an array encoding it does not implement; see [Binary arrays](Binary-arrays).
 - **`MissingValue` on decoding**: an array has neither its own `arrayLength` nor the record's `defaultArrayLength`, so zmz cannot know how many values to expect.
-- **`CountMismatch` (ZMZ0029)**: a list's declared count disagrees with the records written. Readers never fail on this; writers do, because the count they wrote up front would be wrong.
+- **`CountMismatch` (ZMZ0029)**: a list's declared count disagrees with the records written, or a value stream gives more or fewer values than it declared. Readers never fail on this; writers do, because the count they wrote up front would be wrong.
+- **`SourceFailed` (ZMZ0031)**: a value stream's `next` reported a failure; the cause is the caller's, kept in its own state.
 - **`InvalidState` (ZMZ0014)**: a call out of order, such as `beginList` before `writeHeader`, or a call back into a reader from its own callback.
 - **`StaleSource` (ZMZ0024)**: the file under an `IndexedReader` changed.

@@ -207,6 +207,36 @@ pub fn number(self: *Builder, parameter: cv.Param, value: f64) copy.Error!cv.Par
 /// checked here; Numpress value errors surface when the record is written. Default arrays
 /// (m/z, intensity, time) omit `arrayLength`; others carry it. The metadata has no
 /// `encodedLength`: the writer writes it first, from the text it writes.
+/// Builds array metadata for `count` values the writer pulls from `next` in pieces while it
+/// writes the record, so the caller never holds the array whole (`Writer.ValueStream`). The
+/// metadata is as `prepareArray` builds it. Numpress, which needs the whole array, is
+/// `InvalidOptions`; zlib needs `encoder` and file output.
+pub fn prepareStreamArray(
+    self: *Builder,
+    comptime T: type,
+    count: usize,
+    options: ArrayOptions,
+    encoder: ?*arrays.Encoder,
+    user_data: ?*anyopaque,
+    next: *const fn (?*anyopaque) Writer.NextError!?arrays.Values,
+) (ArrayError || error{InvalidOptions})!PreparedArray {
+    try checkArrayOptions(options);
+    if (options.encoding.pipeline.isNumpress()) return error.InvalidOptions;
+    if (options.encoding.fixed_point != null) return error.UnexpectedFixedPoint;
+    if (options.encoding.pipeline.hasZlib() and encoder == null) return error.MissingCompressor;
+    return .{
+        .array = try self.arrayMetadata(T, count, options),
+        .payload = .{ .stream = .{
+            .primitive = encoding.Primitive.of(T),
+            .count = count,
+            .options = options.encoding,
+            .encoder = encoder,
+            .user_data = user_data,
+            .next = next,
+        } },
+    };
+}
+
 pub fn prepareArray(
     self: *Builder,
     comptime T: type,

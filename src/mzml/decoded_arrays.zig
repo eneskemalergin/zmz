@@ -36,8 +36,18 @@ pub const Error = model.EncodingError || cv.ValueError || arrays.DecodeError || 
     error{ LimitExceeded, InvalidState, MissingAttribute, PayloadNotRetained };
 pub const Values = arrays.Values;
 /// One decoded array: its position among the record's arrays, its declared encoding, its role
-/// (null when decoded from text without its node), and its values.
-pub const Array = struct { source_position: usize, encoding: model.Encoding, role: ?model.ArrayRole, values: Values };
+/// (null when decoded from text without its node), its values, and the counts of its text.
+pub const Array = struct {
+    source_position: usize,
+    encoding: model.Encoding,
+    role: ?model.ArrayRole,
+    values: Values,
+    /// Base64 counts of the array's text, over XML infoset text (a CR LF line end is one byte).
+    /// `text_bytes - significant_bytes` is the XML whitespace in it, leading and trailing
+    /// whitespace included; zero means none. `decoded_bytes` counts the bytes the Base64
+    /// decodes to, before zlib or Numpress.
+    text: base64.Counts,
+};
 
 pub const Options = struct {
     /// Bounds each array's decoded typed bytes, allocated from its declared length. The reader's
@@ -117,6 +127,7 @@ pub fn get(self: *const DecodedArrays, position: usize) ?Array {
         .values = switch (output.primitive()) {
             inline else => |kind| .of(kind.Type(), output.values(kind.Type())),
         },
+        .text = output.text,
     };
 }
 
@@ -407,6 +418,7 @@ fn finishArray(self: *DecodedArrays) Error!void {
         return err;
     };
     const output = &self.outputs.items[self.count - 1];
+    output.text = counts;
     errdefer |err| {
         self.failure = .{ .stage = .array };
         if (err == error.DecodedSizeMismatch and output.encoding.pipeline == .none)
@@ -440,6 +452,7 @@ fn decompressText(self: *DecodedArrays, source: anytype) !void {
     const inflated = self.decompressInto(decompressor, output, &short);
     if (input.failure) |err| return input.fail(self, err);
     input.drain() catch |err| return input.fail(self, err);
+    output.text = input.decoder.counts;
     inflated catch |err| {
         self.failure = .{ .stage = .array, .detail = output.shortDetail(short) };
         return err;
@@ -453,6 +466,7 @@ fn decompressText(self: *DecodedArrays, source: anytype) !void {
 // A primitive zlib payload that fit the window whole: the slice decoder writes straight into
 // the values, with the same checks and errors as decoding a retained payload.
 fn decompressWhole(self: *DecodedArrays, output: *Output, wire: []const u8, counts: base64.Counts) Error!void {
+    output.text = counts;
     const pipeline = output.encoding.payloadPipeline(output.length, counts.significant_bytes == 0);
     switch (output.primitive()) {
         inline else => |kind| arrays.decodeWire(kind.Type(), output.values(kind.Type()), wire, pipeline, &.{}) catch |err| {
@@ -596,6 +610,8 @@ const Output = struct {
     length: usize = 0,
     // length times the primitive's size, set once its words are allocated.
     bytes: usize = 0,
+    // The Base64 counts of the array's text, set when its text ends.
+    text: base64.Counts = .{},
 
     // The size detail of an array whose stream decoded to short bytes, when that is known.
     fn shortDetail(self: *const Output, short: ?usize) Diagnostic.Detail {

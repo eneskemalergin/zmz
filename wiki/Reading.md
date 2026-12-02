@@ -61,6 +61,7 @@ Each decoded array carries:
 - `role`: `.mz`, `.intensity`, `.time`, or `.other`, from its array-type term, also when the term comes from a group.
 - `encoding`: what the file declared.
 - `source_position`: its index in `record.binaryArrays()`, where its metadata lives.
+- `text`: counts of its Base64 text: `text_bytes`, `significant_bytes`, and `decoded_bytes`. `text_bytes - significant_bytes` is the whitespace in it, such as line wrapping, which some readers refuse.
 
 Each array decodes as its text streams in: plain arrays go straight from Base64 into the typed output, and compressed or Numpress arrays pass through a fixed 64 KiB window. No buffer ever holds a payload whole, so memory follows the number of values, not the size of the text. Results appear only once the whole record has decoded. The numbers live in `arrays` until its next use; see [Ownership and lifetimes](Ownership-and-lifetimes#decoded-numbers).
 
@@ -98,7 +99,7 @@ fn onlyMz(_: ?*anyopaque, view: mzml.StreamReader.Selection) mzml.model.Metadata
 }
 ```
 
-- `select_record` runs once per record, before its array list, with the record's attributes and the parameters read so far. `.skip` skips every array of the record; the record itself is still returned.
+- `select_record` runs once per record, before its array list, with the record's attributes, the parameters read so far, and the children that come before the array list, such as its precursors and their isolation windows. `.skip` skips every array of the record; the record itself is still returned.
 - `select` runs once per array, after its leading parameters and before its binary text.
 - `user_data` (null here) passes your own state to both.
 

@@ -92,7 +92,7 @@ pub const Detail = union(enum) {
     limit: struct { name: Limit, maximum: u64, needed: ?u64 = null },
     size: struct { expected: u64, actual: u64, unit: SizeUnit },
 };
-pub const SizeUnit = enum { bytes, records, arrays, index };
+pub const SizeUnit = enum { bytes, records, arrays, index, values };
 
 id: Id,
 code: anyerror,
@@ -117,6 +117,7 @@ pub fn init(code: Errors, operation: Operation, stage: Stage, detail: Detail) Di
         error.DecodedSizeMismatch => .decoded_size_mismatch,
         error.InvalidIndex => .invalid_index,
         error.WriteFailed => .write_failed,
+        error.SourceFailed => .source_failed,
         error.InvalidData,
         error.ChecksumMismatch,
         error.TrailingInput,

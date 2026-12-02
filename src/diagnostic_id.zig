@@ -33,6 +33,7 @@ pub const Id = enum(u16) {
     canceled = 28,
     count_mismatch = 29,
     // 30 stays unused: IDs are stable.
+    source_failed = 31,
 
     pub fn description(self: Id) []const u8 {
         return switch (self) {
@@ -58,6 +59,7 @@ pub const Id = enum(u16) {
             .array_declaration_error => "array declarations cannot be interpreted",
             .missing_index => "embedded index is not available",
             .duplicate_id => "record ID occurs more than once in its index",
+            .source_failed => "the caller's array value stream failed",
             .ambiguous_id => "ID names more than one record",
             .source_changed => "indexed source has changed",
             .unsupported_source => "source does not allow indexed reading",
