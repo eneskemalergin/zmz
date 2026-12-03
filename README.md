@@ -48,7 +48,7 @@ zmz reads and writes mass-spectrometry data in Zig, starting with mzML. It strea
 zmz needs Zig 0.16.0 and nothing else; zlib comes from [zipir](https://github.com/eneskemalergin/zipir), fetched by hash.
 
 ```sh
-zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.1.1
+zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.2.0
 ```
 
 Then import the module in `build.zig`:
@@ -152,7 +152,9 @@ zmz is in early development. Until 1.0 the API can change between versions. CI r
 Not supported yet:
 
 - formats other than mzML and MGF;
-- whole-file gzip (planned for 0.2.0) and Zstandard-compressed arrays;
+- whole-file gzip and Zstandard-compressed arrays (both planned for a later release);
+- the PSI-MS array encodings beyond zlib and MS-Numpress (16-bit floats, null-terminated text, truncation, Zstandard): such a record still reads with its metadata, and decoding the array returns `UnsupportedEncoding`;
+- gzip-compressed MGF and MGF lookup by `SCANS`;
 - pre-release mzML drafts (0.93 and 0.99), which use their own namespaces.
 
 zmz checks what it needs to read and write correctly. Validating a file against the mzML schema and its vocabulary rules is [mzValidate](https://github.com/eneskemalergin/mzValidate)'s job.

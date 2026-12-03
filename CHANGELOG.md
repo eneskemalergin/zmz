@@ -4,6 +4,52 @@
 
 All notable changes to zmz are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Each version starts with a short release summary, followed by user-visible changes grouped by area. Until 1.0, any version may change the API, and every breaking change is listed under its version.
 
+## [0.2.0] - 2026-12-02
+
+A feature release: MGF peak lists in a new `zmz.mgf` namespace, faster mzML reading and lower memory, control over reading and writing that apps asked for, and fixes across the library, one of them a lookup defect present since 0.1.0. The API changes listed below can break code; each says what to change.
+
+### Added
+
+- **MGF:** `zmz.mgf` reads and writes MGF (Mascot Generic Format) peak lists.
+  - `mgf.Reader` streams a file's header, blocks, and trailer, keeping every line as written, so a file copied part by part is unchanged byte for byte. Memory is bounded by the largest block, not the file.
+  - Values are read only when asked for: precursors (`PEPMASS`, several per block), charges in every spelling tools write (`2+`, `-2-`, `2+ and 3+`, `2+,3+`), retention times and scans as values and ranges, titles, and peaks with optional fragment charges. A value that does not parse fails alone, with a diagnostic naming its line; the rest of the file still reads.
+  - LF, CR LF, and lone CR line endings, a UTF-8 byte-order mark, and lines of any kind between blocks are read; UTF-16 and UTF-32 input is refused with `UnsupportedEncoding` instead of misread.
+  - `mgf.Writer` writes params before peaks, charges as `N+` and `N-`, and numbers as the shortest decimal that reads back to the same value; a key or value that would read back differently is refused. `copy` writes a part the reader kept, unchanged.
+  - `mgf.IndexedReader` finds blocks by position or title, without reading the file again.
+  - `zig build check-mgf` reads real MGF files end to end, and `zig build bench` times MGF reading, writing, and lookup.
+- **Reading:**
+  - The `select_record` callback sees the record's children read before its array list, such as its precursors, so a record can be chosen on them.
+  - `DecodedArrays.Array.text` gives each decoded array's Base64 text counts (`text_bytes`, `significant_bytes`, `decoded_bytes`).
+- **Writing:** `Writer.ArrayPayload.stream` and `Builder.prepareStreamArray` write an array the caller never holds whole: the writer pulls its values in pieces while it writes. Uncompressed streams work on any output, zlib streams on file output.
+- **Shared modules:** `zmz.cv`, `zmz.base64`, `zmz.zlib`, `zmz.numpress`, `zmz.arrays`, and `zmz.sha1` are reachable at the package root as well, the same modules as under `zmz.mzml`.
+
+### Changed
+
+- **Speed and memory:** mzML reading is faster and uses less memory. Skipped binary text is no longer copied, retained text is reserved once, long text runs are scanned 32 bytes a step on AVX2 CPUs, entities in start tags stay on the fast path, and an outlier record's memory is released after it. The speed work changes no decoded value, event, or written byte. Against 0.1.1 on the same real files, metadata reads run 1.5% to 37% fewer instructions (up to 24% less time), full decodes 1.5% to 4% fewer, copies 3.5% to 6% fewer, and indexed lookup 3% fewer; reading XML events is within about 4% either way. The heap a copy holds falls from 4.9 MiB to 1.8 MiB on one of these files.
+- **Breaking:**
+  - `DecodedArrays.Array` has a new field, `text`, so positional struct literals of it must name their fields.
+  - `Writer.ArrayPayload` has a new member, `stream`; `Writer.Error` has `SourceFailed`; `Diagnostic.Id` has `source_failed` (ZMZ0031); `Diagnostic.SizeUnit` has `values`. An exhaustive `switch` over any of them needs a new prong.
+  - Decoded arrays count their storage in whole words against `record_array_bytes`, so a record whose arrays come within a few bytes of the limit may now be refused with `LimitExceeded`.
+- **Writing:** the writer refuses three things it used to write:
+  - a payload whose number of values differs from its array's `arrayLength` (or the record's `defaultArrayLength`), with `CountMismatch` before the record's first byte, since the file would not decode;
+  - retained XML that would be a record of the open list, such as a `<spectrum>` written as an `.xml` item inside a spectrum list, with `InvalidStructure`, since it would be missing from the list's count and the index;
+  - more parameters than `Limits.nodes` allows: parameters now count as elements, as the limit always said.
+- **Dependencies and data:**
+  - zlib goes through zipir 0.5.0 (was 0.3.1). Decoded bytes are unchanged. Compressed bytes are the same at the `fast` preset and differ at `even` and `dense`; both decode to the same values. `NOTICE` carries zipir's notices.
+  - The bundled PSI-MS tables are 4.2.18 (were 4.2.17), which `cv.Resolver.BUNDLED` reports.
+- **Building and testing:** `zig build test` runs the example, tool, and benchmark tests in Debug only, where their logic is checked, and the library suites in every mode; `-Dtest-filter=TEXT` (repeatable) runs only the tests whose names contain one of the texts.
+- **Diagnostics:** the descriptions of `ambiguous_id` ("ID names more than one record") and `xml_encoding_unavailable` ("character encoding is not supported") no longer name mzML, since the IDs are shared with MGF. The numbers are unchanged.
+
+### Fixed
+
+- **Indexed lookup:** an ID was stored wrongly when the ID before it had the same length, differed first at a digit, and had other bytes later in that digit run (`9355`, then `5.a6`), so looking it up returned nothing (and Debug builds panicked). The index the writer and `IndexedReader` keep was affected since 0.1.0.
+- **Indexed lookup:** an embedded index that lists no spectrum of a file that has spectra is `InvalidIndex`, not `InvalidStructure`.
+- **Indexed lookup:** after a lookup of a record that redeclares a namespace prefix, the outer binding it hid stayed hidden in later lookups; it is restored.
+- **`Events`:** with `skip_whitespace_text`, whitespace that a character reference continues (`<a> &amp;</a>`) was dropped with the rest of a whitespace-only run; it is kept as text.
+- **`Writer`:** a value stream built without `Builder.prepareStreamArray` is checked for an unexpected fixed point, as the builder checks it.
+- **Decoded arrays:** the storage kept for reuse between records could grow past `record_array_bytes` when a large array moved to a new position in every record; it now stays within the limit.
+- **Build:** zmz builds in a program that also depends on another package whose generated build options match zmz's byte for byte.
+
 ## [0.1.1] - 2026-11-23
 
 A maintenance release: zlib arrays decode faster through zipir 0.3.1, and the bundled PSI-MS tables move to 4.2.17. No API changes; decoded values and written bytes are the same as in 0.1.0, except for the two changes below that a caller can observe.
@@ -63,5 +109,6 @@ The first release of zmz, a Zig library for mass-spectrometry data, starting wit
   - Zig 0.16.0 with no libc dependency, tested on x86_64 and aarch64 Linux and on aarch64 macOS. Big-endian targets are refused at build time.
   - `zmz.version` reports the package version that `build.zig.zon` declares.
 
+[0.2.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.2.0
 [0.1.1]: https://github.com/eneskemalergin/zmz/releases/tag/v0.1.1
 [0.1.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.1.0

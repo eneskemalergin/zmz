@@ -22,7 +22,8 @@ flowchart LR
 - **Libraries:** zmz (Zig), mzdata 0.67.4 (Rust), OpenMS 3.6.0 (C++, natively and through pyopenms), pyteomics 5.0.1, pymzML 2.7.0, and mzmlpy 0.10.1 (Python). zmz was a development build from just before 0.1.0.
 - **Machine:** AMD Ryzen 9 3950X, Linux 7.2, timed with zebrac on one pinned core, in rotating rounds: three runs after a warm-up for most libraries, five for pyteomics.
 - **Task:** full decode, reading every spectrum and chromatogram with every array decoded, counting records and values.
-- **When:** October 2026, in one full run. Later runs will update this page.
+- **When:** October 2026, every library in one run; only numbers from the same run compare.
+- **zmz 0.2.0:** its peak memory on the same files, measured again, is the same as in the tables below: 1.3 MiB on the 15 MB file to 3.8 MiB on the 4.0 GB one.
 
 > [!NOTE]
 > Python libraries were timed on files up to 673 MB. The 4 GB file takes them hours per run, and nothing on this page depends on it.
@@ -129,7 +130,7 @@ Every result short of exact was traced to a cause, with a minimal reproduction, 
 - **pymzML:** every MS-Numpress array raises an `AttributeError`.
 - **pyteomics:** a charge state of 0 comes back as `None`.
 
-zmz was not exempt. The benchmark found three of its own bugs (an `us-ascii` declaration refused, one malformed selected-ion field losing the ion's other fields, and the rewrite example trusting a wrong declared count), and all three were fixed before these numbers were taken.
+zmz is held to the same rules: it reads a file declared `us-ascii`, keeps a selected ion's other fields when one of them is malformed, and its rewrite example, when a file declares a wrong record count, writes the count of the records it wrote.
 
 ## Run it yourself
 
