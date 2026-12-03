@@ -33,7 +33,8 @@ pub const Payload = enum { retain, skip };
 /// What a selection callback sees. Every slice borrows only for the call.
 pub const Selection = struct {
     /// The `binaryDataArray` for select, the record for `select_record`: its attributes and the
-    /// unexpanded parameters read so far, without children or text.
+    /// unexpanded parameters read so far, without text. For `select_record`, also the children
+    /// read so far, each complete, in source order.
     node: model.Node,
     /// Zero-based array position within the record; zero for `select_record`.
     position: usize = 0,
@@ -48,8 +49,10 @@ pub const Selection = struct {
 pub const ArraySelector = struct {
     user_data: ?*anyopaque = null,
     select: *const fn (?*anyopaque, Selection) model.MetadataError!Payload,
-    /// Called once before the array list. Returning skip skips every array without calling
-    /// select. Neither callback sees later parameters; selection never removes metadata.
+    /// Called once before the array list, only for a record that has one. Returning skip skips
+    /// every array without calling select. It sees the children before the array list, such as
+    /// the precursors; neither callback sees later parameters or children, and selection never
+    /// removes metadata.
     select_record: ?*const fn (?*anyopaque, Selection) model.MetadataError!Payload = null,
 };
 
@@ -103,6 +106,8 @@ scope_declarations: struct {
     attributes: []const model.Attribute = &.{},
 } = .{},
 record_default_length: ?usize = null,
+// The current binaryDataArray's encodedLength, a size hint for its retained text.
+encoded_length: ?usize = null,
 // A call is in progress. Caller code runs inside it (selection callbacks, the input reader,
 // the allocator); reentering would reset storage the parse still uses.
 active: bool = false,
@@ -198,6 +203,7 @@ fn nextItemFor(self: *Engine, comptime retention: Retention, comptime retain_xml
     errdefer |err| self.fail(err, if (retain_xml) .read_item else .read_record);
     _ = try self.ensureHeader();
     self.record_store.reset();
+    self.releaseScratch();
     if (self.done) return null;
     return self.nextItemInner(retention, retain_xml);
 }
@@ -308,7 +314,7 @@ fn readHeaderInner(self: *Engine) Error!void {
         const before = document_params;
         const current = self.cursor.current orelse return error.UnexpectedEnd;
         if (current.data != .start_element) return error.InvalidStructure;
-        if (self.paramKind(current.data.start_element) != null and
+        if (self.paramKind(&current.data.start_element) != null and
             metadata.items.len != 0 and content.items.len == 0)
             try self.startContent(&content, document_params, metadata.items.len);
         try self.parseParams(&self.header_store, true, &document_params);
@@ -340,7 +346,7 @@ fn readHeaderInner(self: *Engine) Error!void {
     while (true) {
         const before = param_count;
         const current = self.cursor.current orelse return error.UnexpectedEnd;
-        if (current.data == .start_element and self.paramKind(current.data.start_element) != null and
+        if (current.data == .start_element and self.paramKind(&current.data.start_element) != null and
             metadata.items.len != 0 and content.items.len == 0)
             try self.startContent(&content, param_count, metadata.items.len);
         try self.parseParams(&self.header_store, true, &param_count);
@@ -485,9 +491,9 @@ fn kind(self: *Engine) Error!model.Kind {
 }
 
 fn knownKind(self: *Engine) ?model.Kind {
-    const event = self.cursor.current orelse return null;
+    const event = if (self.cursor.current) |*current| current else return null;
     if (event.data != .start_element) return null;
-    const name = event.data.start_element.name.expanded;
+    const name = &event.data.start_element.name.expanded;
     if (!std.mem.eql(u8, name.namespace_uri orelse "", self.cursor.mzml_namespace)) return null;
     const value = schema.kindOf(name.local) orelse return null;
     self.current_kind = value;
@@ -690,10 +696,10 @@ fn shiftOffsets(node: *model.Node, delta: u64) Error!void {
 fn startNodeFor(self: *Engine, storage: *Storage, kind_value: model.Kind, comptime retain: bool) Error!model.Node {
     if (storage.nodes == self.options.limits.nodes) return try self.limitError(.metadata, .nodes, self.options.limits.nodes, null);
     storage.nodes += 1;
-    const event = self.cursor.current orelse return error.UnexpectedEnd;
+    const event = if (self.cursor.current) |*current| current else return error.UnexpectedEnd;
     const attributes = try self.copyAttributes(
         storage,
-        event.data.start_element,
+        &event.data.start_element,
         kind_value == .referenceable_param_group or kind_value == .spectrum or kind_value == .chromatogram,
         retain,
     );
@@ -705,10 +711,29 @@ fn startNodeFor(self: *Engine, storage: *Storage, kind_value: model.Kind, compti
     };
 }
 
+// Memory a record's storage and scratch lists keep for the next record. Above a normal record's
+// metadata, so reading reuses it, and far below an outlier's, which is released after it.
+const RETAINED_BYTES = 1024 * 1024;
+
+// Frees a scratch list that grew past RETAINED_BYTES; it is empty between records.
+fn releaseScratch(self: *Engine) void {
+    inline for (.{ &self.child_scratch, &self.param_scratch }) |list| {
+        std.debug.assert(list.items.len == 0);
+        if (list.capacity * @sizeOf(@TypeOf(list.items[0])) > RETAINED_BYTES) list.clearAndFree(self.allocator);
+    }
+}
+
+// The most retained binary text reserved from its declared encodedLength before the first
+// fragment arrives; longer text grows as it is appended. It covers the largest arrays of common
+// instrument files, while a declaration that lies cannot make a record reserve more.
+const RESERVE_BYTES = 2 * 1024 * 1024;
+
 // An element's text events, one logical fragment per next(). DecodedArrays pulls binary text
 // through it, so a payload decodes as it is read. Each fragment is checked against the text
 // limit before it is handed out and retained only on the following call, after its consumer
-// has decoded it, so errors keep the order of decoding each fragment as it arrives.
+// has decoded it, so errors keep the order of decoding each fragment as it arrives. Skipped
+// text may come in pieces of a fragment; the size is checked where each fragment ends, so the
+// verdict and the size reported are the same as for whole fragments.
 const TextSource = struct {
     reader: *Engine,
     storage: *Storage,
@@ -743,7 +768,8 @@ const TextSource = struct {
         const bytes = event.data.text.bytes;
         self.size = std.math.add(usize, self.size, bytes.len) catch return error.LimitExceeded;
         const maximum = reader.options.limits.binary_text_bytes;
-        if (self.size > maximum) return try reader.limitError(.array, .binary_text_bytes, maximum, self.size);
+        if (self.size > maximum and !reader.cursor.text_continues)
+            return try reader.limitError(.array, .binary_text_bytes, maximum, self.size);
         self.pending = bytes;
         return bytes;
     }
@@ -759,6 +785,11 @@ fn parseNodeFor(
 ) Error!model.Node {
     if (depth > schema.MAX_DEPTH) return try self.limitError(.metadata, .depth, schema.MAX_DEPTH, depth);
     const kind_value = try self.kind();
+    if (kind_value == .binary_data_array) {
+        // A hint only: an absent or invalid value gives none, and is never an error here.
+        const declared = if (payload == .retain) self.cursor.current.?.data.start_element.attribute(null, "encodedLength") else null;
+        self.encoded_length = if (declared) |attribute| cv.parseInteger(usize, attribute.value) catch null else null;
+    }
     const array_position = storage.arrays;
     var node: model.Node = .{ .kind = kind_value };
     errdefer |err| if (kind_value == .binary_data_array and storage == &self.record_store) {
@@ -775,14 +806,28 @@ fn parseNodeFor(
         }
     }
     const has_text = kind_value == .binary or kind_value == .offset or kind_value == .index_list_offset or kind_value == .file_checksum;
+    const retain_text = payload == .retain or kind_value != .binary;
+    // Skipped binary text is only counted, so it may come in pieces.
+    if (has_text) self.cursor.text_pieces = !retain_text and !self.decode_binary;
+    errdefer self.cursor.text_pieces = false;
     try self.cursor.advance(has_text);
     if (has_text) {
-        var source: TextSource = .{ .reader = self, .storage = storage, .retain = payload == .retain or kind_value != .binary };
+        var source: TextSource = .{ .reader = self, .storage = storage, .retain = retain_text };
+        if (kind_value == .binary) {
+            const hint = self.encoded_length;
+            self.encoded_length = null;
+            // Reserved once, from a declaration that is never trusted for more than RESERVE_BYTES.
+            if (retain_text) if (hint) |declared| try source.text.ensureTotalCapacityPrecise(
+                storage.arena.allocator(),
+                @min(declared, self.options.limits.binary_text_bytes, storage.limit -| storage.used, RESERVE_BYTES),
+            );
+        }
         if (kind_value == .binary and self.decode_binary) {
             try self.decoded_arrays.?.decodeText(&source);
         } else {
             while (try source.next()) |_| {}
         }
+        self.cursor.text_pieces = false;
         if (source.retain) {
             storage.used += source.text.items.len;
             node.text = source.text.items;
@@ -844,9 +889,9 @@ fn parseNodeFor(
         var child_count: usize = 0;
         // The array's encoding terms classified so far, so each later run is classified once.
         var array_terms: ?encoding.Terms = null;
-        while (self.cursor.current) |event| {
+        while (self.cursor.current) |*event| {
             if (event.data == .end_element) break;
-            if (event.data == .start_element and self.paramKind(event.data.start_element) != null) {
+            if (event.data == .start_element and self.paramKind(&event.data.start_element) != null) {
                 if (retention == .tree and child_count != 0 and content.items.len == 0)
                     try self.startContent(&content, param_count, child_count);
                 const before = param_count;
@@ -886,6 +931,7 @@ fn parseNodeFor(
                     if (selector.select_record) |select| {
                         var view = node;
                         view.params = self.param_scratch.items[params_start..];
+                        view.children = self.child_scratch.items[children_start..];
                         child_payload = try select(selector.user_data, .{ .node = view, .groups = self.header.groups });
                     }
                 }
@@ -906,7 +952,7 @@ fn parseNodeFor(
             node.content = try saveContent(storage, content.items);
         }
     }
-    const end = self.cursor.current orelse return error.UnexpectedEnd;
+    const end = if (self.cursor.current) |*current| current else return error.UnexpectedEnd;
     node.end_offset = end.span.end;
     try self.consumeEnd(kind_value, advance_after);
     return node;
@@ -932,7 +978,7 @@ const PARAM_ATTRIBUTES = [_]struct { []const u8, std.meta.FieldEnum(ParamAttribu
     .{ "unitName", .unit_name }, .{ "type", .value_type },       .{ "ref", .ref },
 };
 
-fn paramKind(self: *const Engine, start: xml.StartElement) ?ParamKind {
+fn paramKind(self: *const Engine, start: *const xml.StartElement) ?ParamKind {
     if (!std.mem.eql(u8, start.name.expanded.namespace_uri orelse "", self.cursor.mzml_namespace)) return null;
     const local = start.name.expanded.local;
     if (std.mem.eql(u8, local, "referenceableParamGroupRef")) return .group_ref;
@@ -943,9 +989,11 @@ fn paramKind(self: *const Engine, start: xml.StartElement) ?ParamKind {
 
 fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *usize) Error!void {
     const entries = &self.param_scratch;
-    while (self.cursor.current) |event| {
+    // The event is read where the cursor keeps it, not copied: it was just written there, and a
+    // wider copy would wait on those stores.
+    while (self.cursor.current) |*event| {
         if (event.data != .start_element) break;
-        const start = event.data.start_element;
+        const start = &event.data.start_element;
         const selected = self.paramKind(start) orelse break;
         if (count.* == self.options.limits.list_entries)
             return try self.limitError(.metadata, .list_entries, self.options.limits.list_entries, null);
@@ -953,7 +1001,7 @@ fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *
         var has_extra = retain and self.cursor.hasAdditionalNamespaces();
         const attrs = try copyParamAttributes(storage, start, selected, retain, &has_extra);
         const has_content = !start.empty_element_syntax;
-        const extra = if (retain and (has_extra or has_content)) try self.copyParamExtra(storage, start, selected) else null;
+        const extra = if (retain and (has_extra or has_content)) try self.copyParamExtra(storage, start.*, selected) else null;
         const unit: cv.Unit = .{
             .cv_ref = attrs.unit_cv_ref,
             .name = attrs.unit_name,
@@ -1026,15 +1074,14 @@ fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *
 
 fn copyParamAttributes(
     storage: *Storage,
-    start: xml.StartElement,
+    start: *const xml.StartElement,
     selected: ParamKind,
     comptime retain: bool,
     has_extra: *bool,
 ) Error!ParamAttributes {
     var result: ParamAttributes = .{};
-    for (start.attributes) |attribute| {
-        const name = attribute.name.expanded;
-        const field = parameterAttribute(name, selected) orelse {
+    for (start.attributes) |*attribute| {
+        const field = parameterAttribute(&attribute.name.expanded, selected) orelse {
             has_extra.* = true;
             continue;
         };
@@ -1060,7 +1107,7 @@ fn copyParamAttributes(
     return result;
 }
 
-fn parameterAttribute(name: xml.ExpandedName, selected: ParamKind) ?std.meta.FieldEnum(ParamAttributes) {
+fn parameterAttribute(name: *const xml.ExpandedName, selected: ParamKind) ?std.meta.FieldEnum(ParamAttributes) {
     if (name.namespace_uri != null) return null;
     const field = inline for (PARAM_ATTRIBUTES) |entry| {
         if (std.mem.eql(u8, name.local, entry[0])) break entry[1];
@@ -1103,19 +1150,19 @@ fn groupPosition(self: *Engine, ref: ?[]const u8) Error!?usize {
 fn copyAttributes(
     self: *Engine,
     storage: *Storage,
-    start: xml.StartElement,
+    start: *const xml.StartElement,
     requires_id: bool,
     comptime retain: bool,
 ) Error![]const model.Attribute {
     if (requires_id and start.attribute(null, "id") == null) return try self.attributeError(error.MissingAttribute, .id);
-    if (retain and self.cursor.hasAdditionalNamespaces()) return self.copyForeignAttributes(storage, start, null);
+    if (retain and self.cursor.hasAdditionalNamespaces()) return self.copyForeignAttributes(storage, start.*, null);
     var byte_count: usize = 0;
     var attribute_count: usize = 0;
     for (start.attributes) |attribute| {
         const name = attribute.name.expanded;
         if (name.namespace_uri) |uri| {
             if (!std.mem.eql(u8, uri, xml.XSI) or !std.mem.eql(u8, name.local, "schemaLocation"))
-                return if (retain) self.copyForeignAttributes(storage, start, null) else &.{};
+                return if (retain) self.copyForeignAttributes(storage, start.*, null) else &.{};
         }
         if (retain) {
             attribute_count += 1;
@@ -1152,7 +1199,7 @@ fn copyForeignAttributes(self: *Engine, storage: *Storage, start: xml.StartEleme
     const scope = try self.scopeDeclarations(storage);
     var own: usize = 0;
     for (start.attributes) |attribute| {
-        if (parameter) |selected| if (parameterAttribute(attribute.name.expanded, selected) != null) continue;
+        if (parameter) |selected| if (parameterAttribute(&attribute.name.expanded, selected) != null) continue;
         own += 1;
     }
     if (own == 0) return scope;
@@ -1160,7 +1207,7 @@ fn copyForeignAttributes(self: *Engine, storage: *Storage, start: xml.StartEleme
     @memcpy(result[0..scope.len], scope);
     var i = scope.len;
     for (start.attributes) |attribute| {
-        if (parameter) |selected| if (parameterAttribute(attribute.name.expanded, selected) != null) continue;
+        if (parameter) |selected| if (parameterAttribute(&attribute.name.expanded, selected) != null) continue;
         result[i] = .{
             .name = try storage.copy(u8, attribute.name.raw),
             .namespace_uri = if (attribute.name.expanded.namespace_uri) |uri| try storage.copy(u8, uri) else null,
@@ -1294,7 +1341,7 @@ const Storage = struct {
     }
 
     fn reset(self: *Storage) void {
-        _ = self.arena.reset(.retain_capacity);
+        _ = self.arena.reset(.{ .retain_with_limit = RETAINED_BYTES });
         self.used = 0;
         self.nodes = 0;
         self.arrays = 0;

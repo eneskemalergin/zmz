@@ -1,6 +1,6 @@
 # Reading
 
-zmz reads mzML forward, in one pass, holding only the current record. This page covers the four ways to do that and how to pick one.
+zmz reads mzML forward, in one pass, holding only the current record, in one of four ways; which one fits depends on what you need from each record.
 
 ```mermaid
 flowchart TD
@@ -61,6 +61,7 @@ Each decoded array carries:
 - `role`: `.mz`, `.intensity`, `.time`, or `.other`, from its array-type term, also when the term comes from a group.
 - `encoding`: what the file declared.
 - `source_position`: its index in `record.binaryArrays()`, where its metadata lives.
+- `text`: counts of its Base64 text: `text_bytes`, `significant_bytes`, and `decoded_bytes`. `text_bytes - significant_bytes` is the whitespace in it, such as line wrapping, which some readers refuse.
 
 Each array decodes as its text streams in: plain arrays go straight from Base64 into the typed output, and compressed or Numpress arrays pass through a fixed 64 KiB window. No buffer ever holds a payload whole, so memory follows the number of values, not the size of the text. Results appear only once the whole record has decoded. The numbers live in `arrays` until its next use; see [Ownership and lifetimes](Ownership-and-lifetimes#decoded-numbers).
 
@@ -98,7 +99,7 @@ fn onlyMz(_: ?*anyopaque, view: mzml.StreamReader.Selection) mzml.model.Metadata
 }
 ```
 
-- `select_record` runs once per record, before its array list, with the record's attributes and the parameters read so far. `.skip` skips every array of the record; the record itself is still returned.
+- `select_record` runs once per record, before its array list, with the record's attributes, the parameters read so far, and the children that come before the array list, such as its precursors and their isolation windows. `.skip` skips every array of the record; the record itself is still returned.
 - `select` runs once per array, after its leading parameters and before its binary text.
 - `user_data` (null here) passes your own state to both.
 
@@ -142,7 +143,7 @@ Items come in source order: `.list_start`, `.record`, `.xml`, `.list_end`, and `
 
 ## Raw XML events
 
-`Events` is for programs that interpret the document themselves, like a validator. It checks XML well-formedness and nothing about mzML, and returns start, end, and text events with their source byte offsets:
+`Events` is for programs that interpret the document themselves, like a validator. It checks the XML rules that reading depends on (tags that match, valid characters and references, namespaces) and nothing about mzML, and returns start, end, and text events with their source byte offsets. It is not a full well-formedness checker: two attributes with no space between them (`a="1"b="2"`) are read as two attributes. A validator that needs every rule checks the rest itself:
 
 ```zig
 fn countSpectra(allocator: std.mem.Allocator, input: *std.Io.Reader) !usize {
@@ -161,6 +162,7 @@ fn countSpectra(allocator: std.mem.Allocator, input: *std.Io.Reader) !usize {
 
 - `event.span` gives the start and end byte offsets in the source, also for UTF-16 input.
 - Text arrives in runs of at most 64 KiB, with references resolved; CDATA arrives as text.
+- `skip_whitespace_text` leaves out text events that hold only whitespace, such as indentation between tags; whitespace that a reference continues (`<a> &amp;</a>`) is kept as text.
 - `Events.kindOf(name)` and `model.encodingTerm(accession)` use the readers' own tables, so an event program agrees with the readers on what an element or term means.
 - `DecodedArrays.decodeArrayText` decodes an array from the text runs you collect, with the readers' rules.
 
@@ -168,7 +170,7 @@ Each event's slices last until the next call. Keep what you need in a buffer you
 
 ## Input the reader accepts
 
-- XML 1.0 in UTF-8, UTF-16 (either byte order), or declared ISO-8859-1; text comes back as UTF-8, offsets count source bytes.
+- XML 1.0 in UTF-8, UTF-16 (either byte order), or declared ISO-8859-1; an encoding the XML declaration names must be the one the bytes are in (a UTF-16 file declaring UTF-8 is `InvalidEncoding`). Text comes back as UTF-8, and offsets count source bytes.
 - mzML 1.1 and the original 1.0, each read as written; see [Versions and compatibility](Versions-and-compatibility).
 - Elements and attributes zmz does not model are kept as XML, so copying preserves them.
 - DTDs and external entities are rejected.

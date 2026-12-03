@@ -26,7 +26,6 @@ const arrays = @import("../binary/arrays.zig");
 const base64 = @import("../binary/base64.zig");
 const numpress = @import("../binary/numpress.zig");
 const zlib = @import("../binary/zlib.zig");
-const overlaps = @import("../binary/core.zig").overlaps;
 const model = @import("model.zig");
 const Diagnostic = @import("diagnostic.zig");
 
@@ -37,15 +36,28 @@ pub const Error = model.EncodingError || cv.ValueError || arrays.DecodeError || 
     error{ LimitExceeded, InvalidState, MissingAttribute, PayloadNotRetained };
 pub const Values = arrays.Values;
 /// One decoded array: its position among the record's arrays, its declared encoding, its role
-/// (null when decoded from text without its node), and its values.
-pub const Array = struct { source_position: usize, encoding: model.Encoding, role: ?model.ArrayRole, values: Values };
+/// (null when decoded from text without its node), its values, and the counts of its text.
+pub const Array = struct {
+    source_position: usize,
+    encoding: model.Encoding,
+    role: ?model.ArrayRole,
+    values: Values,
+    /// Base64 counts of the array's text, over XML infoset text (a CR LF line end is one byte).
+    /// `text_bytes - significant_bytes` is the XML whitespace in it, leading and trailing
+    /// whitespace included; zero means none. `decoded_bytes` counts the bytes the Base64
+    /// decodes to, before zlib or Numpress.
+    text: base64.Counts,
+};
 
 pub const Options = struct {
     /// Bounds each array's decoded typed bytes, allocated from its declared length. The reader's
     /// `binary_text_bytes` bounds the Base64 text.
     array_bytes: usize = 192 * 1024 * 1024,
-    /// Bounds the decoded typed bytes of all of a record's arrays together, so the memory one
-    /// record takes does not grow with its array count.
+    /// Bounds the decoded typed bytes of all of a record's arrays together, each array counted in
+    /// whole 8-byte words, so the memory one record takes does not grow with its array count.
+    /// The array storage this owner holds, kept for reuse between records, never exceeds it.
+    /// Arrays are allocated from their declared lengths before their payloads are read, so a small
+    /// compressed payload can claim the whole limit; lower it for untrusted files.
     record_array_bytes: usize = 512 * 1024 * 1024,
     /// Numpress decodes to f64. `declared` returns arrays declared 32-bit float as f32, rounded
     /// to the nearest (as pyteomics and pyOpenMS do); integer declarations stay f64.
@@ -58,6 +70,12 @@ outputs: std.ArrayList(Output) = .empty,
 window: std.ArrayList(u8) = .empty,
 decompressor: ?zlib.Decompressor = null,
 count: usize = 0,
+// Whole-word bytes of the arrays begun in the current record.
+record_bytes: usize = 0,
+// Capacity of every slot, in bytes.
+held_bytes: usize = 0,
+// The owner's buffers when a decode call starts, sorted by address, for the overlap check.
+ranges: std.ArrayList(Range) = .empty,
 ready: bool = false,
 decoder: base64.Decoder = undefined,
 values: numpress.Decoder = undefined,
@@ -79,6 +97,7 @@ pub fn init(allocator: std.mem.Allocator, options: Options) DecodedArrays {
 pub fn deinit(self: *DecodedArrays) void {
     for (self.outputs.items) |*output| output.words.deinit(self.allocator);
     self.outputs.deinit(self.allocator);
+    self.ranges.deinit(self.allocator);
     self.window.deinit(self.allocator);
     if (self.decompressor) |*decompressor| decompressor.deinit();
     self.* = undefined;
@@ -89,6 +108,7 @@ pub fn deinit(self: *DecodedArrays) void {
 pub fn reset(self: *DecodedArrays) void {
     if (self.busy) return;
     self.count = 0;
+    self.record_bytes = 0;
     self.ready = false;
     self.failure = null;
 }
@@ -107,6 +127,7 @@ pub fn get(self: *const DecodedArrays, position: usize) ?Array {
         .values = switch (output.primitive()) {
             inline else => |kind| .of(kind.Type(), output.values(kind.Type())),
         },
+        .text = output.text,
     };
 }
 
@@ -208,8 +229,45 @@ fn decodeNodes(self: *DecodedArrays, nodes: []const model.Node, default_length: 
     self.busy = true;
     defer self.busy = false;
     errdefer |err| self.keepReport(err);
+    try self.snapshotRanges();
     for (nodes, 0..) |node, position| try self.decodeRetained(node, default_length, groups, position);
     self.complete();
+}
+
+const Range = struct { start: usize, end: usize };
+
+// Records the owner's buffers before a decode call sizes any array. Text retained by the
+// caller was live when the call started, so it cannot lie in a buffer allocated during the call,
+// and checking it against this list finds every overlap.
+fn snapshotRanges(self: *DecodedArrays) std.mem.Allocator.Error!void {
+    self.ranges.clearRetainingCapacity();
+    try self.ranges.ensureTotalCapacity(self.allocator, self.outputs.items.len + 1);
+    const window = self.window.allocatedSlice();
+    if (window.len != 0) self.ranges.appendAssumeCapacity(.{ .start = @intFromPtr(window.ptr), .end = @intFromPtr(window.ptr) + window.len });
+    for (self.outputs.items) |output| {
+        const bytes = std.mem.sliceAsBytes(output.words.allocatedSlice());
+        if (bytes.len != 0) self.ranges.appendAssumeCapacity(.{ .start = @intFromPtr(bytes.ptr), .end = @intFromPtr(bytes.ptr) + bytes.len });
+    }
+    std.mem.sort(Range, self.ranges.items, {}, struct {
+        fn less(_: void, a: Range, b: Range) bool {
+            return a.start < b.start;
+        }
+    }.less);
+}
+
+// Whether bytes overlap a buffer of the snapshot; the buffers are disjoint, so their ends are
+// sorted too and one binary search finds the only candidate.
+fn ownsBytes(self: *const DecodedArrays, bytes: []const u8) bool {
+    if (bytes.len == 0) return false;
+    const start = @intFromPtr(bytes.ptr);
+    const ranges = self.ranges.items;
+    var low: usize = 0;
+    var high = ranges.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        if (ranges[mid].end <= start) low = mid + 1 else high = mid;
+    }
+    return low < ranges.len and ranges[low].start < start + bytes.len;
 }
 
 // Runs before the failed call's reset clears failure and the array count.
@@ -232,12 +290,7 @@ fn decodeRetained(
     self.position = source_position;
     const retained = if (node.child(.binary)) |binary| binary.text else null;
     // Text kept in this owner's storage would be freed or overwritten as arrays are sized.
-    if (retained) |bytes| {
-        if (overlaps(self.window.allocatedSlice(), bytes)) return error.OverlappingBuffers;
-        for (self.outputs.items) |output| {
-            if (overlaps(std.mem.sliceAsBytes(output.words.allocatedSlice()), bytes)) return error.OverlappingBuffers;
-        }
-    }
+    if (retained) |bytes| if (self.ownsBytes(bytes)) return error.OverlappingBuffers;
     try self.beginArray(node, default_length, groups, source_position);
     var source = RetainedText{ .text = retained orelse return error.PayloadNotRetained };
     try self.decodeText(&source);
@@ -307,8 +360,9 @@ fn beginArrayWith(self: *DecodedArrays, encoding: model.Encoding, length: usize,
         };
         return error.LimitExceeded;
     }
-    var record_bytes = bytes;
-    for (self.outputs.items[0 .. self.count - 1]) |previous| record_bytes +|= previous.bytes;
+    const words = bytes / 8 + @intFromBool(bytes % 8 != 0);
+    const whole = words *| 8;
+    const record_bytes = self.record_bytes +| whole;
     if (record_bytes > self.options.record_array_bytes) {
         self.failure = .{
             .stage = .array,
@@ -316,7 +370,37 @@ fn beginArrayWith(self: *DecodedArrays, encoding: model.Encoding, length: usize,
         };
         return error.LimitExceeded;
     }
-    try output.words.resize(self.allocator, bytes / 8 + @intFromBool(bytes % 8 != 0));
+    // A slot keeps a buffer large enough for its array, so records of similar shape reuse their
+    // pages instead of mapping them again. A slot too small is freed and allocated at exactly its
+    // array's size, without copying, since decoding overwrites it. What all slots hold stays
+    // within the record limit: before growing past it, the slots above this one, which this
+    // record has not reached, are released, and then the record's earlier slots are trimmed to
+    // their arrays (in place where the allocator can shrink), which the record check bounds.
+    const slot_bytes = output.words.capacity * 8;
+    if (slot_bytes < whole) {
+        self.held_bytes -= slot_bytes;
+        output.words.clearAndFree(self.allocator);
+        if (self.held_bytes +| whole > self.options.record_array_bytes) {
+            for (self.outputs.items[self.count..]) |*slot| {
+                self.held_bytes -= slot.words.capacity * 8;
+                slot.words.clearAndFree(self.allocator);
+            }
+        }
+        if (self.held_bytes +| whole > self.options.record_array_bytes) {
+            for (self.outputs.items[0 .. self.count - 1]) |*slot| {
+                const before = slot.words.capacity;
+                // A full slot is left alone: shrinking to its own length copies it whole when
+                // the allocator cannot remap.
+                if (before == slot.words.items.len) continue;
+                slot.words.shrinkAndFree(self.allocator, slot.words.items.len);
+                self.held_bytes -= (before - slot.words.capacity) * 8;
+            }
+        }
+        try output.words.ensureTotalCapacityPrecise(self.allocator, words);
+        self.held_bytes += whole;
+    }
+    output.words.items.len = words;
+    self.record_bytes = record_bytes;
     output.length = length;
     output.bytes = bytes;
     const pipeline = encoding.pipeline;
@@ -334,6 +418,7 @@ fn finishArray(self: *DecodedArrays) Error!void {
         return err;
     };
     const output = &self.outputs.items[self.count - 1];
+    output.text = counts;
     errdefer |err| {
         self.failure = .{ .stage = .array };
         if (err == error.DecodedSizeMismatch and output.encoding.pipeline == .none)
@@ -367,6 +452,7 @@ fn decompressText(self: *DecodedArrays, source: anytype) !void {
     const inflated = self.decompressInto(decompressor, output, &short);
     if (input.failure) |err| return input.fail(self, err);
     input.drain() catch |err| return input.fail(self, err);
+    output.text = input.decoder.counts;
     inflated catch |err| {
         self.failure = .{ .stage = .array, .detail = output.shortDetail(short) };
         return err;
@@ -380,6 +466,7 @@ fn decompressText(self: *DecodedArrays, source: anytype) !void {
 // A primitive zlib payload that fit the window whole: the slice decoder writes straight into
 // the values, with the same checks and errors as decoding a retained payload.
 fn decompressWhole(self: *DecodedArrays, output: *Output, wire: []const u8, counts: base64.Counts) Error!void {
+    output.text = counts;
     const pipeline = output.encoding.payloadPipeline(output.length, counts.significant_bytes == 0);
     switch (output.primitive()) {
         inline else => |kind| arrays.decodeWire(kind.Type(), output.values(kind.Type()), wire, pipeline, &.{}) catch |err| {
@@ -523,6 +610,8 @@ const Output = struct {
     length: usize = 0,
     // length times the primitive's size, set once its words are allocated.
     bytes: usize = 0,
+    // The Base64 counts of the array's text, set when its text ends.
+    text: base64.Counts = .{},
 
     // The size detail of an array whose stream decoded to short bytes, when that is known.
     fn shortDetail(self: *const Output, short: ?usize) Diagnostic.Detail {

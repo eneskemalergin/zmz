@@ -1,6 +1,6 @@
 # Binary arrays
 
-The numbers in an mzML file, the m/z and intensity values that are the whole point of the file, are stored as Base64 text inside `<binary>` elements. This page explains the encodings, what zmz does with each, and how to use the codecs directly.
+The numbers in an mzML file, the m/z and intensity values that are the whole point of the file, are stored as Base64 text inside `<binary>` elements, after up to two transformations that make them smaller. zmz undoes them while it reads, applies them while it writes, and lets you call each codec directly.
 
 ## The pipeline
 
@@ -8,8 +8,11 @@ Every array goes through the same steps, some of them optional:
 
 ```mermaid
 flowchart LR
-    values["typed values<br/>f32, f64, i32, i64"] --> np["MS-Numpress<br/>(optional)"]
-    np --> z["zlib<br/>(optional)"]
+    values["typed values<br/>f32, f64, i32, i64"] --> np["MS-Numpress"]
+    values -.->|no Numpress| z
+    np --> z["zlib"]
+    np -.->|no zlib| b64
+    values -.->|neither| b64
     z --> b64[Base64]
     b64 --> text["text of the binary element"]
 ```
@@ -32,11 +35,13 @@ Compression:
 | `MS:1000576` | `.none` | no |
 | `MS:1000574` | `.zlib` | no |
 | `MS:1002312` | `.linear` | yes |
-| `MS:1002313` | `.pic` | yes |
+| `MS:1002313` | `.pic` | integers kept |
 | `MS:1002314` | `.slof` | yes |
 | `MS:1002746` | `.linear_zlib` | yes |
 | `MS:1002747` | `.pic_zlib` | yes |
 | `MS:1002748` | `.slof_zlib` | yes |
+
+- PIC keeps integer input exactly and rounds any other value to the nearest integer, so it is lossy only for non-integers.
 
 - Primitive bytes are little-endian, and float bits are kept exactly: a `NaN` payload survives a round trip.
 - Every MS-Numpress array decodes to `f64`. Set `DecodedArrays.Options.numpress_precision = .declared` to get `f32` back for arrays declared as 32-bit floats.
@@ -55,15 +60,21 @@ All three end in the same integer code: each integer is written as a variable nu
 
 For sorted, evenly growing values like m/z. Each value is scaled by a **fixed point** $f$ and rounded:
 
-$$x_i = \left\lfloor v_i f + \tfrac{1}{2} \right\rfloor$$
+```math
+x_i = \left\lfloor v_i f + \tfrac{1}{2} \right\rfloor
+```
 
 The first two are stored as they are. Every later value is predicted from the two before it, and only the residual is stored:
 
-$$r_i = x_i - \left(2x_{i-1} - x_{i-2}\right)$$
+```math
+r_i = x_i - \left(2x_{i-1} - x_{i-2}\right)
+```
 
 For an m/z array the prediction is almost right, so the residuals are tiny, and the half-byte code stores most of them in a byte or less. Decoding reverses it exactly, so the only loss is the first rounding:
 
-$$\left| \hat v_i - v_i \right| \le \frac{1}{2f}$$
+```math
+\left| \hat v_i - v_i \right| \le \frac{1}{2f}
+```
 
 The largest $f$ that keeps every residual in 32 bits gives the best precision; `numpress.optimalLinearFixedPoint` computes it, as the reference does. To ask for a precision instead, `linearFixedPointForAbsoluteError(values, max_abs_error)` returns $f = 1/(2\varepsilon)$, or `ToleranceUnattainable` when that does not fit.
 
@@ -75,13 +86,17 @@ For counts, like ion intensities from a counting detector. Each value is rounded
 
 For intensities, where relative precision matters and absolute precision does not. Each value is stored in 16 bits on a log scale:
 
-$$x_i = \mathrm{round}\big(f \ln(1+v_i)\big), \qquad \hat v_i = e^{x_i / f} - 1$$
+```math
+x_i = \mathrm{round}\big(f \ln(1+v_i)\big), \qquad \hat v_i = e^{x_i / f} - 1
+```
 
 Since $x_i$ is off by at most a half, the error is relative:
 
-$$\left| \ln\frac{1+\hat v_i}{1+v_i} \right| \le \frac{1}{2f}$$
+```math
+\left| \ln\frac{1+\hat v_i}{1+v_i} \right| \le \frac{1}{2f}
+```
 
-`numpress.optimalSlofFixedPoint` picks $f = \lfloor 65535 / \max_i \ln(1+v_i) \rfloor$, the largest $f$ for which every code fits in 16 bits.
+`numpress.optimalSlofFixedPoint` picks $f = \lfloor 65535 / \max(1, \max_i \ln(1+v_i)) \rfloor$, the largest $f$ for which every code fits in 16 bits, capped at 65535 as the reference caps it.
 
 > [!NOTE]
 > SLOF depends on `exp` and `log`, and different math libraries round them differently in the last bit, which changes a code now and then. zmz computes them exactly as glibc does, so its SLOF bytes and values match C++ ms-numpress and numpress-rs on Linux. glibc itself has two forms, with and without fused multiply-add, which disagree on a small fraction of inputs; zmz uses the fused form when the build target has FMA (x86-64-v3, aarch64) and the plain form otherwise, so a baseline x86-64 build matches glibc's plain form, and `-Dcpu=native` on an FMA machine matches the fused one.
@@ -107,7 +122,7 @@ fn roundTrip(allocator: std.mem.Allocator) !void {
 ```
 
 - **"Wire" bytes** are everything before Base64. `arrays.encode` and `arrays.decode` include the Base64 step; `encodeWire` and `decodeWire` stop before it.
-- **Only `arrays.Encoder` allocates.** It owns the zlib compressor and one output buffer per encoded array until its `reset`. Every other function works in buffers you pass, and refuses overlapping ones with `OverlappingBuffers`.
+- **Only `arrays.Encoder` and the zlib state allocate.** The encoder owns the zlib compressor and one output buffer per encoded array until its `reset`; `zlib.Compressor` and `zlib.Decompressor`, used directly, allocate their state at `init`. Every other function works in buffers you pass, and refuses overlapping ones with `OverlappingBuffers`.
 - **zlib presets** are `.fast`, `.even`, and `.dense`, from fastest to smallest. Compressed bytes can differ between zlib implementations and versions; they always decode to the same values.
 - **Streaming.** `DecodedArrays` decodes text as it arrives, and `numpress.Decoder` takes a payload in fragments of any size, giving the same values and errors for every split.
 

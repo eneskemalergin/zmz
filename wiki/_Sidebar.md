@@ -14,6 +14,7 @@
 - [Binary arrays](Binary-arrays)
 - [Metadata and parameters](Metadata-and-parameters)
 - [Vocabulary](Vocabulary)
+- [MGF peak lists](MGF)
 
 **When things go wrong**
 

@@ -276,7 +276,7 @@ pub const Terms = struct {
     /// Source units may be seconds or minutes.
     pub const SCAN_START_TIME: cv.Accession = .{ .raw = "MS:1000016" };
     pub const SELECTED_ION_MZ: cv.Accession = .{ .raw = "MS:1000744" };
-    /// Obsolete m/z term that historical files use for the selected ion.
+    /// The generic m/z term that historical files use for the selected ion.
     pub const HISTORICAL_SELECTED_ION_MZ: cv.Accession = .{ .raw = "MS:1000040" };
     pub const CHARGE_STATE: cv.Accession = .{ .raw = "MS:1000041" };
     pub const PEAK_INTENSITY: cv.Accession = .{ .raw = "MS:1000042" };

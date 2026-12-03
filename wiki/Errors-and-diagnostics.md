@@ -19,7 +19,7 @@ The error sets are precise, so the compiler tells you what each call can return.
 - **Your buffers:** `OutputTooSmall`, `OverlappingBuffers`.
 - **Your options or arguments:** `InvalidOptions`, `MissingFixedPoint`, `InvalidFixedPoint`.
 - **The order of your calls:** `InvalidState`.
-- **A limit:** `LimitExceeded`, everywhere.
+- **A limit:** `LimitExceeded`, from the readers, the writer, the builder, the index, and `DecodedArrays`; the codecs called directly report a size they cannot hold with their own errors.
 
 The error is also deterministic: however the input arrives, in one read or a byte at a time, the same file gives the same values and the same error.
 
@@ -78,6 +78,8 @@ After its first failure, a `StreamReader`, `Events`, or `Writer` returns `Failed
 
 ## The IDs
 
+The same IDs serve [MGF](MGF) as well, so a code means the same thing in either format.
+
 | ID | Name |
 |---|---|
 | ZMZ0001 | `out_of_memory` |
@@ -109,6 +111,7 @@ After its first failure, a `StreamReader`, `Events`, or `Writer` returns `Failed
 | ZMZ0027 | `io_failed` |
 | ZMZ0028 | `canceled` |
 | ZMZ0029 | `count_mismatch` |
+| ZMZ0031 | `source_failed` |
 
 - `Diagnostic.Id.description()` gives each one's sentence, as the formatted report shows it.
 - ZMZ0030 is intentionally unused. New IDs are added at the end.
@@ -117,7 +120,8 @@ After its first failure, a `StreamReader`, `Events`, or `Writer` returns `Failed
 
 - **`LimitExceeded` (ZMZ0002)**: the input needs more than a configured limit allows. The diagnostic names the limit, its maximum, and often what was needed. Raise that one limit if the file is legitimate; see [Limits and safety](Limits-and-safety).
 - **`UnsupportedEncoding` (ZMZ0003 or ZMZ0004)**: a character encoding zmz does not read (such as UTF-32), or an array encoding it does not implement; see [Binary arrays](Binary-arrays).
-- **`MissingValue` on decoding**: an array has neither its own `arrayLength` nor the record's `defaultArrayLength`, so zmz cannot know how many values to expect.
-- **`CountMismatch` (ZMZ0029)**: a list's declared count disagrees with the records written. Readers never fail on this; writers do, because the count they wrote up front would be wrong.
+- **`MissingAttribute` on decoding** (ZMZ0005, attribute `arrayLength`): an array has neither its own `arrayLength` nor the record's `defaultArrayLength`, so zmz cannot know how many values to expect.
+- **`CountMismatch` (ZMZ0029)**: a list's declared count disagrees with the records written, or a value stream gives more or fewer values than it declared. Readers never fail on this; writers do, because the count they wrote up front would be wrong.
+- **`SourceFailed` (ZMZ0031)**: a value stream's `next` reported a failure; the cause is the caller's, kept in its own state.
 - **`InvalidState` (ZMZ0014)**: a call out of order, such as `beginList` before `writeHeader`, or a call back into a reader from its own callback.
 - **`StaleSource` (ZMZ0024)**: the file under an `IndexedReader` changed.

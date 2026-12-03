@@ -1,0 +1,64 @@
+//! Checks the MGF checker's process status and output.
+
+const std = @import("std");
+const options = @import("check_test_options");
+
+// Two blocks: the first with a malformed charge and a peak annotated in its third column, the
+// second with a reversed scan range; the trailer has no final line break.
+const MALFORMED_VALUES =
+    "COM=checker fixture\n" ++
+    "BEGIN IONS\nTITLE=one\nPEPMASS=445.12 1200\nCHARGE=2x\nRTINSECONDS=12.5\n100.5 10\n200.25 20 b2\nEND IONS\n" ++
+    "BEGIN IONS\nTITLE=two\nPEPMASS=512.3\nCHARGE=2+ and 3+\nSCANS=9-7\n150 5 1+\nEND IONS\n" ++
+    "trailing comment";
+
+fn run(dir: std.Io.Dir, argv: []const []const u8) !std.process.RunResult {
+    return std.process.run(std.testing.allocator, std.testing.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
+}
+
+fn executablePath() ![:0]u8 {
+    return std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, options.executable, std.testing.allocator);
+}
+
+test "[cli] - [check-mgf]: counts malformed values, names the first, and checks the rest of the file" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mgf", .data = MALFORMED_VALUES });
+    const executable = try executablePath();
+    defer std.testing.allocator.free(executable);
+    const result = try run(dir.dir, &.{ executable, "input.mgf" });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    try std.testing.expectEqualStrings("", result.stderr);
+    try std.testing.expectEqualStrings("input.mgf: blocks=2 peaks=3 lookups=2 copy=exact\n" ++
+        "values: titles=2 precursors=2 charges=2 retention_times=1 scans=0 invalid_values=2\n" ++
+        "first invalid value: [ZMZ0013] interpret: value cannot be interpreted (InvalidValue); line=5; input_byte=61; field=charge\n", result.stdout);
+}
+
+test "[cli] - [check-mgf]: stops at a file it cannot read, names it with the line, and rejects a call without files" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mgf", .data = MALFORMED_VALUES });
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "nested.mgf", .data = "BEGIN IONS\nTITLE=a\nBEGIN IONS\nEND IONS\n" });
+    const executable = try executablePath();
+    defer std.testing.allocator.free(executable);
+    const missing = try run(dir.dir, &.{ executable, "missing.mgf", "input.mgf" });
+    defer std.testing.allocator.free(missing.stdout);
+    defer std.testing.allocator.free(missing.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, missing.term);
+    try std.testing.expectEqualStrings("", missing.stdout);
+    try std.testing.expectEqualStrings("missing.mgf: FileNotFound\n", missing.stderr);
+
+    const nested = try run(dir.dir, &.{ executable, "nested.mgf" });
+    defer std.testing.allocator.free(nested.stdout);
+    defer std.testing.allocator.free(nested.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, nested.term);
+    try std.testing.expectEqualStrings("nested.mgf: InvalidStructure\n" ++
+        "[ZMZ0012] read: structure cannot be processed (InvalidStructure); line=3; input_byte=19\n", nested.stderr);
+
+    const usage = try run(dir.dir, &.{executable});
+    defer std.testing.allocator.free(usage.stdout);
+    defer std.testing.allocator.free(usage.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, usage.term);
+    try std.testing.expectEqualStrings("usage: zig build check-mgf -- FILE.mgf [FILE.mgf ...]\n", usage.stderr);
+}

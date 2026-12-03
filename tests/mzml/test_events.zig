@@ -55,6 +55,48 @@ test "[unit] - [mzML events]: report source spans of every element in any root a
     }
 }
 
+// The outcome of reading every event under an attribute byte limit: the error and its need, or
+// the decoded value of the run tag's attribute.
+fn attributeLimitOutcome(input: *std.Io.Reader, limit: usize, out: *std.Io.Writer) !void {
+    var events = try mzml.Events.init(std.testing.allocator, input, .{ .attribute_bytes = limit });
+    defer events.deinit();
+    while (true) {
+        const event = events.next() catch |err| {
+            const report = events.diagnostic().?;
+            try out.print("{s} {any}", .{ @errorName(err), report.detail });
+            return;
+        } orelse return;
+        if (event.data == .start_element) for (event.data.start_element.attributes) |attribute| try out.print("{s}={s};", .{ attribute.name.raw, attribute.value });
+    }
+}
+
+test "[edge] - [mzML events]: applies attribute byte limits to the same totals when raw and decoded lengths differ" {
+    const namespace = "http://psi.hupo.org/ms/mzml";
+    // Entities make the raw value longer than the decoded one; a line feed and a tab stay one
+    // byte each but leave the buffered path.
+    for ([_][]const u8{ "a='&amp;&amp;&lt;&gt;'", "a='&#x1F600;'", "a='x&#10;y\tz'" }) |attributes| {
+        const document = try std.fmt.allocPrint(std.testing.allocator, "<mzML xmlns='{s}'><run {s}/></mzML>", .{ namespace, attributes });
+        defer std.testing.allocator.free(document);
+        var refused: usize = 0;
+        for (30..60) |limit| {
+            var whole_bytes: [512]u8 = undefined;
+            var whole_out = std.Io.Writer.fixed(&whole_bytes);
+            var whole = std.Io.Reader.fixed(document);
+            try attributeLimitOutcome(&whole, limit, &whole_out);
+            if (std.mem.startsWith(u8, whole_out.buffered(), "LimitExceeded")) refused += 1;
+            // Cut inside the run tag, so it is parsed a codepoint at a time.
+            const cut = std.mem.indexOf(u8, document, "<run ").? + 5;
+            var buffer: [256]u8 = undefined;
+            var split: std.testing.Reader = .init(&buffer, &.{ .{ .buffer = document[0..cut] }, .{ .buffer = document[cut..] } });
+            var split_bytes: [512]u8 = undefined;
+            var split_out = std.Io.Writer.fixed(&split_bytes);
+            try attributeLimitOutcome(&split.interface, limit, &split_out);
+            try std.testing.expectEqualStrings(whole_out.buffered(), split_out.buffered());
+        }
+        try std.testing.expect(refused != 0 and refused != 30);
+    }
+}
+
 test "[regression] - [mzML events]: an undeclared default namespace is null in both spellings" {
     var input = std.Io.Reader.fixed("<r xmlns='urn:r'><a xmlns=''/><b/></r>");
     var events = try mzml.Events.init(std.testing.allocator, &input, .{});
@@ -451,6 +493,40 @@ test "[property] - [mzML events]: skipping whitespace text drops exactly the bla
     }
 }
 
+test "[failure] - [mzML events]: an input reader cannot reenter the stream it feeds" {
+    const Reentrant = struct {
+        interface: std.Io.Reader,
+        rest: []const u8,
+        target: ?*mzml.Events = null,
+        refused: usize = 0,
+
+        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+            if (self.target) |target| {
+                if (target.next()) |_| {} else |err| {
+                    if (err == error.InvalidState) self.refused += 1;
+                }
+            }
+            if (self.rest.len == 0) return error.EndOfStream;
+            const length = limit.minInt(@min(self.rest.len, 7));
+            try w.writeAll(self.rest[0..length]);
+            self.rest = self.rest[length..];
+            return length;
+        }
+    };
+    var buffer: [64]u8 = undefined;
+    var input: Reentrant = .{ .interface = .{ .vtable = &.{ .stream = Reentrant.stream }, .buffer = &buffer, .seek = 0, .end = 0 }, .rest = support.DOCUMENT };
+    var events = try mzml.Events.init(std.testing.allocator, &input.interface, .{});
+    defer events.deinit();
+    input.target = &events;
+    var expected_input = std.Io.Reader.fixed(support.DOCUMENT);
+    var expected = try mzml.Events.init(std.testing.allocator, &expected_input, .{});
+    defer expected.deinit();
+    while (try expected.next()) |event| try std.testing.expectEqual(event.span, (try events.next()).?.span);
+    try std.testing.expectEqual(null, try events.next());
+    try std.testing.expect(input.refused != 0);
+}
+
 test "[failure] - [mzML events]: report limits with their maximum" {
     const cases = .{
         .{ "<root a='1' b='2' c='3'/>", mzml.Diagnostic.Limit.attributes, 2 },
@@ -623,5 +699,34 @@ test "[integration] - [mzML events]: decode arrays from text runs as the readers
             else => {},
         };
         try std.testing.expectEqual(expected.items.len, position);
+    }
+}
+
+// The text a document's root holds, joined across text events, with whitespace-only events left
+// out as `skip_whitespace_text` leaves them.
+fn rootText(document: []const u8, skip: bool) ![]u8 {
+    var input = std.Io.Reader.fixed(document);
+    var events = try mzml.Events.init(std.testing.allocator, &input, .{ .skip_whitespace_text = skip });
+    defer events.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(std.testing.allocator);
+    while (try events.next()) |event| switch (event.data) {
+        .text => |value| try text.appendSlice(std.testing.allocator, value.bytes),
+        else => {},
+    };
+    return text.toOwnedSlice(std.testing.allocator);
+}
+
+test "[regression] - [mzML events]: skipping whitespace text keeps whitespace that a reference continues" {
+    const cases = [_]struct { document: []const u8, text: []const u8 }{
+        .{ .document = "<a> &amp;</a>", .text = " &" },
+        .{ .document = "<a>&#32;&#120;</a>", .text = " x" },
+        .{ .document = "<a>  &#32;x</a>", .text = "   x" },
+        .{ .document = "<a>\n  <b/>\n</a>", .text = "" },
+    };
+    for (cases) |case| {
+        const skipped = try rootText(case.document, true);
+        defer std.testing.allocator.free(skipped);
+        try std.testing.expectEqualStrings(case.text, skipped);
     }
 }

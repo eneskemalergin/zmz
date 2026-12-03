@@ -6,7 +6,7 @@ mzML files come from instruments, converters, collaborators, and the internet. S
 
 - **No undefined behavior from input or misuse**, in any build mode, ReleaseFast included. Calling the API out of order, calling back into a reader from its own callback, or passing overlapping buffers returns an error. Lengths, offsets, and counts are checked before use; arithmetic that could overflow is checked; a bad file returns a named error.
 - **Bounded memory.** Every buffer that grows with the input has a limit, and memory for one record does not depend on the size of the file.
-- **Bounded work.** Parameter-group expansion, vocabulary comparisons, and XML nesting have fixed budgets, so no small input can make zmz loop for minutes.
+- **Bounded work.** Parameter-group expansion and XML nesting have fixed budgets, and vocabulary comparisons stop at `cv.Resolver`'s `max_work` (100,000 steps by default, adjustable), so a small input cannot make zmz loop for minutes.
 - **No network, no external files.** DTDs and external entities are rejected, never fetched. Vocabulary URIs in a file are never followed.
 
 These are tested, not just intended. Fuzz targets cover reading at every input split, events, array text in arbitrary runs, mutated indexes, written arrays read back, and OBO parsing. Allocation-failure sweeps fail each allocation of an operation in turn and check that it returns `OutOfMemory` without leaking.
@@ -38,15 +38,18 @@ Fixed bounds, not configurable:
 |---|---:|
 | Nesting depth (`MAX_DEPTH`) | 64 |
 | Group expansion work | 1,000,000 |
-| XML text run | 64 KiB |
+| XML text run | 64 KiB a piece |
 | OBO file for `parseObo` | 32 MiB |
+
+- A longer text run is not refused: `Events` delivers it in pieces of at most 64 KiB.
+- MGF has its own limits, on lines, blocks, the header, and its index ([MGF](MGF#limits-and-errors)).
 
 What the configurable limits count:
 
 - **`header_bytes`, `record_bytes`**: bytes of stored strings and nodes for the header, and for one record. Allocator bookkeeping and reused scratch space are not counted.
 - **`binary_text_bytes`**: the Base64 text of one array, also when it is decoded as it streams and never stored.
 - **`nodes`, `list_entries`**: elements stored for one header or record, and the children, parameters, or content runs of any one element.
-- **`array_bytes`, `record_array_bytes`**: decoded bytes of one array, and of all arrays of one record together.
+- **`array_bytes`, `record_array_bytes`**: decoded bytes of one array, and of all arrays of one record together, each array counted in whole 8-byte words. `record_array_bytes` also bounds all the array storage a `DecodedArrays` keeps between records. Arrays are sized from their declared lengths before their payloads are read, so a small compressed payload can claim the whole limit; lower it for untrusted files.
 - **`records`, `index_bytes`**: entries and ID storage in an index.
 - **`record_span_bytes`**: the size of one record's XML that a lookup reads.
 - **`tail_bytes`**: how far from the end of the file to look for the embedded index's offset.

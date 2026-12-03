@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 160 160" width="160" height="160" role="img" aria-labelledby="title description">
+  <title id="title">mzScry (private)</title>
+  <desc id="description">The mzScry icon, dimmed, with a lock: mzScry is built on zmz and not public yet.</desc>
+  <g opacity="0.5">
+  
+  
+  <rect x="3" y="3" width="154" height="154" rx="27" fill="#151515" stroke="#f7a41d" stroke-width="3"/>
+  <path d="M66.5 111.5H93.5L98.58 122.5H61.42Z" fill="#f4eed7"/>
+  <circle cx="80" cy="73.7" r="41.4" fill="#151515" stroke="#f4eed7" stroke-width="8"/>
+  <path d="M50.93 64.25A30.6 30.6 0 0 1 61.19 49.58" fill="none" stroke="#f4eed7" stroke-width="2.6" stroke-linecap="round" opacity="0.55"/>
+  <circle cx="69.56" cy="44.99" r="1.6" fill="#f4eed7" opacity="0.55"/>
+  <path d="M45.5 73.7H114.5M51.47 73.7v-5.4M57.53 73.7v-4.5M64.43 73.7v-14.4M73.53 73.7v-12.6M80 73.7v-7.2M85.95 73.7v-30.6M95.05 73.7v-16.2M101.65 73.7v-5.4M108.02 73.7v-19.8" fill="none" stroke="#f4eed7" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M51.47 73.7v5.4M64.43 73.7v14.4M73.53 73.7v12.6M85.95 73.7v30.6M95.05 73.7v16.2M108.02 73.7v19.8" fill="none" stroke="#f7a41d" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M46.75 127.3H74.65L66.7 136.8H46.75A4.75 4.75 0 0 1 46.75 127.3Z" fill="#f4eed7"/>
+  <path d="M93.6 127.3H113.25A4.75 4.75 0 0 1 113.25 136.8H85.65Z" fill="#f4eed7"/>
+  <g fill="#f7a41d" transform="translate(72.5 125.1) scale(0.1)"><polygon points="56,22 62,36 37,44"/><polygon points="56,22 111,22 111,44 37,44 56,32"/><polygon points="116,95 97,117 90,104"/><polygon points="116,95 100,104 97,117 42,117 42,95"/><polygon points="150,0 52,117 3,140 101,22"/></g>
+</g>
+  <g transform="translate(118 118)">
+    <circle cx="20" cy="20" r="20" fill="#151515" stroke="#f7a41d" stroke-width="3"/>
+    <path d="M13 18 v-4 a7 7 0 0 1 14 0 v4" fill="none" stroke="#f4eed7" stroke-width="3" stroke-linecap="round"/>
+    <rect x="10" y="18" width="20" height="14" rx="3" fill="#f4eed7"/>
+    <circle cx="20" cy="24" r="2.4" fill="#151515"/>
+    <rect x="19" y="24" width="2" height="5" fill="#151515"/>
+  </g>
+</svg>

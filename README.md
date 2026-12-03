@@ -1,7 +1,11 @@
 <!-- markdownlint-disable MD033 MD041 -->
 
 <p align="center">
-  <img src="assets/logo-readme.svg" alt="zmz" width="180">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-readme-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-readme-light.svg">
+    <img src="assets/logo-readme-light.svg" alt="zmz" width="180">
+  </picture>
 </p>
 
 <p align="center">
@@ -22,22 +26,29 @@
 
 <!-- markdownlint-enable MD041 -->
 
----
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/footer-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/footer-light.svg">
+    <img src="assets/footer-light.svg" alt="" width="480">
+  </picture>
+</p>
 
-zmz reads and writes mass-spectrometry data in Zig, starting with mzML. It streams files of any size in flat memory, looks records up through their index, decodes and encodes binary arrays, and writes plain or indexed mzML. I built it as the mzML layer for my own Zig tools; it takes its model ideas from [mzdata](https://github.com/mobiusklein/mzdata), a Rust library for the same formats.
+zmz reads and writes mass-spectrometry data in Zig, starting with mzML. It streams files of any size in flat memory, looks records up through their index, decodes and encodes binary arrays, and writes plain or indexed mzML. It also reads and writes MGF peak lists, keeping every line as written. I built it as the mzML layer for my own Zig tools; it takes its model ideas from [mzdata](https://github.com/mobiusklein/mzdata), a Rust library for the same formats.
 
 - **Reading:** forward streaming, with or without array decoding; `Events` for every XML event with its source offsets; indexed lookup by ID or position through an embedded or rebuilt index.
 - **Writing:** plain and indexed mzML, from records you read, edited, or built.
 - **Arrays:** 32- and 64-bit floats and integers; zlib; MS-Numpress Linear, PIC, and SLOF, alone or with zlib.
 - **Metadata:** every parameter kept as written, scientific fields (MS level, scan time, precursors), and optional PSI-MS and Unit Ontology lookup, bundled or loaded from a newer OBO release.
 - **Files:** mzML 1.1 and the original 1.0, in UTF-8, UTF-16, or ISO-8859-1.
+- **MGF:** peak lists read and written byte for byte, values (precursors, every charge spelling, ranges, peaks) read on request, and lookup by title ([wiki](https://github.com/eneskemalergin/zmz/wiki/MGF)).
 
 ## Install
 
 zmz needs Zig 0.16.0 and nothing else; zlib comes from [zipir](https://github.com/eneskemalergin/zipir), fetched by hash.
 
 ```sh
-zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.1.1
+zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.2.0
 ```
 
 Then import the module in `build.zig`:
@@ -115,13 +126,24 @@ Six mzML libraries read the same real files through their own public APIs. Every
 <p align="center">
   <a href="https://github.com/eneskemalergin/mzValidate"><img src="https://raw.githubusercontent.com/eneskemalergin/mzValidate/main/assets/mzvalidate-icon.svg" alt="mzValidate" width="72"></a>
   &nbsp;
-  <a href="https://github.com/eneskemalergin/mzarc"><img src="https://raw.githubusercontent.com/eneskemalergin/mzarc/main/assets/mzarc-orbit-mark.svg" alt="mzarc" width="72"></a>
+  <a href="https://github.com/eneskemalergin/mzarc"><img src="https://raw.githubusercontent.com/eneskemalergin/mzarc/main/assets/mzarc-icon.svg" alt="mzArc" width="72"></a>
+  &nbsp;
+  <a href="https://github.com/eneskemalergin/mzDiff"><img src="https://raw.githubusercontent.com/eneskemalergin/mzDiff/main/assets/mzdiff-icon.svg" alt="mzDiff" width="72"></a>
+  &nbsp;
+  <img src="assets/built-with/mzbridge-private.svg" alt="mzBridge (private)" width="72">
+  &nbsp;
+  <img src="assets/built-with/mzvigil-private.svg" alt="mzVigil (private)" width="72">
+  &nbsp;
+  <img src="assets/built-with/mzscry-private.svg" alt="mzScry (private)" width="72">
 </p>
 
 - **[mzValidate](https://github.com/eneskemalergin/mzValidate)** validates mzML files in one streaming pass, on zmz's XML events, Base64, zlib, and SHA-1.
-- **[mzarc](https://github.com/eneskemalergin/mzarc)** compresses mass-spectrometry spectra with domain-specific codecs, decoding only the arrays it archives.
+- **[mzArc](https://github.com/eneskemalergin/mzarc)** compresses mass-spectrometry spectra with domain-specific codecs, decoding only the arrays it archives.
+- **[mzDiff](https://github.com/eneskemalergin/mzDiff)** compares two mzML files and reports every difference a reader would see, spectrum by spectrum and array by array.
+- **mzBridge** converts Thermo `.raw` files and Bruker timsTOF `.d` directories to indexed mzML, writing through zmz.
+- **mzVigil** is a DIA extraction engine, and **mzScry** a DDA search engine; both read their mzML runs through zmz.
 
-Both move to zmz in their next releases. [Built with zmz](https://github.com/eneskemalergin/zmz/wiki/Built-with-zmz) says what each one uses; open an issue to add yours.
+The tools with a lock are not public yet. [Built with zmz](https://github.com/eneskemalergin/zmz/wiki/Built-with-zmz) says what each one uses; open an issue to add yours.
 
 ## Status and limits
 
@@ -129,21 +151,24 @@ zmz is in early development. Until 1.0 the API can change between versions. CI r
 
 Not supported yet:
 
-- formats other than mzML;
-- whole-file gzip (planned for 0.2.0) and Zstandard-compressed arrays;
+- formats other than mzML and MGF;
+- whole-file gzip and Zstandard-compressed arrays (both planned for a later release);
+- the PSI-MS array encodings beyond zlib and MS-Numpress (16-bit floats, null-terminated text, truncation, Zstandard): such a record still reads with its metadata, and decoding the array returns `UnsupportedEncoding`;
+- gzip-compressed MGF and MGF lookup by `SCANS`;
 - pre-release mzML drafts (0.93 and 0.99), which use their own namespaces.
 
 zmz checks what it needs to read and write correctly. Validating a file against the mzML schema and its vocabulary rules is [mzValidate](https://github.com/eneskemalergin/mzValidate)'s job.
 
 ## Development
 
-- `zig build test --summary all`: every test; add `-Doptimize=ReleaseFast` for release builds.
+- `zig build test --summary all`: every test in Debug; with `-Doptimize=ReleaseFast`, the library tests in a release build. `-Dtest-filter=TEXT` runs only the tests whose names contain `TEXT`.
 - `zig build examples`: builds the example programs; `zig build test-examples` runs them on small fixtures.
 - `zig build bench`: the benchmark above.
 - `zig build check-mzml -- FILE.mzML ...`: reads, decodes, and index-checks real files, then prints totals.
+- `zig build check-mgf -- FILE.mgf ...`: reads every value of real MGF files, checks the copy is byte for byte and the index agrees, then prints totals and the first malformed value.
 - `zig build vocabulary -- ...` and `zig build libm-data -- ...`: maintain the generated vocabulary and SLOF tables.
 
-CPU-specific code (AVX2 Base64, SHA-1 extensions, an x86-64-v3 zlib decoder) is chosen at run time; `-Dkernel-backend=portable` leaves it out. Builds target the baseline CPU unless you pass `-Dcpu=native`.
+CPU-specific code (AVX2 Base64 and XML text scanning, SHA-1 extensions, an x86-64-v3 zlib decoder) is chosen at run time; `-Dkernel-backend=portable` leaves it out. Builds target the baseline CPU unless you pass `-Dcpu=native`.
 
 ## Contributing
 
@@ -151,8 +176,14 @@ Contributions are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says what a change
 
 ## License
 
-zmz is licensed under the [Apache License, Version 2.0](LICENSE). [`NOTICE`](NOTICE) carries the third-party notices: zipir, the libdeflate code zipir's decoder derives from, and Arm's `exp` and `log` tables (all MIT), and the bundled PSI-MS and Unit Ontology tables (Creative Commons Attribution 4.0). The logo and icons adapt the Zig logo and are licensed CC BY-SA 4.0. Include `LICENSE` and `NOTICE` with source and binary distributions.
+zmz is licensed under the [Apache License, Version 2.0](LICENSE). [`NOTICE`](NOTICE) carries the third-party notices: zipir, the libdeflate code zipir's decoder derives from, and Arm's `exp` and `log` tables (all MIT), and the bundled PSI-MS and Unit Ontology tables (Creative Commons Attribution 4.0). The logo and separator in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0; `NOTICE` has the details. Include `LICENSE` and `NOTICE` with source and binary distributions.
 
----
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/footer-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/footer-light.svg">
+    <img src="assets/footer-light.svg" alt="" width="480">
+  </picture>
+</p>
 
 <p align="center"><sub>Ions fly, then rest<br>as peaks in angle brackets,<br>read in one long pass.</sub></p>

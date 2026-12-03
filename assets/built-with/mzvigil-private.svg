@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 160 160" width="160" height="160" role="img" aria-labelledby="title description">
+  <title id="title">mzVigil (private)</title>
+  <desc id="description">The mzVigil icon, dimmed, with a lock: mzVigil is built on zmz and not public yet.</desc>
+  <g opacity="0.5">
+  
+  
+  <rect x="3" y="3" width="154" height="154" rx="27" fill="#151515" stroke="#f7a41d" stroke-width="3"/>
+  <circle cx="80" cy="30.5" r="5.5" fill="none" stroke="#f4eed7" stroke-width="4.5"/>
+  <path d="M42.5 48.5 70 38H90L117.5 48.5Z" fill="#f4eed7" stroke="#f4eed7" stroke-width="2.6" stroke-linejoin="round"/>
+  <rect x="51" y="57.5" width="58" height="61" rx="6" fill="#151515" stroke="#f4eed7" stroke-width="8"/>
+  <path d="M72.5 61.5V114.5M87.5 61.5V114.5" stroke="#f4eed7" stroke-width="2"/>
+  <path d="M57 109H103M61.5 109v-10M66.5 109v-18M93.5 109v-22M98.5 109v-9" fill="none" stroke="#f4eed7" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M76.3 109v-24M80 109v-40M83.7 109v-29" fill="none" stroke="#f7a41d" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M46.75 127.3H74.65L66.7 136.8H46.75A4.75 4.75 0 0 1 46.75 127.3Z" fill="#f4eed7"/>
+  <path d="M93.6 127.3H113.25A4.75 4.75 0 0 1 113.25 136.8H85.65Z" fill="#f4eed7"/>
+  <g fill="#f7a41d" transform="translate(72.5 125.1) scale(0.1)"><polygon points="56,22 62,36 37,44"/><polygon points="56,22 111,22 111,44 37,44 56,32"/><polygon points="116,95 97,117 90,104"/><polygon points="116,95 100,104 97,117 42,117 42,95"/><polygon points="150,0 52,117 3,140 101,22"/></g>
+</g>
+  <g transform="translate(118 118)">
+    <circle cx="20" cy="20" r="20" fill="#151515" stroke="#f7a41d" stroke-width="3"/>
+    <path d="M13 18 v-4 a7 7 0 0 1 14 0 v4" fill="none" stroke="#f4eed7" stroke-width="3" stroke-linecap="round"/>
+    <rect x="10" y="18" width="20" height="14" rx="3" fill="#f4eed7"/>
+    <circle cx="20" cy="24" r="2.4" fill="#151515"/>
+    <rect x="19" y="24" width="2" height="5" fill="#151515"/>
+  </g>
+</svg>

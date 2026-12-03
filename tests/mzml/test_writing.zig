@@ -1587,6 +1587,324 @@ fn writeStreamedRecord(writer: *mzml.Writer, header: mzml.model.Header, record: 
     try writer.finish();
 }
 
+// Hands out f64 values in pieces of `step`; at piece `fault`, fails, gives an i32 piece, gives
+// a piece in `foreign`, or calls back into the writer.
+const Pieces = struct {
+    values: []const f64,
+    step: usize,
+    position: usize = 0,
+    calls: usize = 0,
+    fault: ?usize = null,
+    kind: enum { fail, wrong_type, foreign, reenter, empty_between } = .fail,
+    foreign: []const f64 = &.{},
+    writer: ?*mzml.Writer = null,
+    reentry: ?anyerror = null,
+
+    fn next(data: ?*anyopaque) mzml.Writer.NextError!?mzml.arrays.Values {
+        const self: *@This() = @ptrCast(@alignCast(data.?));
+        defer self.calls += 1;
+        if (self.fault == self.calls) switch (self.kind) {
+            .fail => return error.SourceFailed,
+            .wrong_type => return .of(i32, &.{ 1, 2 }),
+            .foreign => return .of(f64, self.foreign),
+            .reenter => self.reentry = if (self.writer.?.endList()) |_| null else |err| err,
+            .empty_between => return .of(f64, &.{}),
+        };
+        if (self.position == self.values.len) return null;
+        const end = @min(self.position + self.step, self.values.len);
+        defer self.position = end;
+        return .of(f64, self.values[self.position..end]);
+    }
+};
+
+const STREAM_ROLE: mzml.Builder.ArrayOptions = .{ .cv_ref = "MS", .role = .{ .cv_ref = "MS", .accession = mzml.model.Terms.MZ_ARRAY, .name = "m/z array" } };
+
+fn streamValues(values: []f64) void {
+    for (values, 0..) |*value, i| value.* = 100 + @as(f64, @floatFromInt(i)) * 0.25;
+}
+
+// Writes one spectrum whose array is `payload` to `sink`, or through `file` with `initFile`.
+fn writeStreamRecord(allocator: std.mem.Allocator, sink: ?*std.Io.Writer, file: ?*std.Io.File.Writer, record: mzml.model.Node, payload: mzml.Writer.ArrayPayload) !void {
+    var input = std.Io.Reader.fixed(support.DOCUMENT);
+    var reader = try mzml.StreamReader.init(allocator, &input, .{});
+    defer reader.deinit();
+    const header = try reader.readHeader();
+    var writer = if (file) |output| try mzml.Writer.initFile(allocator, output, .{}, null) else try mzml.Writer.init(allocator, sink.?, .{});
+    defer writer.deinit();
+    try writeStreamedRecord(&writer, header.*, record, &.{payload});
+}
+
+test "[unit] - [mzML value streams]: writes pieces of any size as the bytes of one array" {
+    var values: [40]f64 = undefined;
+    streamValues(&values);
+    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    defer builder.deinit();
+    var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
+    defer encoder.deinit();
+    const whole = try builder.prepareArray(f64, &values, STREAM_ROLE, &encoder);
+    const record = try builder.record(.spectrum, "scan=1", 0, values.len, &.{}, &.{}, &.{whole.array});
+    var expected: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer expected.deinit();
+    try writeStreamRecord(std.testing.allocator, &expected.writer, null, record.node, whole.payload);
+    for ([_]usize{ 1, 7, values.len }) |step| {
+        var pieces: Pieces = .{ .values = &values, .step = step };
+        const stream = try builder.prepareStreamArray(f64, values.len, STREAM_ROLE, null, &pieces, Pieces.next);
+        var actual: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer actual.deinit();
+        try writeStreamRecord(std.testing.allocator, &actual.writer, null, record.node, stream.payload);
+        try std.testing.expectEqualStrings(expected.written(), actual.written());
+    }
+}
+
+test "[property] - [mzML value streams]: reads back the values for every piece size and pipeline" {
+    var values: [300]f64 = undefined;
+    streamValues(&values);
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    defer builder.deinit();
+    var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
+    defer encoder.deinit();
+    for ([_]struct { mzml.arrays.Pipeline, bool }{ .{ .none, false }, .{ .none, true }, .{ .zlib, true } }) |case| {
+        for ([_]usize{ 1, 3, 64, 299, 300 }) |step| {
+            var options = STREAM_ROLE;
+            options.encoding.pipeline = case[0];
+            var pieces: Pieces = .{ .values = &values, .step = step };
+            const stream = try builder.prepareStreamArray(f64, values.len, options, &encoder, &pieces, Pieces.next);
+            const record = try builder.record(.spectrum, "scan=1", 0, values.len, &.{}, &.{}, &.{stream.array});
+            var written: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer written.deinit();
+            if (case[1]) {
+                const file = try dir.dir.createFile(std.testing.io, "stream.mzML", .{ .read = true, .truncate = true });
+                defer file.close(std.testing.io);
+                var buffer: [4096]u8 = undefined;
+                var sink = file.writer(std.testing.io, &buffer);
+                try writeStreamRecord(std.testing.allocator, null, &sink, record.node, stream.payload);
+                try sink.interface.flush();
+                const bytes = try dir.dir.readFileAlloc(std.testing.io, "stream.mzML", std.testing.allocator, .limited(1 << 20));
+                defer std.testing.allocator.free(bytes);
+                try written.writer.writeAll(bytes);
+            } else try writeStreamRecord(std.testing.allocator, &written.writer, null, record.node, stream.payload);
+            var input = std.Io.Reader.fixed(written.written());
+            var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+            defer reader.deinit();
+            var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
+            defer output.deinit();
+            _ = (try reader.nextDecodedRecord(&output)).?;
+            try std.testing.expectEqualSlices(f64, &values, output.get(0).?.values.float64);
+            builder.reset();
+        }
+    }
+}
+
+test "[edge] - [mzML value streams]: accepts a zero count and empty pieces" {
+    var values: [5]f64 = undefined;
+    streamValues(&values);
+    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    defer builder.deinit();
+    for ([_]usize{ 0, values.len }) |count| {
+        var pieces: Pieces = .{ .values = values[0..count], .step = 2, .fault = 1, .kind = .empty_between };
+        const stream = try builder.prepareStreamArray(f64, count, STREAM_ROLE, null, &pieces, Pieces.next);
+        const record = try builder.record(.spectrum, "scan=1", 0, count, &.{}, &.{}, &.{stream.array});
+        var written: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer written.deinit();
+        try writeStreamRecord(std.testing.allocator, &written.writer, null, record.node, stream.payload);
+        try support.expectEncodedLengths(written.written());
+    }
+}
+
+// Writes the header and opens the list, then writes the record and returns its error, with the
+// bytes the record added to the sink before failing.
+fn failStreamRecord(writer: *mzml.Writer, sink: *std.Io.Writer.Allocating, record: mzml.model.Node, payloads: []const mzml.Writer.ArrayPayload) !struct { err: anyerror, record_bytes: usize } {
+    var input = std.Io.Reader.fixed(support.DOCUMENT);
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    try writer.writeHeader((try reader.readHeader()).*);
+    try writer.beginList(.spectrum_list, 1, "dp");
+    try writer.engine.sink.flush();
+    const before = sink.written().len;
+    writer.writeRecordWithArrays(record, payloads) catch |err| {
+        try writer.engine.sink.flush();
+        return .{ .err = err, .record_bytes = sink.written().len - before };
+    };
+    return error.TestUnexpectedResult;
+}
+
+test "[failure] - [mzML value streams]: refuses zlib on stream output and Numpress before the first byte" {
+    var values: [8]f64 = undefined;
+    streamValues(&values);
+    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    defer builder.deinit();
+    var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
+    defer encoder.deinit();
+    for ([_]mzml.arrays.Pipeline{ .zlib, .linear }) |pipeline| {
+        var pieces: Pieces = .{ .values = &values, .step = 4 };
+        const array = try builder.prepareStreamArray(f64, values.len, STREAM_ROLE, null, &pieces, Pieces.next);
+        var payload = array.payload;
+        payload.stream.options = .{ .pipeline = pipeline, .fixed_point = if (pipeline == .linear) 1000 else null };
+        payload.stream.encoder = &encoder;
+        const record = try builder.record(.spectrum, "scan=1", 0, values.len, &.{}, &.{}, &.{array.array});
+        var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer sink.deinit();
+        var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+        defer writer.deinit();
+        const outcome = try failStreamRecord(&writer, &sink, record.node, &.{payload});
+        try std.testing.expectEqual(error.InvalidOptions, outcome.err);
+        try std.testing.expectEqual(@as(usize, 0), outcome.record_bytes);
+        try std.testing.expectEqual(@as(usize, 0), pieces.calls);
+    }
+}
+
+// Writes a record of a stream declaring `count` and returns the writer's error and diagnostic.
+fn streamOutcome(pieces: *Pieces, count: usize) !struct { err: anyerror, detail: mzml.Diagnostic.Detail, position: ?usize } {
+    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    defer builder.deinit();
+    const array = try builder.prepareStreamArray(f64, count, STREAM_ROLE, null, pieces, Pieces.next);
+    const record = try builder.record(.spectrum, "scan=1", 0, count, &.{}, &.{}, &.{array.array});
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+    var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+    defer writer.deinit();
+    pieces.writer = &writer;
+    const outcome = try failStreamRecord(&writer, &sink, record.node, &.{array.payload});
+    try std.testing.expectError(error.FailedState, writer.endList());
+    const report = writer.diagnostic().?;
+    return .{ .err = outcome.err, .detail = report.detail, .position = report.array_position };
+}
+
+test "[failure] - [mzML value streams]: fails before a piece that passes the declared count is written" {
+    var values: [8]f64 = undefined;
+    streamValues(&values);
+    var pieces: Pieces = .{ .values = &values, .step = 4 };
+    const outcome = try streamOutcome(&pieces, 6);
+    try std.testing.expectEqual(error.CountMismatch, outcome.err);
+    try std.testing.expectEqualDeep(mzml.Diagnostic.Detail{ .size = .{ .expected = 6, .actual = 8, .unit = .values } }, outcome.detail);
+    // The second piece is refused when it arrives: nothing after it is pulled.
+    try std.testing.expectEqual(@as(usize, 2), pieces.calls);
+}
+
+test "[failure] - [mzML value streams]: fails the record when the stream ends early" {
+    var values: [6]f64 = undefined;
+    streamValues(&values);
+    var pieces: Pieces = .{ .values = &values, .step = 4 };
+    const outcome = try streamOutcome(&pieces, 10);
+    try std.testing.expectEqual(error.CountMismatch, outcome.err);
+    try std.testing.expectEqualDeep(mzml.Diagnostic.Detail{ .size = .{ .expected = 10, .actual = 6, .unit = .values } }, outcome.detail);
+}
+
+test "[failure] - [mzML value streams]: keeps a callback failure sticky and names its array" {
+    var values: [8]f64 = undefined;
+    streamValues(&values);
+    var pieces: Pieces = .{ .values = &values, .step = 4, .fault = 1, .kind = .fail };
+    const outcome = try streamOutcome(&pieces, values.len);
+    try std.testing.expectEqual(error.SourceFailed, outcome.err);
+    try std.testing.expectEqual(@as(?usize, 0), outcome.position);
+}
+
+test "[failure] - [mzML value streams]: returns InvalidState for a writer call from the callback" {
+    var values: [8]f64 = undefined;
+    streamValues(&values);
+    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    defer builder.deinit();
+    var pieces: Pieces = .{ .values = &values, .step = 4, .fault = 1, .kind = .reenter };
+    const array = try builder.prepareStreamArray(f64, values.len, STREAM_ROLE, null, &pieces, Pieces.next);
+    const record = try builder.record(.spectrum, "scan=1", 0, values.len, &.{}, &.{}, &.{array.array});
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+    var input = std.Io.Reader.fixed(support.DOCUMENT);
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+    defer writer.deinit();
+    pieces.writer = &writer;
+    try writeStreamedRecord(&writer, (try reader.readHeader()).*, record.node, &.{array.payload});
+    try std.testing.expectEqual(@as(?anyerror, error.InvalidState), pieces.reentry);
+}
+
+test "[failure] - [mzML value streams]: refuses a piece of another primitive or one in the output buffer" {
+    var values: [8]f64 = undefined;
+    streamValues(&values);
+    var wrong: Pieces = .{ .values = &values, .step = 4, .fault = 1, .kind = .wrong_type };
+    try std.testing.expectEqual(error.TypeMismatch, (try streamOutcome(&wrong, values.len)).err);
+    // A piece in the sink's buffer would be overwritten while it is written.
+    var output: [65536]u8 align(8) = undefined;
+    var sink = std.Io.Writer.fixed(&output);
+    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    defer builder.deinit();
+    var inside: Pieces = .{ .values = &values, .step = 4, .fault = 0, .kind = .foreign, .foreign = std.mem.bytesAsSlice(f64, output[output.len - 64 ..]) };
+    const array = try builder.prepareStreamArray(f64, 8, STREAM_ROLE, null, &inside, Pieces.next);
+    const record = try builder.record(.spectrum, "scan=1", 0, 8, &.{}, &.{}, &.{array.array});
+    var input = std.Io.Reader.fixed(support.DOCUMENT);
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+    defer writer.deinit();
+    try writer.writeHeader((try reader.readHeader()).*);
+    try writer.beginList(.spectrum_list, 1, "dp");
+    try std.testing.expectError(error.OverlappingBuffers, writer.writeRecordWithArrays(record.node, &.{array.payload}));
+}
+
+test "[integration] - [mzML value streams]: patches the encodedLength of a zlib stream on file output" {
+    var values: [5000]f64 = undefined;
+    streamValues(&values);
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    defer builder.deinit();
+    var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
+    defer encoder.deinit();
+    var options = STREAM_ROLE;
+    options.encoding.pipeline = .zlib;
+    var pieces: Pieces = .{ .values = &values, .step = 333 };
+    const stream = try builder.prepareStreamArray(f64, values.len, options, &encoder, &pieces, Pieces.next);
+    const record = try builder.record(.spectrum, "scan=1", 0, values.len, &.{}, &.{}, &.{stream.array});
+    const file = try dir.dir.createFile(std.testing.io, "patched.mzML", .{ .read = true });
+    defer file.close(std.testing.io);
+    var buffer: [4096]u8 = undefined;
+    var sink = file.writer(std.testing.io, &buffer);
+    try writeStreamRecord(std.testing.allocator, null, &sink, record.node, stream.payload);
+    try sink.interface.flush();
+    const bytes = try dir.dir.readFileAlloc(std.testing.io, "patched.mzML", std.testing.allocator, .limited(1 << 20));
+    defer std.testing.allocator.free(bytes);
+    try support.expectEncodedLengths(bytes);
+}
+
+// The most the writer holds while it writes `count` values pulled in pieces of 256.
+fn streamWritingPeak(values: []const f64) !usize {
+    var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+    const allocator = tracker.allocator();
+    {
+        var builder = mzml.Builder.init(std.testing.allocator, .{});
+        defer builder.deinit();
+        var pieces: Pieces = .{ .values = values, .step = 256 };
+        const stream = try builder.prepareStreamArray(f64, values.len, STREAM_ROLE, null, &pieces, Pieces.next);
+        const record = try builder.record(.spectrum, "scan=1", 0, values.len, &.{}, &.{}, &.{stream.array});
+        var sink: std.Io.Writer.Discarding = .init(&.{});
+        try writeStreamRecord(allocator, &sink.writer, null, record.node, stream.payload);
+    }
+    try std.testing.expectEqual(@as(usize, 0), tracker.held);
+    return tracker.peak;
+}
+
+test "[property] - [mzML value streams]: allocates the same for twenty times the values as for one piece" {
+    const values = try std.testing.allocator.alloc(f64, 256 * 20);
+    defer std.testing.allocator.free(values);
+    streamValues(values);
+    try std.testing.expectEqual(try streamWritingPeak(values[0..256]), try streamWritingPeak(values));
+}
+
+test "[failure] - [mzML value streams]: Builder refuses Numpress and a zlib stream without a compressor" {
+    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    defer builder.deinit();
+    var pieces: Pieces = .{ .values = &.{}, .step = 1 };
+    var numpress = STREAM_ROLE;
+    numpress.encoding = .{ .pipeline = .linear, .fixed_point = 1000 };
+    try std.testing.expectError(error.InvalidOptions, builder.prepareStreamArray(f64, 0, numpress, null, &pieces, Pieces.next));
+    var zlib = STREAM_ROLE;
+    zlib.encoding.pipeline = .zlib;
+    try std.testing.expectError(error.MissingCompressor, builder.prepareStreamArray(f64, 0, zlib, null, &pieces, Pieces.next));
+}
+
 // Lossless pipelines give the values back; Numpress gives what decoding its encoding gives.
 fn expectArray(comptime T: type, actual: mzml.DecodedArrays.Values, values: []const T, options: mzml.arrays.EncodeOptions, encoder: *mzml.arrays.Encoder) !void {
     if (!options.pipeline.isNumpress()) {
@@ -1901,14 +2219,25 @@ test "[failure] - [mzML streamed writing]: an output failure while a source stre
     var values: [4096]f64 = undefined;
     for (&values, 0..) |*value, i| value.* = @floatFromInt(i * i);
     const source = mzml.arrays.Source.of(f64, &values, .{ .pipeline = .linear, .fixed_point = 1000 }, null);
+    // The record declares as many values as the first source holds, so the writer accepts the
+    // arrays and the output fills while it streams.
+    const attributes = try std.testing.allocator.dupe(@TypeOf(record.node.attributes[0]), record.node.attributes);
+    defer std.testing.allocator.free(attributes);
+    for (attributes) |*attribute| if (std.mem.eql(u8, attribute.name, "defaultArrayLength")) {
+        attribute.value = "4096";
+    };
+    var node = record.node;
+    node.attributes = attributes;
     var bytes: [8192]u8 = undefined;
     var sink = std.Io.Writer.fixed(&bytes);
     var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
     defer writer.deinit();
     try writer.writeHeader(header.*);
     try writer.beginList(.spectrum_list, 1, "dp");
-    const payloads = [_]mzml.Writer.ArrayPayload{ .{ .source = source }, .{ .source = source } };
-    try std.testing.expectError(error.WriteFailed, writer.writeRecordWithArrays(record.node, &payloads));
+    // The second array declares its own length of one value.
+    const single = mzml.arrays.Source.of(f64, values[0..1], .{ .pipeline = .linear, .fixed_point = 1000 }, null);
+    const payloads = [_]mzml.Writer.ArrayPayload{ .{ .source = source }, .{ .source = single } };
+    try std.testing.expectError(error.WriteFailed, writer.writeRecordWithArrays(node, &payloads));
     const report = writer.diagnostic().?;
     try std.testing.expectEqual(.write_failed, report.id);
     try std.testing.expectEqual(.output, report.stage);
@@ -2184,4 +2513,94 @@ test "[integration] - [mzML writer]: writes empty generated values and indexedmz
     var writer = try mzml.Writer.initIndexed(std.testing.allocator, &sink.writer, .{}, .{ .wrapper_attributes = &.{.{ .name = "q:x", .value = "1", .namespace_uri = "urn:q" }} });
     defer writer.deinit();
     try std.testing.expectError(error.InvalidNamespace, writer.writeHeader(.{ .document = .{ .kind = .mzml }, .run = .{ .kind = .run } }));
+}
+
+test "[failure] - [mzML writing]: refuses a payload whose value count differs from its array's declared length, writing nothing" {
+    var input = std.Io.Reader.fixed(support.DOCUMENT);
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    const header = try reader.readHeader();
+    const record = (try reader.nextRecord()).?;
+    // Both arrays declare one value (the record's default, and the second's own arrayLength).
+    const three = [_]f64{ 1, 2, 3 };
+    const one = [_]f64{1};
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+    var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+    defer writer.deinit();
+    try writer.writeHeader(header.*);
+    try writer.beginList(.spectrum_list, 1, "dp");
+    for ([_][2][]const f64{ .{ &three, &one }, .{ &one, &three } }, 0..) |values, position| {
+        writer.deinit();
+        writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+        sink.clearRetainingCapacity();
+        try writer.writeHeader(header.*);
+        try writer.beginList(.spectrum_list, 1, "dp");
+        const payloads = [_]mzml.Writer.ArrayPayload{
+            .{ .source = mzml.arrays.Source.of(f64, values[0], .{}, null) },
+            .{ .source = mzml.arrays.Source.of(f64, values[1], .{}, null) },
+        };
+        const written = sink.written().len;
+        try std.testing.expectError(error.CountMismatch, writer.writeRecordWithArrays(record.node, &payloads));
+        try std.testing.expectEqual(written, sink.written().len);
+        const report = writer.diagnostic().?;
+        try std.testing.expectEqual(mzml.Diagnostic.Id.count_mismatch, report.id);
+        try std.testing.expectEqual(@as(?usize, position), report.array_position);
+        try std.testing.expectEqual(@as(u64, 1), report.detail.size.expected);
+        try std.testing.expectEqual(@as(u64, 3), report.detail.size.actual);
+        try std.testing.expectEqual(mzml.Diagnostic.SizeUnit.values, report.detail.size.unit);
+    }
+}
+
+test "[failure] - [mzML writing]: counts parameters against the nodes limit, and checks a directly built stream's options" {
+    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    defer builder.deinit();
+    var params: [50]mzml.cv.Entry = undefined;
+    for (&params) |*entry| entry.* = .{ .user = .{ .name = "note", .value = "x" } };
+    const record = try builder.record(.spectrum, "scan=1", 0, 0, &params, &.{}, &.{});
+    var input = std.Io.Reader.fixed(support.DOCUMENT);
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    const header = try reader.readHeader();
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+    // Enough for the header, fewer than the record's 50 parameters.
+    var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{ .nodes = 40 });
+    defer writer.deinit();
+    try writer.writeHeader(header.*);
+    try writer.beginList(.spectrum_list, 1, "dp");
+    try std.testing.expectError(error.LimitExceeded, writer.writeRecord(record.node));
+    try std.testing.expectEqual(mzml.Diagnostic.Limit.nodes, writer.diagnostic().?.detail.limit.name);
+
+    var values: [4]f64 = .{ 1, 2, 3, 4 };
+    streamValues(&values);
+    var pieces: Pieces = .{ .values = &values, .step = 2 };
+    const array = try builder.prepareStreamArray(f64, values.len, STREAM_ROLE, null, &pieces, Pieces.next);
+    var payload = array.payload;
+    payload.stream.options = .{ .pipeline = .none, .fixed_point = 2 };
+    const streamed = try builder.record(.spectrum, "scan=2", 0, values.len, &.{}, &.{}, &.{array.array});
+    var stream_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stream_sink.deinit();
+    var stream_writer = try mzml.Writer.init(std.testing.allocator, &stream_sink.writer, .{});
+    defer stream_writer.deinit();
+    const outcome = try failStreamRecord(&stream_writer, &stream_sink, streamed.node, &.{payload});
+    try std.testing.expectEqual(error.UnexpectedFixedPoint, outcome.err);
+    try std.testing.expectEqual(@as(usize, 0), outcome.record_bytes);
+    try std.testing.expectEqual(@as(usize, 0), pieces.calls);
+}
+
+test "[failure] - [mzML writing]: refuses retained XML that would be a record of the open list" {
+    var input = std.Io.Reader.fixed(support.DOCUMENT);
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    const header = try reader.readHeader();
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+    var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+    defer writer.deinit();
+    try writer.writeHeader(header.*);
+    try writer.beginList(.spectrum_list, 0, "dp");
+    // A chromatogram in a spectrum list is not a record there, so it stays retained XML.
+    try writer.writeItem(.{ .xml = "<chromatogram xmlns='http://psi.hupo.org/ms/mzml' id='c'/>" });
+    try std.testing.expectError(error.InvalidStructure, writer.writeItem(.{ .xml = "<spectrum xmlns='http://psi.hupo.org/ms/mzml' id='x' index='0' defaultArrayLength='0'/>" }));
 }

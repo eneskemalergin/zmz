@@ -1,6 +1,6 @@
 # zmz
 
-zmz is a Zig library for mass-spectrometry data, starting with mzML. It reads files of any size in flat memory, finds records through their index, decodes and encodes the standard binary-array encodings, writes plain or indexed mzML, and looks terms up in the PSI-MS and Unit Ontology vocabularies. It needs Zig 0.16.0 and nothing else.
+zmz is a Zig library for mass-spectrometry data, starting with mzML. It reads files of any size forward in flat memory, finds records through their index, decodes and encodes the standard binary-array encodings, writes plain or indexed mzML, reads MGF peak lists keeping every line, so a copy is byte for byte, and writes them, and looks terms up in the PSI-MS and Unit Ontology vocabularies. It needs Zig 0.16.0 and nothing else.
 
 I wrote it because I kept needing the same mzML layer in my own Zig tools, and I wanted that layer to be fast, small, and honest about what it does not know. This wiki is where the details live; the [README](https://github.com/eneskemalergin/zmz#readme) stays short.
 
@@ -15,6 +15,10 @@ flowchart LR
     model --> write[Writer]
     build[Builder] --> write
     write --> out[(mzML file)]
+    mgffile[(MGF file)] --> mgfread["mgf.Reader / IndexedReader"]
+    mgfread --> blocks["blocks, values on request"]
+    blocks --> mgfwrite[mgf.Writer]
+    mgfwrite --> mgfout[(MGF file)]
 ```
 
 ## Start here
@@ -31,6 +35,7 @@ flowchart LR
 - [Binary arrays](Binary-arrays): primitives, zlib, MS-Numpress, and Base64, including the math behind Numpress.
 - [Metadata and parameters](Metadata-and-parameters): parameters, groups, and the scientific fields.
 - [Vocabulary](Vocabulary): resolving terms, units, and versions against PSI-MS and the Unit Ontology.
+- [MGF peak lists](MGF): reading and writing MGF, every line kept, values read on request.
 
 ## When things go wrong
 

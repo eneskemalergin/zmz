@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 200" width="160" height="200" role="img" aria-labelledby="title description">
+  <title id="title">zmz</title>
+  <desc id="description">An open book on a dark tile: markup on the left page, its lines nested as XML elements nest, and on the right page the orange mass spectrum it reads. It stands on two feet with the orange Z of the Zig logo seated between them. Below it the name zmz: mz in orange.</desc>
+  <rect x="3" y="3" width="154" height="154" rx="27" fill="#151515" stroke="#f7a41d" stroke-width="3"/>
+  <path d="M26 36V113C50 110 68 113 80 122.5C92 113 110 110 134 113V36C112 33 94 36 80 45C66 36 48 33 26 36Z" fill="#f4eed7"/>
+  <path d="M80 41C70 31 52 28.5 32 32.3V108C52 105 69 107 80 115ZM80 41C90 31 108 28.5 128 32.3V108C108 105 91 107 80 115Z" fill="#151515" stroke="#f4eed7" stroke-width="4.5" stroke-linejoin="round"/>
+  <path d="M80 44V111" fill="none" stroke="#f4eed7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M39 47h26M45 56h24M51 65h18M51 74h16M51 83h19M45 92h22M39 101h15" fill="none" stroke="#f4eed7" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M87 101H121" fill="none" stroke="#f4eed7" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M91 101v-10M96 101v-27M101 101v-16M106 101v-48M111 101v-22M116 101v-9" fill="none" stroke="#f7a41d" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M46.75 127.3H74.65L66.7 136.8H46.75A4.75 4.75 0 0 1 46.75 127.3Z" fill="#f4eed7"/>
+  <path d="M93.6 127.3H113.25A4.75 4.75 0 0 1 113.25 136.8H85.65Z" fill="#f4eed7"/>
+  <g fill="#f7a41d" transform="translate(72.5 125.1) scale(0.1)"><polygon points="56,22 62,36 37,44"/><polygon points="56,22 111,22 111,44 37,44 56,32"/><polygon points="116,95 97,117 90,104"/><polygon points="116,95 100,104 97,117 42,117 42,95"/><polygon points="150,0 52,117 3,140 101,22"/></g>
+  <path d="M71.65 174.5L74.52 174.5L74.98 176.31Q75.37 175.27 76.21 174.67Q77.05 174.08 78.1 174.08Q79.21 174.08 80.09 174.71Q80.96 175.34 81.15 176.25Q82.16 174.08 84.49 174.08Q86.7 174.08 87.55 175.62Q88.41 177.19 88.41 182.14L88.41 192L84.66 192L84.66 180.77Q84.66 178.86 84.37 178.17Q84.07 177.5 83.27 177.5Q82.51 177.5 82.21 178.16Q81.88 178.88 81.88 180.77L81.88 192L78.18 192L78.18 180.77Q78.18 178.92 77.87 178.17Q77.57 177.5 76.79 177.5Q75.99 177.5 75.71 178.12Q75.4 178.75 75.4 180.77L75.4 192L71.65 192L71.65 174.5ZM92.16 188.42L101.38 177.92L92.54 177.92L92.54 174.5L106.52 174.5L106.52 178.08L97.32 188.58L106.52 188.58L106.52 192L92.16 192L92.16 188.42Z" fill="#f7a41d"/><path d="M53.63 188.42L62.85 177.92L54.01 177.92L54.01 174.5L67.99 174.5L67.99 178.08L58.79 188.58L67.99 188.58L67.99 192L53.63 192L53.63 188.42Z" fill="#151515"/>
+</svg>

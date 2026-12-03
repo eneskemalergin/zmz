@@ -1,6 +1,6 @@
 # Getting started
 
-This page takes you from an empty project to a program that reads an mzML file. It assumes you know Zig; it does not assume you know mzML (that is [mzML in brief](mzML-in-brief)).
+An empty Zig project is one `zig fetch` and about twenty lines of Zig away from a program that reads an mzML file. You need to know Zig; mzML itself is explained in [mzML in brief](mzML-in-brief).
 
 ## Requirements
 
@@ -14,10 +14,10 @@ Nothing else: no C library, no system packages. zlib support comes from [zipir](
 From your project's directory:
 
 ```sh
-zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.1.1
+zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.2.0
 ```
 
-This adds zmz 0.1.1 to your `build.zig.zon` with a content hash. Then import its module in `build.zig`:
+This adds zmz 0.2.0 to your `build.zig.zon` with a content hash. Then import its module in `build.zig`:
 
 ```zig
 const zmz = b.dependency("zmz", .{ .target = target, .optimize = optimize });
@@ -55,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-Build it with `zig build -Doptimize=ReleaseFast` and run it on a file:
+Make it your project's executable, here named `read-mzml` and installed with `b.installArtifact`, then build it with `zig build -Doptimize=ReleaseFast` and run it on a file:
 
 ```text
 $ zig-out/bin/read-mzml run.mzML
@@ -79,4 +79,5 @@ What happens here, in order:
 - Read only some arrays, copy files, or walk raw XML: [Reading](Reading).
 - Look up a spectrum by its ID: [Indexed access](Indexed-access).
 - Write mzML: [Writing](Writing).
-- The repository has [complete example programs](https://github.com/eneskemalergin/zmz/blob/main/examples/README.md) for each of these, built and tested with the library.
+- Read or write MGF peak lists: [MGF](MGF).
+- The repository has [complete example programs](https://github.com/eneskemalergin/zmz/blob/main/examples/README.md) for streaming, selecting arrays, indexed lookup, writing, and rewriting, built and tested with the library.

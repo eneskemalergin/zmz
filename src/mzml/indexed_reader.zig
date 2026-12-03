@@ -13,22 +13,20 @@ const StreamReader = @import("stream_reader.zig").StreamReader;
 const DecodedArrays = @import("decoded_arrays.zig");
 const Diagnostic = @import("diagnostic.zig");
 const Engine = @import("internal/reader_engine.zig");
-const IdIndex = @import("internal/id_index.zig").IdIndex;
+const IdIndex = @import("../id_index.zig").IdIndex;
+const seekable = @import("../input.zig");
 
 const IndexedReader = @This();
 
 /// Immutable bytes or a regular-file handle, borrowed until `deinit`.
-pub const Source = union(enum) {
-    bytes: []const u8,
-    file: struct { handle: std.Io.File, io: std.Io },
-};
+pub const Source = seekable.Source;
 
 pub const Policy = enum { rebuild, open_embedded };
 
 /// Bounds index storage and trailer parsing separately from header and record storage.
 pub const Options = struct {
     policy: Policy = .open_embedded,
-    /// Each kind's IDs are kept compactly: an index holds about 35 bytes a record for IDs that are
+    /// Each kind's IDs are kept compactly: an index holds about 34 bytes a record for IDs that are
     /// fixed text around integers, and about the ID's length more for others.
     records: usize = 4_000_000,
     index_bytes: usize = 256 * 1024 * 1024,
@@ -76,6 +74,9 @@ metadata: ?owned.Header = null,
 contexts: [2]?FragmentAncestors = .{ null, null },
 counts: [2]usize = .{ 0, 0 },
 lookup_reader: ?Engine = null,
+// The index trailer and each record fragment are read through this buffer, allocated on first
+// use; on the heap rather than the stack, opening and lookups fit small thread stacks.
+fragment_buffer: []u8 = &.{},
 active: bool = false,
 lookup_kind: ?model.Kind = null,
 failure: ?Diagnostic = null,
@@ -100,29 +101,27 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     // Entry positions and ID offsets are 32 bits.
     if (options.records > std.math.maxInt(u32) or options.index_bytes > std.math.maxInt(u32))
         return error.InvalidOptions;
-    const stamp = switch (source) {
-        .bytes => null,
-        .file => |file| try file.handle.stat(file.io),
-    };
-    if (stamp) |stat| if (stat.kind != .file) return error.UnsupportedSource;
+    const stamp = try seekable.stamp(source);
     var self: IndexedReader = .{
         .allocator = allocator,
         .arena = .init(allocator),
         .source = source,
         .options = options,
-        .size = if (stamp) |stat| stat.size else source.bytes.len,
+        .size = seekable.size(source, stamp),
         .stamp = stamp,
         .remaining = options.index_bytes,
     };
     errdefer self.deinit();
     errdefer failure.* = self.failure;
-    var buffer: [64 * 1024]u8 = undefined;
+    // A file is read through a heap buffer; bytes need none.
+    const buffer: []u8 = if (source == .file) try allocator.alloc(u8, BUFFER_BYTES) else &.{};
+    defer allocator.free(buffer);
     var fixed = std.Io.Reader.fixed(if (source == .bytes) source.bytes else &.{});
     var file_reader: std.Io.File.Reader = undefined;
     const input = switch (source) {
         .bytes => &fixed,
         .file => |file| blk: {
-            file_reader = file.handle.reader(file.io, &buffer);
+            file_reader = file.handle.reader(file.io, buffer);
             file_reader.mode = .positional_simple;
             break :blk &file_reader.interface;
         },
@@ -162,9 +161,19 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     return self;
 }
 
+// Input buffer size for the source file and for fragments.
+const BUFFER_BYTES = 64 * 1024;
+
+// The fragment buffer, cut to `len` bytes of input when that is shorter.
+fn fragmentBuffer(self: *IndexedReader, len: usize) Error![]u8 {
+    if (self.fragment_buffer.len == 0) self.fragment_buffer = try self.allocator.alloc(u8, BUFFER_BYTES);
+    return self.fragment_buffer[0..@max(4, @min(BUFFER_BYTES, len))];
+}
+
 /// Leaves the source and returned records alive.
 pub fn deinit(self: *IndexedReader) void {
     if (self.lookup_reader) |*reader| reader.deinit();
+    self.allocator.free(self.fragment_buffer);
     if (self.metadata) |*metadata| metadata.deinit();
     self.entry_list.deinit(self.allocator);
     for (&self.ids) |*ids| ids.deinit(self.allocator);
@@ -367,8 +376,7 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
     const trailer_len = std.math.cast(usize, self.size - start) orelse return error.LimitExceeded;
     if (trailer_len > self.options.index_bytes) return try self.limitError(.index_bytes, self.options.index_bytes, trailer_len);
     const bytes_len = std.math.add(usize, prefix_len, trailer_len) catch return error.LimitExceeded;
-    var buffer: [64 * 1024]u8 = undefined;
-    var input = FragmentInput.init(self, prefix, start, trailer_len, &.{}, buffer[0..@max(4, @min(buffer.len, bytes_len))]);
+    var input = FragmentInput.init(self, prefix, start, trailer_len, &.{}, try self.fragmentBuffer(bytes_len));
     self.readEmbeddedEntries(
         &input.interface,
         start,
@@ -386,7 +394,14 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
         // Chromatograms listed in the index must follow an open spectrum list.
         if (reader.active_list != .spectrum_list) return error.InvalidIndex;
         if (self.counts[0] == 0) {
-            try reader.finishEmptySpectrumList();
+            // A spectrum list that still holds a spectrum is the index's fault: it lists none.
+            reader.finishEmptySpectrumList() catch |err| switch (err) {
+                error.InvalidStructure => {
+                    self.capture(error.InvalidIndex, .index, .none);
+                    return error.InvalidIndex;
+                },
+                else => |other| return other,
+            };
         } else {
             const last = self.entry_list.items[self.counts[0] - 1];
             const context = self.contexts[0] orelse return error.InvalidIndex;
@@ -399,7 +414,7 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
                 last.start,
                 span,
                 &.{},
-                buffer[0..@max(4, @min(buffer.len, fragment_len))],
+                try self.fragmentBuffer(fragment_len),
             );
             reader.resumeFollowingList(&fragment.interface, context.ancestors, last.start, context.prefix.len) catch |err| {
                 self.failure = reader.diagnostic();
@@ -725,7 +740,7 @@ fn readEntry(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry, o
     if (length > self.options.record_span_bytes) return try self.limitError(.record_span_bytes, self.options.record_span_bytes, length);
     const prefix_end = std.math.add(usize, context.prefix.len, length) catch return error.LimitExceeded;
     const total = std.math.add(usize, prefix_end, context.suffix.len) catch return error.LimitExceeded;
-    var buffer: [64 * 1024]u8 = undefined;
+    const buffer = try self.fragmentBuffer(total);
     const reuse_ancestors = self.lookup_kind == entry.kind;
     self.lookup_kind = null;
     var input = FragmentInput.init(
@@ -734,7 +749,7 @@ fn readEntry(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry, o
         entry.start,
         length,
         context.suffix,
-        buffer[0..@max(4, @min(buffer.len, total))],
+        buffer,
     );
     if (self.lookup_reader == null) {
         var empty_input = std.Io.Reader.fixed(&.{});
@@ -862,21 +877,11 @@ fn inputError(self: *IndexedReader, input: *const FragmentInput, err: Error) Err
 }
 
 fn checkSource(self: *const IndexedReader) Error!void {
-    if (self.source == .file) {
-        const file = self.source.file;
-        const current = try file.handle.stat(file.io);
-        const original = self.stamp.?;
-        if (current.size != original.size or current.inode != original.inode or
-            !std.meta.eql(current.mtime, original.mtime)) return error.StaleSource;
-    }
+    try seekable.check(self.source, self.stamp);
 }
 
 fn readAt(self: *const IndexedReader, output: []u8, offset: u64) Error!void {
-    if (offset > self.size or output.len > self.size - offset) return error.TruncatedSource;
-    switch (self.source) {
-        .bytes => |bytes| @memcpy(output, bytes[@intCast(offset)..][0..output.len]),
-        .file => |file| if (try file.handle.readPositionalAll(file.io, output, offset) != output.len) return error.TruncatedSource,
-    }
+    try seekable.readAt(self.source, self.size, output, offset);
 }
 
 fn charge(self: *IndexedReader, bytes: usize) Error!void {
