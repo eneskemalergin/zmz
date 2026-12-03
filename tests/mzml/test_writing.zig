@@ -857,7 +857,7 @@ test "[integration] - [mzML prepared writing]: preserves primitive bytes across 
                     },
                 }, &encoder)).array;
                 const metadata = (try builder.record(.spectrum, "scan=1", 0, count, &.{}, &.{}, &arrays)).node;
-                const wire = try mzml.arrays.encodeWire(T, values[0..count], .{ .pipeline = pipeline }, scratch, &compressor);
+                const wire = try mzml.arrays.encodeWire(T, values[0..count], .{ .pipeline = pipeline }, scratch, .{ .zlib = &compressor });
                 // The same record carrying the wire as retained Base64 text, declaring its length.
                 const encoded_text = try mzml.base64.encode(&text, wire);
                 var length_text: [32]u8 = undefined;
@@ -912,7 +912,7 @@ test "[integration] - [mzML prepared writing]: preserves primitive bytes across 
                     }
                     const decoded = decoded_arrays.get(0).?.values;
                     const typed: []const T = if (T == f32) decoded.float32 else if (T == f64) decoded.float64 else if (T == i32) decoded.int32 else decoded.int64;
-                    const reencoded = try mzml.arrays.encodeWire(T, typed, .{ .pipeline = pipeline }, scratch, &compressor);
+                    const reencoded = try mzml.arrays.encodeWire(T, typed, .{ .pipeline = pipeline }, scratch, .{ .zlib = &compressor });
                     var rewritten_bytes: [32768]u8 = undefined;
                     var rewritten = std.Io.Writer.fixed(&rewritten_bytes);
                     try support.writeSingleRecord(std.testing.allocator, &rewritten, header.*, decoded_record.node, indexed, &.{ .{ .wire = reencoded }, .{ .wire = reencoded } });
@@ -931,7 +931,7 @@ test "[integration] - [mzML prepared writing]: preserves primitive bytes across 
                         }
                         const fetched_values = decoded_arrays.get(0).?.values;
                         const fetched_typed: []const T = if (T == f32) fetched_values.float32 else if (T == f64) fetched_values.float64 else if (T == i32) fetched_values.int32 else fetched_values.int64;
-                        const fetched_wire = try mzml.arrays.encodeWire(T, fetched_typed, .{ .pipeline = pipeline }, scratch, &compressor);
+                        const fetched_wire = try mzml.arrays.encodeWire(T, fetched_typed, .{ .pipeline = pipeline }, scratch, .{ .zlib = &compressor });
                         var fetched_bytes: [32768]u8 = undefined;
                         var fetched_sink = std.Io.Writer.fixed(&fetched_bytes);
                         try support.writeSingleRecord(std.testing.allocator, &fetched_sink, header.*, fetched.value.node, true, &.{ .{ .wire = fetched_wire }, .{ .wire = fetched_wire } });
@@ -1665,7 +1665,7 @@ test "[property] - [mzML value streams]: reads back the values for every piece s
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
-    for ([_]struct { mzml.arrays.Pipeline, bool }{ .{ .none, false }, .{ .none, true }, .{ .zlib, true } }) |case| {
+    for ([_]struct { mzml.arrays.Pipeline, bool }{ .{ .none, false }, .{ .none, true }, .{ .zlib, true }, .{ .zstd, true } }) |case| {
         for ([_]usize{ 1, 3, 64, 299, 300 }) |step| {
             var options = STREAM_ROLE;
             options.encoding.pipeline = case[0];
@@ -1730,14 +1730,14 @@ fn failStreamRecord(writer: *mzml.Writer, sink: *std.Io.Writer.Allocating, recor
     return error.TestUnexpectedResult;
 }
 
-test "[failure] - [mzML value streams]: refuses zlib on stream output and Numpress before the first byte" {
+test "[failure] - [mzML value streams]: refuses compression on stream output, Numpress, and the shuffle before the first byte" {
     var values: [8]f64 = undefined;
     streamValues(&values);
     var builder = mzml.Builder.init(std.testing.allocator, .{});
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
-    for ([_]mzml.arrays.Pipeline{ .zlib, .linear }) |pipeline| {
+    for ([_]mzml.arrays.Pipeline{ .zlib, .linear, .zstd, .shuffle_zstd }) |pipeline| {
         var pieces: Pieces = .{ .values = &values, .step = 4 };
         const array = try builder.prepareStreamArray(f64, values.len, STREAM_ROLE, null, &pieces, Pieces.next);
         var payload = array.payload;
@@ -1893,16 +1893,21 @@ test "[property] - [mzML value streams]: allocates the same for twenty times the
     try std.testing.expectEqual(try streamWritingPeak(values[0..256]), try streamWritingPeak(values));
 }
 
-test "[failure] - [mzML value streams]: Builder refuses Numpress and a zlib stream without a compressor" {
+test "[failure] - [mzML value streams]: Builder refuses Numpress, the shuffle, and compression without a compressor" {
     var builder = mzml.Builder.init(std.testing.allocator, .{});
     defer builder.deinit();
     var pieces: Pieces = .{ .values = &.{}, .step = 1 };
     var numpress = STREAM_ROLE;
     numpress.encoding = .{ .pipeline = .linear, .fixed_point = 1000 };
     try std.testing.expectError(error.InvalidOptions, builder.prepareStreamArray(f64, 0, numpress, null, &pieces, Pieces.next));
-    var zlib = STREAM_ROLE;
-    zlib.encoding.pipeline = .zlib;
-    try std.testing.expectError(error.MissingCompressor, builder.prepareStreamArray(f64, 0, zlib, null, &pieces, Pieces.next));
+    var shuffled = STREAM_ROLE;
+    shuffled.encoding.pipeline = .shuffle_zstd;
+    try std.testing.expectError(error.InvalidOptions, builder.prepareStreamArray(f64, 0, shuffled, null, &pieces, Pieces.next));
+    for ([_]mzml.arrays.Pipeline{ .zlib, .zstd }) |pipeline| {
+        var compressed = STREAM_ROLE;
+        compressed.encoding.pipeline = pipeline;
+        try std.testing.expectError(error.MissingCompressor, builder.prepareStreamArray(f64, 0, compressed, null, &pieces, Pieces.next));
+    }
 }
 
 // Lossless pipelines give the values back; Numpress gives what decoding its encoding gives.

@@ -557,7 +557,7 @@ test "[integration] - [prepared construction]: keeps builder and writer failure 
 test "[integration] - [mzML construction]: writes and decodes every declared pipeline" {
     var buffer: [32768]u8 = undefined;
     var sink = std.Io.Writer.fixed(&buffer);
-    try support.constructFixture(std.testing.allocator, &sink, false, std.meta.tags(mzml.arrays.Pipeline));
+    try support.constructFixture(std.testing.allocator, &sink, false, &support.FROZEN_PIPELINES);
     var input = std.Io.Reader.fixed(sink.buffered());
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
     defer reader.deinit();
@@ -586,7 +586,7 @@ test "[integration] - [mzML construction]: writes and decodes every declared pip
     try std.testing.expectEqual(@as(usize, 16), count);
     try support.expectWritten(std.mem.trimEnd(u8, @embedFile("data/writer_plain.mzML"), "\n"), sink.buffered());
     const cases = .{
-        .{ @embedFile("data/writer_indexed.mzML"), std.meta.tags(mzml.arrays.Pipeline) },
+        .{ @embedFile("data/writer_indexed.mzML"), &support.FROZEN_PIPELINES },
         .{ @embedFile("data/writer_linear_slof.mzML"), &[_]mzml.arrays.Pipeline{ .none, .zlib, .linear, .slof, .linear_zlib, .slof_zlib } },
         .{ @embedFile("data/writer_raw_zlib.mzML"), &[_]mzml.arrays.Pipeline{ .none, .zlib } },
     };

@@ -4,6 +4,27 @@
 
 All notable changes to zmz are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Each version starts with a short release summary, followed by user-visible changes grouped by area. Until 1.0, any version may change the API, and every breaking change is listed under its version.
 
+## [Unreleased]
+
+### Added
+
+- **Zstandard arrays:** the five PSI-MS Zstandard encodings decode through every read path and encode through the encoder, the builder, and the writer: `MS:1003780` (Zstandard), `MS:1003781` (byte shuffle, then Zstandard), and `MS:1003783` to `MS:1003785` (Linear, PIC, and SLOF Numpress, then Zstandard), as `Pipeline.zstd`, `.shuffle_zstd`, `.linear_zstd`, `.pic_zstd`, and `.slof_zstd`.
+  - The byte shuffle stores byte 0 of every value, then byte 1, and so on, in little-endian order, four planes for 32-bit values and eight for 64-bit ones, as OpenMS writes them.
+  - Reading accepts several frames, skippable frames, and frames with or without a checksum or content size, checking whichever is present; a frame that needs a dictionary is `UnsupportedDictionary`. Writing gives one frame with a checksum and, except for Numpress, the content size.
+  - A Zstandard array keeps its compressed bytes until its text ends, then decodes into its values; `DecodedArrays.Options.array_bytes` bounds the compressed bytes as well.
+  - `zmz.zstd` (also `zmz.mzml.zstd`) holds the codec: `decompress`, `Decoder`, `Compressor`, and `compressBound`. `arrays.Encoder` allocates its Zstandard compressor, about 4.8 MiB, on the first Zstandard array.
+  - A value stream can use `.zstd` on file output, as it can zlib.
+- `zig build bench` encodes with Zstandard and with the shuffle (`encode_zstd`, `encode_shuffle`).
+
+### Changed
+
+- **Breaking:**
+  - `arrays.Pipeline` has five new members, so an exhaustive `switch` over it needs new prongs.
+  - `arrays.encode` and `arrays.encodeWire` take `?arrays.Compressor`, which names the compressor's kind: pass `.{ .zlib = &compressor }` where `&compressor` was passed.
+  - `model.encodingTerm` returns `.compression` for the five Zstandard terms, which it returned as `.unsupported`. Code that treats every `.compression` pipeline it does not name as uncompressed must handle `hasZstd()`.
+- `Pipeline.hasZstd`, `isShuffled`, and `compression` describe a pipeline's steps; `Encoder.zstdCompressor` and `compressorFor` return its compressors.
+- Dictionary-encoded Zstandard (`MS:1003782`) is still refused with `UnsupportedEncoding`: writers disagree on its index width.
+
 ## [0.2.0] - 2026-12-02
 
 A feature release: MGF peak lists in a new `zmz.mgf` namespace, faster mzML reading and lower memory, control over reading and writing that apps asked for, and fixes across the library, one of them a lookup defect present since 0.1.0. The API changes listed below can break code; each says what to change.
@@ -109,6 +130,7 @@ The first release of zmz, a Zig library for mass-spectrometry data, starting wit
   - Zig 0.16.0 with no libc dependency, tested on x86_64 and aarch64 Linux and on aarch64 macOS. Big-endian targets are refused at build time.
   - `zmz.version` reports the package version that `build.zig.zon` declares.
 
+[Unreleased]: https://github.com/eneskemalergin/zmz/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.2.0
 [0.1.1]: https://github.com/eneskemalergin/zmz/releases/tag/v0.1.1
 [0.1.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.1.0

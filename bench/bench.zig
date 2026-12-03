@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
     if ((args.len == 4 or args.len == 5) and std.mem.eql(u8, args[1], "run")) {
         const case = std.meta.stringToEnum(Operation, args[2]) orelse return usage(init.io);
         const destination: ?[]const u8 = if (args.len == 5) args[4] else null;
-        if (destination != null and case != .encode_zlib and case != .encode_linear) return usage(init.io);
+        if (destination != null and targetOf(case) == null) return usage(init.io);
         var buffer: [256]u8 = undefined;
         var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
         const checksum = if (destination) |out| try encodeToFile(init.gpa, init.io, case, args[3], out) else try runCase(init.gpa, init.io, case, args[3]);
@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usage(io: std.Io) error{InvalidArguments}!void {
-    std.Io.File.stderr().writeStreamingAll(io, "usage: zmz-bench DIR\n       zmz-bench run CASE FILE.mzML\n       zmz-bench run encode_zlib|encode_linear FILE.mzML OUT.mzML\n") catch {};
+    std.Io.File.stderr().writeStreamingAll(io, "usage: zmz-bench DIR\n       zmz-bench run CASE FILE.mzML\n       zmz-bench run encode_zlib|encode_linear|encode_zstd|encode_shuffle FILE.mzML OUT.mzML\n") catch {};
     return error.InvalidArguments;
 }
 
@@ -341,6 +341,10 @@ const Operation = enum {
     /// Decoding every array and writing m/z with Numpress Linear and the other floating-point
     /// arrays with Numpress SLOF, as indexed mzML; integer arrays keep their encoding.
     encode_linear,
+    /// Decoding every array and writing it again with Zstandard, as indexed mzML.
+    encode_zstd,
+    /// Decoding every array and writing it again byte-shuffled with Zstandard, as indexed mzML.
+    encode_shuffle,
     /// Generating the input again into a discarding sink: building and encoding.
     write,
     /// MGF: reading every block, its title and peak count.
@@ -370,6 +374,8 @@ const CASES = [_]Case{
     .{ .operation = .copy_indexed, .shape = .metadata },
     .{ .operation = .encode_zlib, .shape = .centroid },
     .{ .operation = .encode_linear, .shape = .centroid },
+    .{ .operation = .encode_zstd, .shape = .centroid },
+    .{ .operation = .encode_shuffle, .shape = .centroid },
     .{ .operation = .write, .shape = .centroid },
     .{ .operation = .write, .shape = .zlib },
     .{ .operation = .write, .shape = .numpress },
@@ -408,8 +414,7 @@ fn runCase(allocator: std.mem.Allocator, io: std.Io, operation: Operation, path:
         .copy => copy(allocator, io, path, false),
         .copy_indexed => copy(allocator, io, path, true),
         .rebuild => rebuild(allocator, io, path),
-        .encode_zlib => encodeToSink(allocator, io, path, .zlib),
-        .encode_linear => encodeToSink(allocator, io, path, .linear),
+        .encode_zlib, .encode_linear, .encode_zstd, .encode_shuffle => encodeToSink(allocator, io, path, targetOf(operation).?),
         .write => write(allocator, path),
         .mgf_scan => mgfScan(allocator, io, path),
         .mgf_values => mgfValues(allocator, io, path),
@@ -523,7 +528,17 @@ fn rebuild(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
     return checksum.hash.final();
 }
 
-const Target = enum { zlib, linear };
+const Target = enum { zlib, linear, zstd, shuffle };
+
+fn targetOf(operation: Operation) ?Target {
+    return switch (operation) {
+        .encode_zlib => .zlib,
+        .encode_linear => .linear,
+        .encode_zstd => .zstd,
+        .encode_shuffle => .shuffle,
+        else => null,
+    };
+}
 
 // Output encodings the header may need groups for: every primitive with zlib, or Numpress for
 // floating-point arrays and zlib for integers.
@@ -539,12 +554,25 @@ fn targetEncodings(target: Target) []const mzml.model.Encoding {
             .{ .primitive = .float64, .pipeline = .linear },
             .{ .primitive = .float64, .pipeline = .slof },
         },
+        inline .zstd, .shuffle => |compressed| comptime encodings: {
+            const pipeline: mzml.arrays.Pipeline = if (compressed == .zstd) .zstd else .shuffle_zstd;
+            break :encodings &.{
+                .{ .primitive = .float32, .pipeline = pipeline },
+                .{ .primitive = .float64, .pipeline = pipeline },
+                .{ .primitive = .int32, .pipeline = pipeline },
+                .{ .primitive = .int64, .pipeline = pipeline },
+            };
+        },
     };
 }
 
 fn encodeOptionsFor(target: Target, role: ?mzml.model.ArrayRole, comptime T: type, values: []const T) !mzml.arrays.EncodeOptions {
-    if (target == .zlib or @typeInfo(T) != .float) return .{ .pipeline = .zlib };
-    return encodeOptions(if (role == .mz) .linear else .slof, T, values);
+    return switch (target) {
+        .zstd => .{ .pipeline = .zstd },
+        .shuffle => .{ .pipeline = .shuffle_zstd },
+        .zlib => .{ .pipeline = .zlib },
+        .linear => if (@typeInfo(T) != .float) .{ .pipeline = .zlib } else encodeOptions(if (role == .mz) .linear else .slof, T, values),
+    };
 }
 
 // Decodes every record and writes it again with each array encoded for `target`.
@@ -627,7 +655,7 @@ fn encodeToFile(allocator: std.mem.Allocator, io: std.Io, case: Operation, path:
         var output = destination.writer(io, &buffer);
         var writer = try mzml.Writer.initFile(allocator, &output, .{}, .{});
         defer writer.deinit();
-        try encode(allocator, io, path, if (case == .encode_zlib) .zlib else .linear, &writer);
+        try encode(allocator, io, path, targetOf(case).?, &writer);
         try output.interface.flush();
     }
     const file = try dir.openFile(io, out, .{});
@@ -1077,7 +1105,7 @@ test "[integration] - [zmz-bench]: the index, copying, and encoding cases read b
     defer allocator.free(in_path);
 
     // Every case repeats its checksum.
-    for ([_]Operation{ .copy_indexed, .rebuild, .encode_zlib, .encode_linear }) |operation|
+    for ([_]Operation{ .copy_indexed, .rebuild, .encode_zlib, .encode_linear, .encode_zstd, .encode_shuffle }) |operation|
         try std.testing.expectEqual(try runCase(allocator, io, operation, in_path), try runCase(allocator, io, operation, in_path));
 
     var expected: Checksum = .{};
@@ -1093,7 +1121,7 @@ test "[integration] - [zmz-bench]: the index, copying, and encoding cases read b
     }
     try std.testing.expectEqual(expected.hash.final(), try runCase(allocator, io, .rebuild, in_path));
 
-    for ([_]Operation{ .encode_zlib, .encode_linear }) |operation| {
+    for ([_]Operation{ .encode_zlib, .encode_linear, .encode_zstd, .encode_shuffle }) |operation| {
         const out_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/{t}.mzML", .{ dir.sub_path, operation });
         defer allocator.free(out_path);
         _ = try encodeToFile(allocator, io, operation, in_path, out_path);
@@ -1122,8 +1150,13 @@ test "[integration] - [zmz-bench]: the index, copying, and encoding cases read b
             try std.testing.expectEqual(original_arrays.len(), copied_arrays.len());
             const mz = original_arrays.get(0).?.values.float64;
             const intensity = original_arrays.get(1).?.values.float32;
-            if (operation == .encode_zlib) {
-                try std.testing.expectEqual(mzml.arrays.Pipeline.zlib, copied_arrays.get(0).?.encoding.pipeline);
+            if (operation != .encode_linear) {
+                const pipeline: mzml.arrays.Pipeline = switch (operation) {
+                    .encode_zstd => .zstd,
+                    .encode_shuffle => .shuffle_zstd,
+                    else => .zlib,
+                };
+                try std.testing.expectEqual(pipeline, copied_arrays.get(0).?.encoding.pipeline);
                 try std.testing.expectEqualSlices(f64, mz, copied_arrays.get(0).?.values.float64);
                 try std.testing.expectEqualSlices(f32, intensity, copied_arrays.get(1).?.values.float32);
             } else {

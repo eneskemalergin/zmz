@@ -175,6 +175,10 @@ pub fn rewriteDocument(allocator: std.mem.Allocator, source: []const u8, sink: *
     try writer.finish();
 }
 
+// The pipelines of the frozen writer fixtures, which hold no Zstandard array: its bytes may change
+// with the compressor, and the fixtures compare zlib streams by decoding them.
+pub const FROZEN_PIPELINES = [_]mzml.arrays.Pipeline{ .none, .zlib, .linear, .pic, .slof, .linear_zlib, .pic_zlib, .slof_zlib };
+
 pub fn constructFixture(allocator: std.mem.Allocator, sink: *std.Io.Writer, indexed: bool, pipelines: []const mzml.arrays.Pipeline) !void {
     var input = std.Io.Reader.fixed(DOCUMENT);
     var reader = try mzml.StreamReader.init(allocator, &input, .{});
@@ -203,10 +207,10 @@ pub fn constructFixture(allocator: std.mem.Allocator, sink: *std.Io.Writer, inde
         for (pipelines, 0..) |pipeline, index| {
             builder.reset();
             encoder.reset();
-            const options: mzml.arrays.EncodeOptions = .{ .pipeline = pipeline, .fixed_point = switch (pipeline) {
-                .linear, .linear_zlib => 1000,
-                .slof, .slof_zlib => 10000,
-                else => null,
+            const options: mzml.arrays.EncodeOptions = .{ .pipeline = pipeline, .fixed_point = switch (pipeline.transform() orelse .pic) {
+                .linear => 1000,
+                .slof => 10000,
+                .pic => null,
             } };
             var nodes: [2]mzml.Builder.Array = undefined;
             var payloads: [2]mzml.Writer.ArrayPayload = undefined;

@@ -7,7 +7,7 @@ An empty Zig project is one `zig fetch` and about twenty lines of Zig away from 
 - Zig 0.16.0.
 - A little-endian target. zmz is tested on x86_64 and aarch64 Linux and on aarch64 macOS; big-endian targets are refused at build time.
 
-Nothing else: no C library, no system packages. zlib support comes from [zipir](https://github.com/eneskemalergin/zipir), a Zig package that `zig fetch` pins by hash.
+Nothing else: no C library, no system packages. zlib and Zstandard come from [zipir](https://github.com/eneskemalergin/zipir), a Zig package that `zig fetch` pins by hash.
 
 ## Add zmz to a project
 

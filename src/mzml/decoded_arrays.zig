@@ -4,9 +4,12 @@
 //!
 //! Each array keeps its source primitive; Numpress output is f64 unless `numpress_precision` is
 //! `.declared`, which keeps a declared 32-bit float. Numeric buffers grow as needed and are reused
-//! between records. Every array decodes as its text arrives: Base64 goes straight into typed
-//! output, into a fixed window for Numpress, or, with zlib, through a window that the decompressor
-//! pulls from. No buffer holds a payload whole. Selected results stay in source order;
+//! between records. Every array but Zstandard decodes as its text arrives: Base64 goes straight
+//! into typed output, into a fixed window for Numpress, or, with zlib, through a window that the
+//! decompressor pulls from, so no buffer holds the payload whole. A Zstandard array keeps its
+//! Base64-decoded payload until its text ends, then decodes straight into typed output: a
+//! shuffled array unshuffles through the payload's buffer once decoded, and Numpress through
+//! scratch the size of its bytes; both buffers are kept for reuse. Selected results stay in source order;
 //! `source_position` indexes `record.binaryArrays()`, and is 0 for `decodeArray` and
 //! `decodeArrayText`. Results become visible only after the complete record succeeds. Returned
 //! slices last until the next decoded read using this owner, reset, or deinit; ordinary reads do
@@ -26,6 +29,7 @@ const arrays = @import("../binary/arrays.zig");
 const base64 = @import("../binary/base64.zig");
 const numpress = @import("../binary/numpress.zig");
 const zlib = @import("../binary/zlib.zig");
+const zstd = @import("../binary/zstd.zig");
 const model = @import("model.zig");
 const Diagnostic = @import("diagnostic.zig");
 
@@ -50,8 +54,9 @@ pub const Array = struct {
 };
 
 pub const Options = struct {
-    /// Bounds each array's decoded typed bytes, allocated from its declared length. The reader's
-    /// `binary_text_bytes` bounds the Base64 text.
+    /// Bounds each array's decoded typed bytes, allocated from its declared length, and the
+    /// Base64-decoded bytes of a Zstandard payload. The reader's `binary_text_bytes` bounds the
+    /// Base64 text.
     array_bytes: usize = 192 * 1024 * 1024,
     /// Bounds the decoded typed bytes of all of a record's arrays together, each array counted in
     /// whole 8-byte words, so the memory one record takes does not grow with its array count.
@@ -69,6 +74,11 @@ options: Options,
 outputs: std.ArrayList(Output) = .empty,
 window: std.ArrayList(u8) = .empty,
 decompressor: ?zlib.Decompressor = null,
+zstd_decoder: ?zstd.Decoder = null,
+// A Zstandard payload after Base64, and its decompressed bytes when they need a pass (the
+// shuffle, Numpress).
+gathered: std.ArrayList(u8) = .empty,
+unpacked: std.ArrayList(u8) = .empty,
 count: usize = 0,
 // Whole-word bytes of the arrays begun in the current record.
 record_bytes: usize = 0,
@@ -99,7 +109,10 @@ pub fn deinit(self: *DecodedArrays) void {
     self.outputs.deinit(self.allocator);
     self.ranges.deinit(self.allocator);
     self.window.deinit(self.allocator);
+    self.gathered.deinit(self.allocator);
+    self.unpacked.deinit(self.allocator);
     if (self.decompressor) |*decompressor| decompressor.deinit();
+    if (self.zstd_decoder) |*decoder| decoder.deinit();
     self.* = undefined;
 }
 
@@ -195,13 +208,17 @@ pub fn beginArray(
 
 // source.next() returns the next logical text fragment, valid until the following call, and null
 // at the end; its errors pass through unchanged and take precedence, as do Base64 errors anywhere
-// in the text over zlib errors, and zlib errors over Numpress errors.
+// in the text over zlib or Zstandard errors, and those over Numpress errors.
 pub fn decodeText(self: *DecodedArrays, source: anytype) !void {
     if (self.count == 0) return error.InvalidState;
     const output = &self.outputs.items[self.count - 1];
-    if (output.encoding.pipeline.hasZlib()) try self.decompressText(source) else {
-        while (try source.next()) |bytes| try self.text(bytes);
-        try self.finishArray();
+    switch (output.encoding.pipeline.compression()) {
+        .zlib => try self.decompressText(source),
+        .zstd => try self.gatherText(source),
+        .none => {
+            while (try source.next()) |bytes| try self.text(bytes);
+            try self.finishArray();
+        },
     }
     if (self.options.numpress_precision == .declared and output.encoding.pipeline.isNumpress() and output.encoding.primitive == .float32) {
         // Each f32 lands inside f64 values already read, so narrowing in place is safe.
@@ -216,6 +233,10 @@ pub fn decodeText(self: *DecodedArrays, source: anytype) !void {
 pub fn complete(self: *DecodedArrays) void {
     self.ready = true;
 }
+
+// The most a Zstandard payload buffer keeps between arrays; one that grew past it for an outlier
+// array is released after that array, as the reader releases its scratch lists.
+const RETAINED_BYTES = 1024 * 1024;
 
 // Bytes decoded per step: Numpress input from Base64, or Base64 output for the decompressor. A
 // zlib payload that fits whole (most spectra) is decoded in one call, straight into its values.
@@ -241,9 +262,10 @@ const Range = struct { start: usize, end: usize };
 // and checking it against this list finds every overlap.
 fn snapshotRanges(self: *DecodedArrays) std.mem.Allocator.Error!void {
     self.ranges.clearRetainingCapacity();
-    try self.ranges.ensureTotalCapacity(self.allocator, self.outputs.items.len + 1);
-    const window = self.window.allocatedSlice();
-    if (window.len != 0) self.ranges.appendAssumeCapacity(.{ .start = @intFromPtr(window.ptr), .end = @intFromPtr(window.ptr) + window.len });
+    try self.ranges.ensureTotalCapacity(self.allocator, self.outputs.items.len + 3);
+    for ([_][]u8{ self.window.allocatedSlice(), self.gathered.allocatedSlice(), self.unpacked.allocatedSlice() }) |buffer| {
+        if (buffer.len != 0) self.ranges.appendAssumeCapacity(.{ .start = @intFromPtr(buffer.ptr), .end = @intFromPtr(buffer.ptr) + buffer.len });
+    }
     for (self.outputs.items) |output| {
         const bytes = std.mem.sliceAsBytes(output.words.allocatedSlice());
         if (bytes.len != 0) self.ranges.appendAssumeCapacity(.{ .start = @intFromPtr(bytes.ptr), .end = @intFromPtr(bytes.ptr) + bytes.len });
@@ -404,6 +426,11 @@ fn beginArrayWith(self: *DecodedArrays, encoding: model.Encoding, length: usize,
     output.length = length;
     output.bytes = bytes;
     const pipeline = encoding.pipeline;
+    if (pipeline.hasZstd()) {
+        // The gathered payload is the decoder's output; gatherText points it there piece by piece.
+        self.decoder = base64.Decoder.init(&.{});
+        return;
+    }
     if (pipeline != .none) try self.window.resize(self.allocator, WINDOW);
     if (pipeline.transform()) |transform| {
         self.values = numpress.Decoder.initExact(transform, output.values(f64));
@@ -460,6 +487,98 @@ fn decompressText(self: *DecodedArrays, source: anytype) !void {
     if (output.encoding.pipeline.isNumpress()) {
         errdefer self.failure = .{ .stage = .array };
         return self.finishNumpress();
+    }
+}
+
+// Gathers a Zstandard array's Base64-decoded payload while its text arrives, then decodes it
+// whole. Source and Base64 errors come first, as the whole text is read before decoding.
+fn gatherText(self: *DecodedArrays, source: anytype) !void {
+    const output = &self.outputs.items[self.count - 1];
+    self.gathered.clearRetainingCapacity();
+    // Buffers that grew past RETAINED_BYTES for an outlier array are not kept for the next one.
+    defer {
+        if (self.gathered.capacity > RETAINED_BYTES) self.gathered.clearAndFree(self.allocator);
+        if (self.unpacked.capacity > RETAINED_BYTES) self.unpacked.clearAndFree(self.allocator);
+    }
+    while (try source.next()) |bytes| {
+        // A quartet left from the previous piece has at most 3 characters: 3 bytes per 4 fit. The
+        // reservation stops one byte past array_bytes, so a payload past the limit fails here
+        // without first reserving room for all of its text.
+        const room = @min(bytes.len / 4 * 3 + 3, (self.options.array_bytes -| self.gathered.items.len) +| 1);
+        try self.gathered.ensureUnusedCapacity(self.allocator, room);
+        self.decoder.retarget(self.gathered.unusedCapacitySlice()[0..room]);
+        self.decoder.update(bytes) catch |err| {
+            if (err != error.OutputTooSmall) {
+                self.failure = .{ .stage = .base64 };
+                return err;
+            }
+            return self.gatheredLimit(self.gathered.items.len +| room +| 1);
+        };
+        self.gathered.items.len += self.decoder.take().len;
+        if (self.gathered.items.len > self.options.array_bytes) return self.gatheredLimit(self.gathered.items.len);
+    }
+    output.text = self.decoder.finish() catch |err| {
+        self.failure = .{ .stage = .base64 };
+        return err;
+    };
+    errdefer if (self.failure == null) {
+        self.failure = .{ .stage = .array };
+    };
+    const pipeline = output.encoding.payloadPipeline(output.length, output.text.significant_bytes == 0);
+    const wire = self.gathered.items;
+    if (pipeline == .none) {
+        const bytes = std.mem.sliceAsBytes(output.words.items)[0..output.bytes];
+        if (wire.len != bytes.len) {
+            self.failure = .{ .stage = .array, .detail = .{ .size = .{ .expected = output.bytes, .actual = wire.len, .unit = .bytes } } };
+            return error.DecodedSizeMismatch;
+        }
+        return @memcpy(bytes, wire);
+    }
+    if (self.zstd_decoder == null) self.zstd_decoder = try zstd.Decoder.init(self.allocator);
+    const decoder = &self.zstd_decoder.?;
+    if (pipeline.isShuffled()) return self.unshuffleGathered(output, decoder);
+    if (pipeline.isNumpress()) try self.unpacked.resize(self.allocator, try arrays.wireBound(f64, output.length, pipeline));
+    switch (output.encoding.decodedPrimitive()) {
+        inline else => |kind| arrays.decodeWireWith(kind.Type(), output.values(kind.Type()), wire, pipeline, self.unpacked.items, decoder) catch |err| {
+            // Only on this error path: decode again for the length of a payload that ended short.
+            const short = if (err == error.DecodedSizeMismatch and pipeline == .zstd)
+                if (decoder.decode(std.mem.sliceAsBytes(output.words.items)[0..output.bytes], wire)) |decoded| decoded.len else |_| null
+            else
+                null;
+            self.failure = .{ .stage = .array, .detail = output.shortDetail(short) };
+            return err;
+        },
+    }
+}
+
+fn gatheredLimit(self: *DecodedArrays, needed: usize) Error {
+    self.failure = .{ .stage = .array, .detail = .{ .limit = .{
+        .name = .array_bytes,
+        .maximum = self.options.array_bytes,
+        .needed = needed,
+    } } };
+    return error.LimitExceeded;
+}
+
+// Decodes a shuffled payload's planes straight into the values' storage, then unshuffles them
+// through the gathered buffer, which the payload no longer needs: the scratch beyond the values
+// is the larger of the payload and the array, not both.
+fn unshuffleGathered(self: *DecodedArrays, output: *Output, decoder: *zstd.Decoder) Error!void {
+    const bytes = std.mem.sliceAsBytes(output.words.items)[0..output.bytes];
+    // Exactly the array's bytes: a payload that holds more is OutputTooSmall.
+    const planes = decoder.decode(bytes, self.gathered.items) catch |err| {
+        self.failure = .{ .stage = .array };
+        return if (err == error.OutputTooSmall) error.DecodedSizeMismatch else err;
+    };
+    if (planes.len != bytes.len) {
+        self.failure = .{ .stage = .array, .detail = output.shortDetail(planes.len) };
+        return error.DecodedSizeMismatch;
+    }
+    self.gathered.clearRetainingCapacity();
+    try self.gathered.appendSlice(self.allocator, bytes);
+    switch (output.encoding.primitive.size()) {
+        inline 4, 8 => |width| arrays.unshuffle(width, bytes, self.gathered.items),
+        else => unreachable,
     }
 }
 

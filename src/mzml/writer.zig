@@ -11,7 +11,6 @@ const std = @import("std");
 const cv = @import("../cv/source.zig");
 const base64 = @import("../binary/base64.zig");
 const arrays = @import("../binary/arrays.zig");
-const zlib = @import("../binary/zlib.zig");
 const Sha1 = @import("../binary/sha1.zig").Sha1;
 const xml = @import("../xml/mzml_adapter.zig");
 const model = @import("model.zig");
@@ -47,16 +46,17 @@ pub const ArrayPayload = union(enum) {
     /// Values encoded while they are written. File output streams every source, writing a
     /// placeholder `encodedLength` as wide as the longest possible text and patching it after the
     /// text, so it may carry leading zeros. Other output streams sources whose length is known
-    /// without encoding (primitives without zlib) or after a counting pass (Numpress without zlib),
-    /// and encodes zlib sources into the source's encoder first, so a failing source writes nothing
-    /// there. On file output, a source whose length is not known before encoding can stop a record
+    /// without encoding (primitives without compression) or after a counting pass (shuffled or
+    /// Numpress bytes without compression), and encodes zlib and Zstandard sources into the
+    /// source's encoder first, so a failing source writes nothing there. On file output, a source whose length is not known before encoding can stop a record
     /// midway: on a Numpress value error, or when its text turns out longer than
     /// `Limits.text_bytes`. The writer then fails as for an output error.
     source: arrays.Source,
     /// Values pulled from the caller in pieces while written; the writer holds none of them.
-    /// Uncompressed streams on any output; zlib on file output only, its `encodedLength` patched
-    /// after the text; Numpress, and zlib on other output, are `InvalidOptions` before the
-    /// record's first byte. A count the pieces do not match can only be found while they are
+    /// Uncompressed streams on any output; zlib and Zstandard on file output only, their
+    /// `encodedLength` patched after the text; Numpress and the shuffle, which need every value
+    /// first, and compression on other output, are `InvalidOptions` before the record's first
+    /// byte. A count the pieces do not match can only be found while they are
     /// read, so on stream output it fails the record after its first byte.
     stream: ValueStream,
 };
@@ -69,8 +69,8 @@ pub const ValueStream = struct {
     /// The values in all pieces together.
     count: usize,
     options: arrays.EncodeOptions,
-    /// Required for zlib. The stream uses the encoder's compressor until the array is written,
-    /// so `next` must not use that encoder.
+    /// Required for zlib and Zstandard. The stream uses the encoder's compressor until the array
+    /// is written, so `next` must not use that encoder.
     encoder: ?*arrays.Encoder = null,
     user_data: ?*anyopaque = null,
     /// Returns the next piece, borrowed until the next call, or null after the last piece. An
@@ -552,12 +552,12 @@ fn planSource(self: *Writer, source: arrays.Source, payloads: anytype) Error!Pla
         var longest = switch (source.values) {
             inline else => |values| try arrays.wireBound(@typeInfo(@TypeOf(values)).pointer.child, values.len, source.options.pipeline),
         };
-        if (source.options.pipeline.hasZlib()) longest = zlib.compressBound(longest);
+        longest = arrays.compressBound(source.options.pipeline, longest);
         var digits: [32]u8 = undefined;
         const width = std.fmt.printInt(&digits, try base64.encodedSize(longest), 10, .lower, .{});
         return .{ .source = .{ .payload = source, .text_length = null, .width = width } };
     }
-    if (!source.options.pipeline.hasZlib()) {
+    if (source.options.pipeline.compression() == .none) {
         var counter = std.Io.Writer.Discarding.init(&.{});
         source.writeTo(&counter.writer) catch |err| switch (err) {
             error.WriteFailed => unreachable,
@@ -582,12 +582,13 @@ fn planSource(self: *Writer, source: arrays.Source, payloads: anytype) Error!Pla
 }
 
 // A stream's checks before any of its record is written: its compressor, its pipeline on this
-// output, and the text length of an uncompressed stream. zlib on file output gets a placeholder
-// as wide as the longest text its count could compress to.
+// output, and the text length of an uncompressed stream. Compression on file output gets a
+// placeholder as wide as the longest text its count could compress to.
 fn planStream(self: *Writer, stream: ValueStream) Error!Plan {
     const pipeline = stream.options.pipeline;
-    if (pipeline.hasZlib() and stream.encoder == null) return error.MissingCompressor;
-    if (pipeline.isNumpress() or (pipeline.hasZlib() and self.file_sink == null)) return error.InvalidOptions;
+    const compressed = pipeline.compression() != .none;
+    if (compressed and stream.encoder == null) return error.MissingCompressor;
+    if (pipeline.isNumpress() or pipeline.isShuffled() or (compressed and self.file_sink == null)) return error.InvalidOptions;
     // Only Numpress, refused above, takes a fixed point: the check `Builder.prepareStreamArray`
     // makes, for a stream built directly.
     if (stream.options.fixed_point != null) return error.UnexpectedFixedPoint;
@@ -595,23 +596,32 @@ fn planStream(self: *Writer, stream: ValueStream) Error!Plan {
         inline else => |tag| @sizeOf(@typeInfo(@FieldType(arrays.Values, @tagName(tag))).pointer.child),
     };
     const bytes = std.math.mul(usize, stream.count, size) catch return error.LimitExceeded;
-    if (!pipeline.hasZlib()) return .{ .stream = .{ .payload = stream, .text_length = try self.textLength(bytes) } };
+    if (!compressed) return .{ .stream = .{ .payload = stream, .text_length = try self.textLength(bytes) } };
     var digits: [32]u8 = undefined;
-    const width = std.fmt.printInt(&digits, try base64.encodedSize(zlib.compressBound(bytes)), 10, .lower, .{});
+    const width = std.fmt.printInt(&digits, try base64.encodedSize(arrays.compressBound(pipeline, bytes)), 10, .lower, .{});
     return .{ .stream = .{ .payload = stream, .text_length = null, .width = width } };
 }
 
 // Pulls a stream's pieces into the open binary element, Base64-encoded, through the encoder's
-// compressor for zlib, and records its text length. Each piece is checked before any of its
-// bytes are written.
+// compressor for zlib or Zstandard, and records its text length. Each piece is checked before
+// any of its bytes are written.
 fn writeStream(self: *Writer, stream: ValueStream) Error!void {
     try self.engine.binaryPart(&.{});
     const start = self.engine.byteOffset() orelse return error.LimitExceeded;
     var buffer: [3 * 4096]u8 = undefined;
     var out: Base64Out = .{ .engine = &self.engine, .writer = .{ .vtable = &Base64Out.vtable, .buffer = &buffer } };
-    const compressor = if (stream.options.pipeline.hasZlib()) try stream.encoder.?.compressor() else null;
-    const destination = if (compressor) |state| state.startWriter(&out.writer) catch return out.failure orelse error.WriteFailed else &out.writer;
-    errdefer if (compressor) |state| state.cancel();
+    const compressor = if (stream.encoder) |encoder| try encoder.compressorFor(stream.options.pipeline) else null;
+    const size: usize = switch (stream.primitive) {
+        inline else => |tag| @sizeOf(@typeInfo(@FieldType(arrays.Values, @tagName(tag))).pointer.child),
+    };
+    const destination = if (compressor) |selected| switch (selected) {
+        .zlib => |state| state.startWriter(&out.writer),
+        // The count was checked against the record when the stream was planned.
+        .zstd => |state| state.startWriter(&out.writer, @as(u64, stream.count) * size),
+    } catch return out.failure orelse error.WriteFailed else &out.writer;
+    errdefer if (compressor) |selected| switch (selected) {
+        inline else => |state| state.cancel(),
+    };
     var total: usize = 0;
     while (try stream.next(stream.user_data)) |piece| {
         if (std.meta.activeTag(piece) != stream.primitive) return error.TypeMismatch;
@@ -627,7 +637,9 @@ fn writeStream(self: *Writer, stream: ValueStream) Error!void {
         total += count;
     }
     if (total != stream.count) return try self.sizeError(error.CountMismatch, stream.count, total, .values);
-    if (compressor) |state| state.finishWriter() catch return out.failure orelse error.WriteFailed;
+    if (compressor) |selected| switch (selected) {
+        inline else => |state| state.finishWriter() catch return out.failure orelse error.WriteFailed,
+    };
     out.writer.flush() catch return out.failure orelse error.WriteFailed;
     try self.engine.binaryEnd();
     const end = self.engine.byteOffset() orelse return error.LimitExceeded;

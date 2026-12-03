@@ -204,8 +204,8 @@ pub fn number(self: *Builder, parameter: cv.Param, value: f64) copy.Error!cv.Par
 
 /// Builds array metadata for `count` values the writer pulls from `next` in pieces while it
 /// writes the record, so the caller never holds the array whole (`Writer.ValueStream`). The
-/// metadata is as `prepareArray` builds it. Numpress, which needs the whole array, is
-/// `InvalidOptions`; zlib needs `encoder` and file output.
+/// metadata is as `prepareArray` builds it. Numpress and the shuffle, which need the whole
+/// array, are `InvalidOptions`; zlib and Zstandard need `encoder` and file output.
 pub fn prepareStreamArray(
     self: *Builder,
     comptime T: type,
@@ -216,9 +216,9 @@ pub fn prepareStreamArray(
     next: *const fn (?*anyopaque) Writer.NextError!?arrays.Values,
 ) (ArrayError || error{InvalidOptions})!PreparedArray {
     try checkArrayOptions(options);
-    if (options.encoding.pipeline.isNumpress()) return error.InvalidOptions;
+    if (options.encoding.pipeline.isNumpress() or options.encoding.pipeline.isShuffled()) return error.InvalidOptions;
     if (options.encoding.fixed_point != null) return error.UnexpectedFixedPoint;
-    if (options.encoding.pipeline.hasZlib() and encoder == null) return error.MissingCompressor;
+    if (options.encoding.pipeline.compression() != .none and encoder == null) return error.MissingCompressor;
     return .{
         .array = try self.arrayMetadata(T, count, options),
         .payload = .{ .stream = .{

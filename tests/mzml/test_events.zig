@@ -586,7 +586,9 @@ test "[unit] - [mzML events]: name modeled elements in both mzML namespaces only
 test "[property] - [mzML encoding terms]: classify encoding terms with the readers' table" {
     try std.testing.expectEqual(mzml.model.EncodingTerm{ .primitive = .float64 }, mzml.model.encodingTerm("MS:1000523").?);
     try std.testing.expectEqual(mzml.model.EncodingTerm{ .compression = .slof_zlib }, mzml.model.encodingTerm("MS:1002748").?);
-    try std.testing.expectEqual(mzml.model.EncodingTerm{ .unsupported = .compression }, mzml.model.encodingTerm("MS:1003780").?);
+    try std.testing.expectEqual(mzml.model.EncodingTerm{ .compression = .zstd }, mzml.model.encodingTerm("MS:1003780").?);
+    try std.testing.expectEqual(mzml.model.EncodingTerm{ .compression = .shuffle_zstd }, mzml.model.encodingTerm("MS:1003781").?);
+    try std.testing.expectEqual(mzml.model.EncodingTerm{ .unsupported = .compression }, mzml.model.encodingTerm("MS:1003782").?);
     try std.testing.expectEqual(mzml.model.EncodingTerm{ .unsupported = .primitive }, mzml.model.encodingTerm("MS:1001479").?);
     try std.testing.expectEqual(null, mzml.model.encodingTerm("MS:1000514"));
     // Every current binary data type and compression type term is classified, so none is

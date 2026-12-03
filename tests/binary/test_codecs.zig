@@ -761,7 +761,7 @@ test "[integration] - [arrays]: matches fixed little-endian Base64 vectors" {
         // A zlib envelope can decode into typed output without transformed scratch.
         var compressor = try zlib.Compressor.init(std.testing.allocator, .even);
         defer compressor.deinit();
-        const compressed = try arrays.encode(T, &encoded, &expected, .{ .pipeline = .zlib }, scratch, &compressor);
+        const compressed = try arrays.encode(T, &encoded, &expected, .{ .pipeline = .zlib }, scratch, .{ .zlib = &compressor });
         try arrays.decode(T, &output, compressed, .zlib, .{ .wire = &wire_buffer, .transformed = &.{} });
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&expected), std.mem.sliceAsBytes(&output));
     }
@@ -809,7 +809,7 @@ test "[property] - [arrays]: preserves single-bit patterns, zeros, and all-one b
         values[@bitSizeOf(T)] = @bitCast(@as(Bits, 0));
         values[@bitSizeOf(T) + 1] = @bitCast(@as(Bits, std.math.maxInt(Bits)));
         inline for (.{ arrays.Pipeline.none, .zlib }) |pipeline| {
-            const wire = try arrays.encode(T, &encoded, &values, .{ .pipeline = pipeline }, scratch, &compressor);
+            const wire = try arrays.encode(T, &encoded, &values, .{ .pipeline = pipeline }, scratch, .{ .zlib = &compressor });
             try arrays.decode(T, &output, wire, pipeline, scratch);
             try std.testing.expectEqualSlices(
                 u8,
@@ -839,11 +839,11 @@ test "[integration] - [arrays]: composes all Numpress modes with optional zlib" 
         const wire = try arrays.encode(f64, &encoded, &values, .{
             .pipeline = pipeline,
             .fixed_point = fixed_point,
-        }, scratch, &compressor);
+        }, scratch, .{ .zlib = &compressor });
         const prepared = try arrays.encodeWire(f64, &values, .{
             .pipeline = pipeline,
             .fixed_point = fixed_point,
-        }, scratch, &compressor);
+        }, scratch, .{ .zlib = &compressor });
         var encoded_wire: [512]u8 = undefined;
         try std.testing.expectEqualStrings(wire, try base64.encode(&encoded_wire, prepared));
         try arrays.decode(f64, &output, wire, pipeline, scratch);
@@ -966,10 +966,10 @@ test "[integration] - [array encoder]: keeps every wire until reset for all pipe
     const values = [_]f64{ 0, 1.25, 10.5, 100.125 };
     var wires: [std.meta.tags(arrays.Pipeline).len][]const u8 = undefined;
     inline for (std.meta.tags(arrays.Pipeline), 0..) |pipeline, i| {
-        const fixed_point: ?f64 = switch (pipeline) {
-            .linear, .linear_zlib => 1000,
-            .slof, .slof_zlib => 10000,
-            else => null,
+        const fixed_point: ?f64 = switch (pipeline.transform() orelse .pic) {
+            .linear => 1000,
+            .slof => 10000,
+            .pic => null,
         };
         wires[i] = try encoder.encode(f64, &values, .{ .pipeline = pipeline, .fixed_point = fixed_point });
     }
@@ -977,12 +977,12 @@ test "[integration] - [array encoder]: keeps every wire until reset for all pipe
     inline for (std.meta.tags(arrays.Pipeline), 0..) |pipeline, i| {
         var output: [values.len]f64 = undefined;
         try arrays.decodeWire(f64, &output, wires[i], pipeline, &transformed);
-        if (pipeline == .none or pipeline == .zlib) try std.testing.expectEqualSlices(f64, &values, &output);
-        if (pipeline == .pic or pipeline == .pic_zlib) try std.testing.expectEqualSlices(f64, &.{ 0, 1, 11, 100 }, &output);
-        // Linear rounds each value to 1/1000.
-        if (pipeline == .linear or pipeline == .linear_zlib)
-            for (values, output) |value, decoded| try std.testing.expectApproxEqAbs(value, decoded, 0.5 / 1000.0);
-        if (pipeline == .slof or pipeline == .slof_zlib) try expectSlofBound(&values, &output, 10000);
+        if (pipeline.transform()) |transform| switch (transform) {
+            .pic => try std.testing.expectEqualSlices(f64, &.{ 0, 1, 11, 100 }, &output),
+            // Linear rounds each value to 1/1000.
+            .linear => for (values, output) |value, decoded| try std.testing.expectApproxEqAbs(value, decoded, 0.5 / 1000.0),
+            .slof => try expectSlofBound(&values, &output, 10000),
+        } else try std.testing.expectEqualSlices(f64, &values, &output);
     }
     try std.testing.expectEqual(@intFromPtr(&values), @intFromPtr(wires[0].ptr));
     encoder.reset();
@@ -1129,15 +1129,15 @@ test "[integration] - [arrays]: round trips every established pipeline" {
     var encoded: [256]u8 = undefined;
     var compressor = try zlib.Compressor.init(std.testing.allocator, .even);
     defer compressor.deinit();
+    var zstd_compressor = try mzml.zstd.Compressor.init(std.testing.allocator, .even);
+    defer zstd_compressor.deinit();
     inline for (std.meta.tags(arrays.Pipeline)) |pipeline| {
-        const fixed_point: ?f64 = switch (pipeline) {
-            .linear, .linear_zlib, .slof, .slof_zlib => 0,
-            else => null,
-        };
+        const fixed_point: ?f64 = if (pipeline.transform() == .linear or pipeline.transform() == .slof) 0 else null;
+        const selected: arrays.Compressor = if (pipeline.hasZstd()) .{ .zstd = &zstd_compressor } else .{ .zlib = &compressor };
         const wire = try arrays.encode(f64, &encoded, &.{}, .{
             .pipeline = pipeline,
             .fixed_point = fixed_point,
-        }, scratch, &compressor);
+        }, scratch, selected);
         try arrays.decode(f64, output[0..0], wire, pipeline, scratch);
     }
 }

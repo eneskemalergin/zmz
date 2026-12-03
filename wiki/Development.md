@@ -34,7 +34,7 @@ flowchart TD
         decoded[decoded_arrays]
     end
     mzml --> xml["src/xml/mzml_adapter<br/>XML cursor and writer"]
-    mzml --> binary["src/binary<br/>base64, zlib, numpress,<br/>arrays, encoding, sha1"]
+    mzml --> binary["src/binary<br/>base64, zlib, zstd, numpress,<br/>arrays, encoding, sha1"]
     mzml --> cv["src/cv<br/>parameters, vocabulary,<br/>resolver, OBO parser"]
     mzml --> shared["src/number, id_index,<br/>input, diagnostic_id"]
     mgf --> shared
@@ -42,7 +42,7 @@ flowchart TD
 ```
 
 - **`src/xml`** reads and writes XML: well-formedness, encodings, namespaces, and the limits that keep it bounded. Of mzML it knows only the element names and the two namespaces, and refuses an mzML root in any other namespace.
-- **`src/binary`** has the codecs. Nothing in it allocates except the zlib state and `arrays.Encoder`.
+- **`src/binary`** has the codecs. Nothing in it allocates except the zlib and Zstandard state and `arrays.Encoder`.
 - **`src/cv`** has parameters as written (`source.zig`), the vocabulary tables and their generated data, the OBO parser, and the resolver.
 - **`src/mzml`** builds the format on top: the model, the readers sharing one engine, the writer, and the builder.
 - **`src/mgf`** is the MGF format: blocks kept as written, the reader, the writer, and the index.

@@ -32,7 +32,7 @@ flowchart LR
 - [Ownership and lifetimes](Ownership-and-lifetimes): what borrows from what, and for how long. Read this one early.
 - [Indexed access](Indexed-access): fetching records by ID or position.
 - [Writing](Writing): plain, indexed, and file output, building records, and rewriting files.
-- [Binary arrays](Binary-arrays): primitives, zlib, MS-Numpress, and Base64, including the math behind Numpress.
+- [Binary arrays](Binary-arrays): primitives, zlib, Zstandard, MS-Numpress, and Base64, including the math behind Numpress.
 - [Metadata and parameters](Metadata-and-parameters): parameters, groups, and the scientific fields.
 - [Vocabulary](Vocabulary): resolving terms, units, and versions against PSI-MS and the Unit Ontology.
 - [MGF peak lists](MGF): reading and writing MGF, every line kept, values read on request.

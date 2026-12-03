@@ -38,14 +38,14 @@ zmz reads and writes mass-spectrometry data in Zig, starting with mzML. It strea
 
 - **Reading:** forward streaming, with or without array decoding; `Events` for every XML event with its source offsets; indexed lookup by ID or position through an embedded or rebuilt index.
 - **Writing:** plain and indexed mzML, from records you read, edited, or built.
-- **Arrays:** 32- and 64-bit floats and integers; zlib; MS-Numpress Linear, PIC, and SLOF, alone or with zlib.
+- **Arrays:** 32- and 64-bit floats and integers; zlib and Zstandard, with or without a byte shuffle for Zstandard; MS-Numpress Linear, PIC, and SLOF, alone or with zlib or Zstandard.
 - **Metadata:** every parameter kept as written, scientific fields (MS level, scan time, precursors), and optional PSI-MS and Unit Ontology lookup, bundled or loaded from a newer OBO release.
 - **Files:** mzML 1.1 and the original 1.0, in UTF-8, UTF-16, or ISO-8859-1.
 - **MGF:** peak lists read and written byte for byte, values (precursors, every charge spelling, ranges, peaks) read on request, and lookup by title ([wiki](https://github.com/eneskemalergin/zmz/wiki/MGF)).
 
 ## Install
 
-zmz needs Zig 0.16.0 and nothing else; zlib comes from [zipir](https://github.com/eneskemalergin/zipir), fetched by hash.
+zmz needs Zig 0.16.0 and nothing else; zlib and Zstandard come from [zipir](https://github.com/eneskemalergin/zipir), fetched by hash.
 
 ```sh
 zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.2.0
@@ -152,8 +152,8 @@ zmz is in early development. Until 1.0 the API can change between versions. CI r
 Not supported yet:
 
 - formats other than mzML and MGF;
-- whole-file gzip and Zstandard-compressed arrays (both planned for a later release);
-- the PSI-MS array encodings beyond zlib and MS-Numpress (16-bit floats, null-terminated text, truncation, Zstandard): such a record still reads with its metadata, and decoding the array returns `UnsupportedEncoding`;
+- whole-file gzip (planned for a later release);
+- the PSI-MS array encodings beyond zlib, Zstandard, and MS-Numpress (16-bit floats, null-terminated text, dictionary-encoded Zstandard, truncation): such a record still reads with its metadata, and decoding the array returns `UnsupportedEncoding`;
 - gzip-compressed MGF and MGF lookup by `SCANS`;
 - pre-release mzML drafts (0.93 and 0.99), which use their own namespaces.
 

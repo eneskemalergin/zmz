@@ -11,6 +11,7 @@ pub const mgf = @import("mgf/mgf.zig");
 pub const cv = @import("cv/cv.zig");
 pub const base64 = @import("binary/base64.zig");
 pub const zlib = @import("binary/zlib.zig");
+pub const zstd = @import("binary/zstd.zig");
 pub const numpress = @import("binary/numpress.zig");
 pub const arrays = @import("binary/arrays.zig");
 pub const sha1 = @import("binary/sha1.zig");
@@ -26,6 +27,7 @@ comptime {
 test {
     _ = @import("binary/core.zig");
     _ = @import("binary/zlib.zig");
+    _ = @import("binary/zstd.zig");
     _ = @import("mzml/decoded_arrays.zig");
     _ = @import("id_index.zig");
     _ = @import("number.zig");

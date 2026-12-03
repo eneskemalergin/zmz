@@ -13,10 +13,12 @@ comptime {
         _ = @import("mzml/test_reader.zig");
         _ = @import("mzml/test_events.zig");
         _ = @import("mzml/test_metadata.zig");
+        _ = @import("mzml/test_zstd.zig");
     } else if (is("writing")) {
         _ = @import("mzml/test_writing.zig");
         _ = @import("binary/test_codecs.zig");
         _ = @import("binary/test_numpress.zig");
+        _ = @import("binary/test_zstd.zig");
     } else if (is("building")) {
         _ = @import("mzml/test_construction.zig");
         _ = @import("mzml/test_ownership.zig");

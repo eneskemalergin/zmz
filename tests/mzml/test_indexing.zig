@@ -1109,7 +1109,7 @@ fn checkOpenEmbedded(allocator: std.mem.Allocator, bytes: []const u8) !void {
 test "[integration] - [mzML index]: opens embedded targets without checking unread records or checksums" {
     var buffer: [32768]u8 = undefined;
     var sink = std.Io.Writer.fixed(&buffer);
-    try support.constructFixture(std.testing.allocator, &sink, true, std.meta.tags(mzml.arrays.Pipeline));
+    try support.constructFixture(std.testing.allocator, &sink, true, &support.FROZEN_PIPELINES);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkOpenEmbedded, .{sink.buffered()});
     const checksum_start = try support.checksumStart(sink.buffered());
     const marker = "<offset idRef=\"scan=none\">";
@@ -1238,7 +1238,7 @@ test "[integration] - [mzML index]: rebuilds without interpreting metadata numbe
 test "[integration] - [mzML index]: verifies emitted targets, checksum, and independent lookups" {
     var buffer: [32768]u8 = undefined;
     var sink = std.Io.Writer.fixed(&buffer);
-    try support.constructFixture(std.testing.allocator, &sink, true, std.meta.tags(mzml.arrays.Pipeline));
+    try support.constructFixture(std.testing.allocator, &sink, true, &support.FROZEN_PIPELINES);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkIndexed, .{sink.buffered()});
     const checksum_start = try support.checksumStart(sink.buffered());
     var digest: [20]u8 = undefined;
@@ -1566,13 +1566,13 @@ test "[integration] - [mzML record IDs]: keeps spectrum and chromatogram keys se
 test "[integration] - [mzML indexed writer]: preserves bytes and checksum through short sink writes" {
     var whole_bytes: [16384]u8 = undefined;
     var whole = std.Io.Writer.fixed(&whole_bytes);
-    try support.constructFixture(std.testing.allocator, &whole, true, std.meta.tags(mzml.arrays.Pipeline));
+    try support.constructFixture(std.testing.allocator, &whole, true, &support.FROZEN_PIPELINES);
     try support.expectWritten(std.mem.trimEnd(u8, @embedFile("data/writer_indexed.mzML"), "\n"), whole.buffered());
     for ([_]usize{ 1, 7, 63, 64, 65, 4096 }) |chunk| {
         var bytes: [16384]u8 = undefined;
         var out = std.Io.Writer.fixed(&bytes);
         var sink: ShortSink = .{ .out = &out, .chunk = chunk };
-        try support.constructFixture(std.testing.allocator, &sink.writer, true, std.meta.tags(mzml.arrays.Pipeline));
+        try support.constructFixture(std.testing.allocator, &sink.writer, true, &support.FROZEN_PIPELINES);
         try sink.writer.flush();
         try std.testing.expectEqualStrings(whole.buffered(), out.buffered());
         try checkIndexed(std.testing.allocator, out.buffered());

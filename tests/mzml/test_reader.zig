@@ -1866,7 +1866,7 @@ test "[integration] - [mzML decoded reading]: decodes zlib text across fragments
     const wire = try mzml.arrays.encodeWire(f64, &values, .{ .pipeline = .zlib }, .{
         .wire = &wire_buffer,
         .transformed = &transformed,
-    }, &compressor);
+    }, .{ .zlib = &compressor });
     var text_buffer: [8192]u8 = undefined;
     const text = try mzml.base64.encode(&text_buffer, wire);
     var fragments: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -3326,6 +3326,11 @@ test "[integration] - [mzML arrays]: classifies explicit encodings without guess
         .{ "MS:1002746", mzml.arrays.Pipeline.linear_zlib },
         .{ "MS:1002747", mzml.arrays.Pipeline.pic_zlib },
         .{ "MS:1002748", mzml.arrays.Pipeline.slof_zlib },
+        .{ "MS:1003780", mzml.arrays.Pipeline.zstd },
+        .{ "MS:1003781", mzml.arrays.Pipeline.shuffle_zstd },
+        .{ "MS:1003783", mzml.arrays.Pipeline.linear_zstd },
+        .{ "MS:1003784", mzml.arrays.Pipeline.pic_zstd },
+        .{ "MS:1003785", mzml.arrays.Pipeline.slof_zstd },
     };
     inline for (primitives) |primitive| {
         inline for (pipelines) |pipeline| {
@@ -3373,7 +3378,7 @@ test "[integration] - [mzML arrays]: classifies explicit encodings without guess
         .{ &[_]mzml.cv.Entry{ group, other_compression }, error.ConflictingCompression },
         .{ &[_]mzml.cv.Entry{ other_compression, group }, error.ConflictingCompression },
         .{ &[_]mzml.cv.Entry{.{ .group_ref = .{ .ref = "absent" } }}, error.MissingGroup },
-        .{ &[_]mzml.cv.Entry{.{ .cv = .{ .accession = .{ .raw = "MS:1003780" } } }}, error.UnsupportedEncoding },
+        .{ &[_]mzml.cv.Entry{.{ .cv = .{ .accession = .{ .raw = "MS:1003782" } } }}, error.UnsupportedEncoding },
     };
     inline for (cases) |case| {
         try std.testing.expectError(case[1], mzml.model.arrayEncoding(.{
