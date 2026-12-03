@@ -1107,7 +1107,9 @@ fn copyParamAttributes(
     return result;
 }
 
-fn parameterAttribute(name: *const xml.ExpandedName, selected: ParamKind) ?std.meta.FieldEnum(ParamAttributes) {
+// Inline: called for every attribute of every parameter, and as a call its optional result went
+// through the stack as two byte stores read back as one word, a store-forwarding stall on each.
+inline fn parameterAttribute(name: *const xml.ExpandedName, selected: ParamKind) ?std.meta.FieldEnum(ParamAttributes) {
     if (name.namespace_uri != null) return null;
     const field = inline for (PARAM_ATTRIBUTES) |entry| {
         if (std.mem.eql(u8, name.local, entry[0])) break entry[1];
