@@ -143,7 +143,7 @@ Items come in source order: `.list_start`, `.record`, `.xml`, `.list_end`, and `
 
 ## Raw XML events
 
-`Events` is for programs that interpret the document themselves, like a validator. It checks XML well-formedness and nothing about mzML, and returns start, end, and text events with their source byte offsets:
+`Events` is for programs that interpret the document themselves, like a validator. It checks the XML rules that reading depends on (tags that match, valid characters and references, namespaces) and nothing about mzML, and returns start, end, and text events with their source byte offsets. It is not a full well-formedness checker: two attributes with no space between them (`a="1"b="2"`) are read as two attributes. A validator that needs every rule checks the rest itself:
 
 ```zig
 fn countSpectra(allocator: std.mem.Allocator, input: *std.Io.Reader) !usize {
@@ -162,6 +162,7 @@ fn countSpectra(allocator: std.mem.Allocator, input: *std.Io.Reader) !usize {
 
 - `event.span` gives the start and end byte offsets in the source, also for UTF-16 input.
 - Text arrives in runs of at most 64 KiB, with references resolved; CDATA arrives as text.
+- `skip_whitespace_text` leaves out text events that hold only whitespace, such as indentation between tags; whitespace that a reference continues (`<a> &amp;</a>`) is kept as text.
 - `Events.kindOf(name)` and `model.encodingTerm(accession)` use the readers' own tables, so an event program agrees with the readers on what an element or term means.
 - `DecodedArrays.decodeArrayText` decodes an array from the text runs you collect, with the readers' rules.
 

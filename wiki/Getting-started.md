@@ -1,6 +1,6 @@
 # Getting started
 
-This page takes you from an empty project to a program that reads an mzML file. It assumes you know Zig; it does not assume you know mzML (that is [mzML in brief](mzML-in-brief)).
+An empty Zig project is one `zig fetch` and about twenty lines of Zig away from a program that reads an mzML file. You need to know Zig; mzML itself is explained in [mzML in brief](mzML-in-brief).
 
 ## Requirements
 
@@ -79,4 +79,5 @@ What happens here, in order:
 - Read only some arrays, copy files, or walk raw XML: [Reading](Reading).
 - Look up a spectrum by its ID: [Indexed access](Indexed-access).
 - Write mzML: [Writing](Writing).
+- Read or write MGF peak lists: [MGF](MGF).
 - The repository has [complete example programs](https://github.com/eneskemalergin/zmz/blob/main/examples/README.md) for streaming, selecting arrays, indexed lookup, writing, and rewriting, built and tested with the library.

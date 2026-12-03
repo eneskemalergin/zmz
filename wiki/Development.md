@@ -1,6 +1,6 @@
 # Development
 
-How the repository is laid out, how to build and test it, and the tools that come with it. If you want to contribute, [CONTRIBUTING.md](https://github.com/eneskemalergin/zmz/blob/main/CONTRIBUTING.md) says what a change needs; this page is the map.
+The repository builds with Zig alone: the library, its tests, the example programs, two checkers for real files, and a benchmark. If you want to contribute, [CONTRIBUTING.md](https://github.com/eneskemalergin/zmz/blob/main/CONTRIBUTING.md) says what a change needs; this page is the map.
 
 ## Build steps
 

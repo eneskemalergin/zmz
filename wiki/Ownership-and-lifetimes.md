@@ -10,6 +10,7 @@ Honestly, this is the part that bites. The rules are few and regular, though.
 - **A record** from `nextRecord`, `nextDecodedRecord`, or an item call lives until the next read call on that reader.
 - **Numbers in `DecodedArrays`** live until its next decoding read, `reset`, or `deinit`.
 - **An event** from `Events.next` lives until the next `next` call.
+- **An MGF block** from `mgf.Reader.next` lives until the next `next` call; the header lives until the reader's `deinit`, and so does the trailer once `next` has returned null. A block from `mgf.IndexedReader` owns its bytes until its own `deinit`.
 - **`owned.Record`, `owned.Header`, `owned.Item`** live until their own `deinit`.
 - **A record from an `IndexedReader` lookup** is an `owned.Record`: it lives until its `deinit`, whatever the index does next.
 - **`Entry.id`** from `entryAt` lives until the next `entryAt` call.
