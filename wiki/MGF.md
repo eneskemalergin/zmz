@@ -140,6 +140,6 @@ On one core, a 140 MB MGF file with 4.6 million peaks scans in 0.14 s, has every
 
 ## Not supported yet
 
-- gzip-compressed `.mgf.gz` files.
+- Opening `.mgf.gz` itself; wrap the input in a gzip decompressor, as [Reading](Reading#gzipped-files) shows for mzML.
 - Finding blocks by `SCANS`.
 - Mascot's search parameters (`CLE`, `MODS`, `TOL`) as typed values; they are text, read with `get`.

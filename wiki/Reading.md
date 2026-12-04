@@ -176,3 +176,36 @@ Each event's slices last until the next call. Keep what you need in a buffer you
 - DTDs and external entities are rejected.
 
 What the reader refuses, and why, is in [Errors and diagnostics](Errors-and-diagnostics) and [Limits and safety](Limits-and-safety).
+
+## Gzipped files
+
+zmz does not open `.mzML.gz` itself yet, but every stream reader takes any `std.Io.Reader`, so a gzip decompressor in front of the file is all it needs. [zipir](https://github.com/eneskemalergin/zipir), the package zmz already uses for zlib and Zstandard, has one. Add it next to zmz with `zig fetch --save https://github.com/eneskemalergin/zipir/releases/download/v0.5.0/zipir-0.5.0-source.tar.gz`, and pass it the same `kernel-backend` zmz uses (`dispatch` unless you set `-Dkernel-backend`), so the two share one zipir module; with different options, Zig refuses to build the same files as two modules:
+
+```zig
+const zipir = b.dependency("zipir", .{ .target = target, .optimize = optimize, .@"kernel-backend" = .dispatch });
+executable.root_module.addImport("zipir", zipir.module("zipir"));
+```
+
+Then put the decompressor between the file and the reader:
+
+```zig
+var input = file.reader(init.io, &buffer);
+const gzip = try init.gpa.create(zipir.gzip.Decompressor); // 175 KB of state
+defer init.gpa.destroy(gzip);
+gzip.init(&input.interface, .{});
+
+var reader = try mzml.StreamReader.init(init.gpa, &gzip.reader, .{});
+defer reader.deinit();
+while (try reader.nextRecord()) |record| {
+    std.debug.print("{s}\n", .{record.id});
+}
+// Read to the end, so the last member's CRC-32 and length are checked.
+_ = try gzip.reader.discardRemaining();
+```
+
+- A damaged file fails the read with `error.ReadFailed`, and `gzip.err` names the cause: `Truncated` for a cut file, `CrcMismatch` for damaged data, `TrailingData` for bytes after the last member.
+- Files made of several gzip members, as `cat a.gz b.gz` and some writers produce, read as one document. Zig's own `std.compress.flate` stops after the first member without an error, so zmz would see a document cut short.
+- For files you do not trust, set `.max_output_bytes` in the options of `gzip.init`: a few kilobytes of gzip can expand to gigabytes.
+- Byte offsets in events and diagnostics count uncompressed bytes. [Indexed access](Indexed-access) needs to seek in the file, so it cannot read gzip; decompress the file first.
+
+The same wrapping works for `Events` and for [MGF](MGF). Writing goes the other way, through `zipir.gzip.Compressor` in front of the output.
