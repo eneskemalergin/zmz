@@ -62,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
 - `next()` returns a block that stays valid until the next call. Memory holds one block and the header, whatever the size of the file.
 - `header()` returns the header, and `trailer()` returns the trailer once `next()` has returned null. Both have the same accessors as a block. A key that Matrix lets the header set for every block (`CHARGE`, `TOL`, `INSTRUMENT`) is read from the header; nothing is merged into the blocks.
 - `block.lines()` walks every line with its kind, text, line number, and byte offset; `get(key)`, `getAll(key)`, and `allParams()` give params from a small table kept while reading, without walking the peaks.
-- A block keeps its text, that table, and where its peaks are; there is no per-line storage, so memory is little more than the largest block.
+- A block keeps its text, that table, and where its peaks are; there is no per-line storage for peaks. The table costs 28 bytes a param line, so memory is the largest block plus 28 bytes for each of its params.
 
 ## Values on request
 

@@ -66,7 +66,7 @@ var reader = try mzml.StreamReader.init(allocator, &input.interface, .{
 var arrays = mzml.DecodedArrays.init(allocator, .{ .array_bytes = 1024 * 1024 * 1024 });
 ```
 
-The defaults are sized for real instrument files, with room to spare. When a legitimate file needs more, the [diagnostic](Errors-and-diagnostics) names the limit and how much was needed, so you know which one to raise and by how much.
+The defaults are sized for real instrument files, with room to spare. When a legitimate file needs more, the [diagnostic](Errors-and-diagnostics) names the limit and, for byte limits, how many bytes the request that crossed it needed: raise that limit past that number. Reading stops there, so the rest of the file may need more still.
 
 > [!TIP]
 > For a server that reads files from strangers, go the other way: lower `record_bytes`, `binary_text_bytes`, and `array_bytes` to what your workload actually needs. A limit is the cheapest defense there is.

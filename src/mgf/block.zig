@@ -3,7 +3,7 @@
 //! block from the index); the header and the trailer are blocks without `BEGIN IONS` and `END IONS`.
 //!
 //! A block keeps its bytes, a table of its params, and the byte range of its peak lines, so memory
-//! is its text and a few bytes a param; lines are found again when they are walked. Every accessor
+//! is its text and 28 bytes a param; lines are found again when they are walked. Every accessor
 //! parses the kept text when called. A value that does not parse is `error.InvalidValue` (or
 //! `error.Overflow` for a finite number too large), and the block saves a `Diagnostic` naming the
 //! line; the first one sticks.
@@ -520,6 +520,10 @@ fn rangeSeparator(item: []const u8) ?usize {
         if (std.ascii.isDigit(before) or before == '.') return at;
     }
     return null;
+}
+
+test "[unit] - [MGF block]: a param costs the 28 bytes the documents state" {
+    try std.testing.expectEqual(@as(usize, 28), @sizeOf(Param));
 }
 
 test "classifies lines" {

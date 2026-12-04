@@ -16,7 +16,7 @@ All you need is Zig 0.16.0. zipir, the only dependency, is fetched by hash on th
 
 Build options:
 
-- `-Dkernel-backend=portable` leaves out every CPU-specific code path; `dispatch`, the default, picks them at run time.
+- `-Dkernel-backend=portable` leaves out the code zmz picks for the CPU at run time (AVX2 Base64 and text scans, SHA-1 extensions, the x86-64-v3 zlib and Zstandard decoders); `dispatch`, the default, picks it. Instructions the build target already has, as with `-Dcpu=native`, are still used, and give the same results.
 - `-Dcpu=native` builds for your CPU instead of the baseline.
 
 ## Where things live
@@ -74,12 +74,12 @@ For each file it builds the index, reads every block and every value (precursors
 
 ## Continuous integration
 
-- **Pushes to `main` and pull requests:** format check and the full test suite in Debug on x86_64 and aarch64 Linux, plus a `CITATION.cff` check.
+- **Pushes to `main` and `release/**`, and pull requests:** format check and the full test suite in Debug on x86_64 and aarch64 Linux, plus a `CITATION.cff` check.
 - **Pull requests to `main`:** the release gate adds ReleaseFast on x86_64 Linux (with code chosen for the CPU at run time, without CPU-specific code, and built for x86-64-v3), ReleaseFast on aarch64 Linux, and Debug on aarch64 macOS.
 - **Weekly:** the vocabulary workflow checks for new PSI-MS and Unit Ontology releases and opens a pull request when there is one.
 - **Workflow changes:** actionlint and zizmor check the workflow files themselves.
 - **Changes to `wiki/` on `main`:** published to this wiki from `main`'s head, so the wiki always matches `main`.
-- **Version tags (`vX.Y.Z`):** nothing runs unless the tag matches the version in `build.zig.zon` and a dated `CHANGELOG.md` entry, sits on `main`, and `main`'s CI passed on that commit. Then the release gate runs again on the tagged commit, and the source archive is built from the package's `.paths` and used as a fresh dependency. Only when both pass is the release published, with the changelog entry as its notes, plus the archive, its SHA-256, and a build attestation. A release runs only from a tag push, or by hand with the tag as its ref.
+- **Version tags (`vX.Y.Z`):** a release is published only if the tag matches the version in `build.zig.zon` and a dated `CHANGELOG.md` entry, sits on `main`, and `main`'s CI passed on that commit. Then the release gate runs again on the tagged commit, and the source archive is built from the package's `.paths` and used as a fresh dependency. Only when both pass is the release published, with the changelog entry as its notes, plus the archive, its SHA-256, and a build attestation. A release runs only from a tag push, or by hand with the tag as its ref.
 
 ## Style
 

@@ -120,7 +120,7 @@ Six mzML libraries read the same real files through their own public APIs. Every
 | pymzML            | Python      |     23 MB/s |     151 MiB |      62/69 |
 | pyteomics         | Python      |     10 MB/s |     118 MiB |      67/69 |
 
-- Full decode is the median over files from 15 MB to 4 GB (673 MB for the Python libraries); peak memory is on a 673 MB file. On a 4 GB file, zmz peaks at 4.0 MiB. zmz was measured again after 0.2.0; the other libraries' numbers are from the earlier run on the same machine.
+- Full decode is the median over files from 15 MB to 4 GB (673 MB for the Python libraries); peak memory is on a 673 MB file. On a 4 GB file, zmz peaks at 4.0 MiB. All libraries were measured on the same machine; [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) gives the versions and how each was run.
 - Hard cases are damaged files (cut, stale or missing index) and unusual but valid mzML (encodings, CDATA, comments, number spellings).
 - [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) in the wiki has the method, machine, versions, per-file numbers, and what each library got wrong.
 
@@ -152,7 +152,7 @@ The tools with a lock are not public yet. [Built with zmz](https://github.com/en
 
 ## Status and limits
 
-zmz is in early development. Until 1.0 the API can change between versions. CI runs the tests on x86_64 and aarch64 Linux and on aarch64 macOS; big-endian targets are refused at build time.
+zmz is in early development. Until 1.0 the API can change between versions. The tests run on x86_64 and aarch64 Linux on every push, and on aarch64 macOS before each release; big-endian targets are refused at build time.
 
 Not supported yet:
 
@@ -173,7 +173,7 @@ zmz checks what it needs to read and write correctly. Validating a file against 
 - `zig build check-mgf -- FILE.mgf ...`: reads every value of real MGF files, checks the copy is byte for byte and the index agrees, then prints totals and the first malformed value.
 - `zig build vocabulary -- ...` and `zig build libm-data -- ...`: maintain the generated vocabulary and SLOF tables.
 
-CPU-specific code (AVX2 Base64 and XML text scanning, SHA-1 extensions, x86-64-v3 zlib and Zstandard decoders) is chosen at run time; `-Dkernel-backend=portable` leaves it out. Builds target the baseline CPU unless you pass `-Dcpu=native`.
+CPU-specific code (AVX2 Base64 and XML text scanning, SHA-1 extensions, x86-64-v3 zlib and Zstandard decoders) is chosen at run time; `-Dkernel-backend=portable` leaves it out. Builds target the baseline CPU unless you pass `-Dcpu=native`, which also lets the compiler use your CPU's instructions everywhere, the portable backend included; results are the same either way.
 
 ## Contributing
 
