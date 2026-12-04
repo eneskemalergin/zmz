@@ -3180,6 +3180,28 @@ test "[edge] - [mzML reader]: reserves no more than 2 MiB or the record's room f
     try std.testing.expect(peaks[1][1] <= peaks[0][1] + 64 * 1024 * 3 / 2 + 4096);
 }
 
+test "[edge] - [mzML reader]: arrays that declare more text than they hold reserve no more than the record's room in all" {
+    // Forty arrays each declaring 2 MiB of text and holding twelve characters: each would reserve
+    // 2 MiB if the reservations left unused were not counted against the record's room.
+    var arrays: std.ArrayList(u8) = .empty;
+    defer arrays.deinit(std.testing.allocator);
+    for (0..40) |_| try arrays.appendSlice(std.testing.allocator, "<binaryDataArray encodedLength='2097152'>" ++
+        "<cvParam cvRef='MS' accession='MS:1000523' name='64-bit float'/>" ++
+        "<cvParam cvRef='MS' accession='MS:1000576' name='no compression'/><binary>AAAAAAAAAAA=</binary></binaryDataArray>");
+    const source = try std.fmt.allocPrint(std.testing.allocator, support.HEADER ++
+        "<spectrumList count='1' defaultDataProcessingRef='dp'><spectrum id='x' index='0' defaultArrayLength='1'>" ++
+        "<binaryDataArrayList count='40'>{s}</binaryDataArrayList></spectrum></spectrumList></run></mzML>", .{arrays.items});
+    defer std.testing.allocator.free(source);
+    const record_bytes = 4 * 1024 * 1024;
+    var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+    // The verdict counts stored bytes, so the record still reads.
+    try support.readAll(tracker.allocator(), source, .{ .limits = .{ .record_bytes = record_bytes } });
+    // Reservations stay within the record's room; the arena's chunks, each half again the larger
+    // of the previous chunk and the request, hold at most about twice that, plus the reader's own
+    // state. Without the count the forty reservations take 80 MiB.
+    try std.testing.expect(tracker.peak <= record_bytes * 2 + 1024 * 1024);
+}
+
 test "[integration] - [mzML reader]: keeps declared and observed counts separate" {
     for ([_][]const u8{ "count='0'", "count='2'" }, [_]usize{ 0, 2 }) |replacement, declared| {
         const document = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "count='1'", replacement);

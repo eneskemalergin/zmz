@@ -29,6 +29,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 
 ### Fixed
 
+- **Reading:** retained array text is still reserved from its declared `encodedLength` (up to 2 MiB an array), but what a record leaves unused of those reservations now counts against the room its later arrays may reserve, so arrays that declare far more text than they hold cannot make one record reserve past `record_bytes`. Which records pass the limit does not change.
 - **Zstandard arrays:** the buffer that gathers a payload, and the scratch for Numpress, grow no further than `array_bytes`; list growth could reserve half again a payload near the limit.
 - **Vocabulary history:** a term a release adds already obsolete is recorded as obsolete since that release, so `Term.obsoleteSince` answers for it. In the bundled PSI-MS this is `PEFF:0000014`, now obsolete since 4.0.19; terms obsolete before the first recorded release still return null.
 - **MGF:** `Writer.copy` leaves out the byte-order mark of a part that began its input when something was written before it, such as a filter's own header. Copied after other output, the mark sat mid-file, where readers take it as text, and the copied block no longer read back.

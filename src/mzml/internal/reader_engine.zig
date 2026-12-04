@@ -726,7 +726,8 @@ fn releaseScratch(self: *Engine) void {
 
 // The most retained binary text reserved from its declared encodedLength before the first
 // fragment arrives; longer text grows as it is appended. It covers the largest arrays of common
-// instrument files, while a declaration that lies cannot make a record reserve more.
+// instrument files, while a declaration that lies cannot make an array reserve more, and the
+// unused part of each reservation counts against the room later arrays of the record may reserve.
 const RESERVE_BYTES = 2 * 1024 * 1024;
 
 // An element's text events, one logical fragment per next(). DecodedArrays pulls binary text
@@ -820,7 +821,7 @@ fn parseNodeFor(
             // Reserved once, from a declaration that is never trusted for more than RESERVE_BYTES.
             if (retain_text) if (hint) |declared| try source.text.ensureTotalCapacityPrecise(
                 storage.arena.allocator(),
-                @min(declared, self.options.limits.binary_text_bytes, storage.limit -| storage.used, RESERVE_BYTES),
+                @min(declared, self.options.limits.binary_text_bytes, storage.limit -| storage.used -| storage.unused, RESERVE_BYTES),
             );
         }
         if (kind_value == .binary and self.decode_binary) {
@@ -831,6 +832,7 @@ fn parseNodeFor(
         self.cursor.text_pieces = false;
         if (source.retain) {
             storage.used += source.text.items.len;
+            storage.unused +|= source.text.capacity - source.text.items.len;
             node.text = source.text.items;
         }
     } else {
@@ -1338,6 +1340,10 @@ const Storage = struct {
     needed: ?usize = null,
     // Counts resets, so a slice cached from this storage is not reused after one.
     resets: usize = 0,
+    // Capacity reserved for retained binary text and left unused, which later reservations leave
+    // room for, so the record's reservations stay within its limit. Not part of `used`: the
+    // limit's verdict counts stored bytes.
+    unused: usize = 0,
 
     fn init(allocator: std.mem.Allocator, limit: usize) Storage {
         return .{ .arena = .init(allocator), .limit = limit };
@@ -1350,6 +1356,7 @@ const Storage = struct {
         self.arrays = 0;
         self.exceeded = false;
         self.needed = null;
+        self.unused = 0;
         self.resets +%= 1;
     }
 
