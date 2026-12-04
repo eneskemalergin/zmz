@@ -144,6 +144,9 @@ test "[unit] - [CV vocabulary]: bundled resources carry subsets and release hist
     try std.testing.expectEqual(null, ms.lookup("MS:1000514").?.term.firstRelease());
     try std.testing.expectEqualStrings("3.84.0", ms.lookup("MS:1002631").?.term.firstRelease().?);
     try std.testing.expectEqualStrings("3.89.0", ms.lookup("MS:1002455").?.term.obsoleteSince().?);
+    // Added in 4.0.19 already obsolete: obsolete since the release that added it.
+    try std.testing.expectEqualStrings("4.0.19", ms.lookup("PEFF:0000014").?.term.obsoleteSince().?);
+    try std.testing.expectEqualStrings("4.0.19", ms.lookup("PEFF:0000014").?.term.firstRelease().?);
     var former = ms.lookup("MS:1000189").?.term.formerNames();
     try std.testing.expectEqualStrings("Q-Tof ultima", former.next().?.name);
     var fields = ms.lookup("MS:1000514").?.term.fields();

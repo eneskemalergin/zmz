@@ -304,7 +304,9 @@ pub const Term = struct {
         return release(recorded, recorded.first[self.index]);
     }
 
-    /// The first recorded release the term was obsolete in, or null.
+    /// The first recorded release the term was obsolete in, including the release that added
+    /// it already obsolete; null when its history is not recorded, when no recorded release had
+    /// it obsolete, or when it was obsolete before the first recorded release.
     pub fn obsoleteSince(self: Term) ?[]const u8 {
         const recorded = self.resource.historyTables() orelse return null;
         return release(recorded, recorded.obsolete_since[self.index]);

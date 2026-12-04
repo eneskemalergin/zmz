@@ -752,7 +752,8 @@ const History = struct {
     }
 
     // Records one more release: new terms, newly obsolete terms, and renames since `old`, the
-    // release at index `old_release`.
+    // release at index `old_release`. A term this release adds already obsolete became obsolete
+    // here; one obsolete in the first recorded release has no known start and stays unrecorded.
     fn record(allocator: std.mem.Allocator, resource: *Resource, old: ?*const Release, old_release: u16, new: *const Release) !u16 {
         for (resource.releases.items) |known| if (std.mem.eql(u8, known, new.version)) return error.ReleaseAlreadyRecorded;
         if (resource.releases.items.len == std.math.maxInt(u16) - 1) return error.InvalidHistory;
@@ -763,6 +764,7 @@ const History = struct {
             const was = previous.terms.get(key) orelse {
                 const id = try allocator.dupe(u8, key);
                 if (!resource.first.contains(id)) try resource.first.put(allocator, id, index);
+                if (term.obsolete and !resource.obsolete_since.contains(id)) try resource.obsolete_since.put(allocator, id, index);
                 continue;
             };
             const id = try allocator.dupe(u8, key);
@@ -1100,15 +1102,16 @@ test "[unit] - [vocabulary generation]: emits repeatable tables that parse back 
     try std.testing.expectError(error.HistoryNotCurrent, generate(allocator, &first.writer, &.{resource}, &stale));
 }
 
-test "[unit] - [vocabulary history]: records new, newly obsolete, and renamed terms by release" {
+test "[unit] - [vocabulary history]: records new, newly obsolete, added obsolete, and renamed terms by release" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const header = "format-version: 1.2\nontology: example\n";
     const releases = [_][]const u8{
-        header ++ "data-version: 1\n[Term]\nid: X:1\nname: one\n",
-        header ++ "data-version: 2\n[Term]\nid: X:1\nname: uno\n[Term]\nid: X:2\nname: two\n",
-        header ++ "data-version: 3\n[Term]\nid: X:1\nname: uno\nis_obsolete: true\n[Term]\nid: X:2\nname: two\n",
+        header ++ "data-version: 1\n[Term]\nid: X:0\nname: zero\nis_obsolete: true\n[Term]\nid: X:1\nname: one\n",
+        header ++ "data-version: 2\n[Term]\nid: X:0\nname: zero\nis_obsolete: true\n[Term]\nid: X:1\nname: uno\n[Term]\nid: X:2\nname: two\n",
+        header ++ "data-version: 3\n[Term]\nid: X:0\nname: zero\nis_obsolete: true\n[Term]\nid: X:1\nname: uno\nis_obsolete: true\n" ++
+            "[Term]\nid: X:2\nname: two\n[Term]\nid: X:3\nname: three\nis_obsolete: true\n",
     };
     var history: History = .{};
     try history.resources.append(allocator, .{ .key = "example" });
@@ -1123,6 +1126,11 @@ test "[unit] - [vocabulary history]: records new, newly obsolete, and renamed te
     try std.testing.expectEqual(@as(?u16, 1), recorded.first.get("X:2"));
     try std.testing.expectEqual(@as(?u16, null), recorded.first.get("X:1"));
     try std.testing.expectEqual(@as(?u16, 2), recorded.obsolete_since.get("X:1"));
+    // Added already obsolete: obsolete since the release that added it.
+    try std.testing.expectEqual(@as(?u16, 2), recorded.first.get("X:3"));
+    try std.testing.expectEqual(@as(?u16, 2), recorded.obsolete_since.get("X:3"));
+    // Obsolete before the first recorded release: no known start.
+    try std.testing.expectEqual(@as(?u16, null), recorded.obsolete_since.get("X:0"));
     try std.testing.expectEqualStrings("one", recorded.former.get("X:1").?.items[0].name);
     try std.testing.expectEqual(@as(u16, 0), recorded.former.get("X:1").?.items[0].last);
     const round_trip = try History.parse(allocator, try history.render(allocator));
