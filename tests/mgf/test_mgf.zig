@@ -669,6 +669,31 @@ test "[integration] - [MGF writing]: copies parts without a final line break and
     try std.testing.expectEqual(@as(usize, 3), count);
 }
 
+test "[regression] - [MGF writing]: a byte-order mark copied after other output is dropped, and kept text elsewhere" {
+    // A filter that writes its own header and then copies the kept blocks of a file starting with
+    // a byte-order mark: the mark is not text at the input's start, and would be text here.
+    const source = "\xEF\xBB\xBFBEGIN IONS\nTITLE=a\n100 1\nEND IONS\n\xEF\xBB\xBFX=1\nBEGIN IONS\nTITLE=b\nEND IONS\n";
+    var input = std.Io.Reader.fixed(source);
+    var reader = try mgf.Reader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var writer = mgf.Writer.init(&output.writer);
+    try writer.param("COM", "filtered");
+    while (try reader.next()) |block| try writer.copy(block);
+    try writer.finish();
+    // The second block's leading line starts with the same bytes in the middle of the file, where
+    // they are text, so they are copied as they were.
+    try std.testing.expectEqualStrings("COM=filtered\nBEGIN IONS\nTITLE=a\n100 1\nEND IONS\n\xEF\xBB\xBFX=1\nBEGIN IONS\nTITLE=b\nEND IONS\n", output.written());
+    var again = std.Io.Reader.fixed(output.written());
+    var copy = try mgf.Reader.init(std.testing.allocator, &again, .{});
+    defer copy.deinit();
+    const titles = [_][]const u8{ "a", "b" };
+    var count: usize = 0;
+    while (try copy.next()) |block| : (count += 1) try std.testing.expectEqualStrings(titles[count], block.title().?);
+    try std.testing.expectEqual(titles.len, count);
+}
+
 test "[edge] - [MGF reading]: lines outside blocks are never peaks, even when they start with a number" {
     var input: std.Io.Reader = undefined;
     var reader: mgf.Reader = undefined;

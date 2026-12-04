@@ -25,6 +25,8 @@ sink: *std.Io.Writer,
 state: State = .header,
 /// Whether the last bytes written end without a line break, as a copied part may.
 open_line: bool = false,
+/// Whether anything has been written: a byte-order mark is text anywhere but at the start.
+written: bool = false,
 failure: ?Diagnostic = null,
 
 pub fn init(sink: *std.Io.Writer) Writer {
@@ -203,17 +205,20 @@ pub fn peaks(self: *Writer, mz: []const f64, intensity: []const f64, charge: ?[]
 /// Writes a block, header, or trailer a reader kept, unchanged; only outside a block. A part whose
 /// last line has no line break gets one before anything is written after it. A part without
 /// `BEGIN IONS` copied after a block is read back as the next block's leading lines or the
-/// trailer, as the reader reads lines between blocks.
+/// trailer, as the reader reads lines between blocks. A part that began its input keeps the input's
+/// byte-order mark only when nothing was written before it, since anywhere else it would be text.
 pub fn copy(self: *Writer, block: *const Block) Error!void {
     switch (self.state) {
         .header, .between => {},
         .failed => return error.FailedState,
         else => return self.fail(error.InvalidState),
     }
-    if (block.bytes.len == 0) return;
+    var bytes = block.bytes;
+    if (self.written and block.offset == 0 and std.mem.startsWith(u8, bytes, Block.BOM)) bytes = bytes[Block.BOM.len..];
+    if (bytes.len == 0) return;
     try self.startLine();
-    try self.write(block.bytes);
-    const last = block.bytes[block.bytes.len - 1];
+    try self.write(bytes);
+    const last = bytes[bytes.len - 1];
     self.open_line = last != '\n' and last != '\r';
     if (block.ions) self.state = .between;
 }
@@ -284,6 +289,7 @@ fn startLine(self: *Writer) Error!void {
 
 fn write(self: *Writer, bytes: []const u8) Error!void {
     self.sink.writeAll(bytes) catch return self.fail(error.WriteFailed);
+    self.written = true;
 }
 
 fn fail(self: *Writer, err: anytype) @TypeOf(err) {

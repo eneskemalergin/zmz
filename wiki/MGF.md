@@ -105,7 +105,7 @@ try writer.finish();
 - `retentionTimes(ranges)` and `scans(ranges)` write lists of values and ranges.
 - A key or value that a reader would read differently is `error.InvalidValue`: one holding a line break, a key holding `=`, either with spaces at its ends, and a key starting with a digit, a sign, a point, or a comment mark, which would read back as a peak or a comment.
 - A refused call writes nothing, and the writer goes on; only a failure of the sink itself stops it.
-- `copy(block)` writes a block, the header, or the trailer exactly as the reader kept it, so a filter that drops or reorders blocks changes nothing else. A copied part without a final line break gets one before anything follows it.
+- `copy(block)` writes a block, the header, or the trailer exactly as the reader kept it, so a filter that drops or reorders blocks changes nothing else. A copied part without a final line break gets one before anything follows it, and a byte-order mark that began the input is left out when the part is not the first thing written, since anywhere else it would read as text.
 
 ## Finding blocks
 

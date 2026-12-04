@@ -26,6 +26,10 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 - Dictionary-encoded Zstandard (`MS:1003782`) is still refused with `UnsupportedEncoding`: writers disagree on its index width.
 - **Speed:** reading records allocates from a single-threaded arena, without the atomic operations `std.heap.ArenaAllocator` performs on every allocation, and parameter attributes are matched without a call per attribute. Start tags compare attribute names by length and first byte before their bytes when checking for duplicates, element names find their kind in a table built at compile time, and the writer copies short names and values without calling `memcpy`. `owned.Record`, `owned.Header`, and `owned.Item` keep their copies in that arena, so their `arena` field has its type; `deinit` releases it as before.
 
+### Fixed
+
+- **MGF:** `Writer.copy` leaves out the byte-order mark of a part that began its input when something was written before it, such as a filter's own header. Copied after other output, the mark sat mid-file, where readers take it as text, and the copied block no longer read back.
+
 ## [0.2.0] - 2026-12-02
 
 A feature release: MGF peak lists in a new `zmz.mgf` namespace, faster mzML reading and lower memory, control over reading and writing that apps asked for, and fixes across the library, one of them a lookup defect present since 0.1.0. The API changes listed below can break code; each says what to change.
