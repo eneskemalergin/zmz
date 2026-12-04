@@ -4,6 +4,7 @@
 //! `StreamReader`; everything else here serves the readers only.
 
 const std = @import("std");
+const Arena = @import("arena.zig");
 const cv = @import("../../cv/source.zig");
 const encoding = @import("../../binary/encoding.zig");
 const xml = @import("../../xml/mzml_adapter.zig");
@@ -663,7 +664,7 @@ const FragmentTarget = struct { kind: model.Kind, id: []const u8 };
 
 // Parsed indexed-wrapper children. Release its arena once.
 const ParsedFooter = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: Arena,
     nodes: [2]model.Node,
 };
 
@@ -1327,7 +1328,7 @@ const FragmentBuffer = struct {
 };
 
 const Storage = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: Arena,
     limit: usize,
     used: usize = 0,
     nodes: usize = 0,
@@ -1343,7 +1344,7 @@ const Storage = struct {
     }
 
     fn reset(self: *Storage) void {
-        _ = self.arena.reset(.{ .retain_with_limit = RETAINED_BYTES });
+        self.arena.reset(RETAINED_BYTES);
         self.used = 0;
         self.nodes = 0;
         self.arrays = 0;

@@ -5,6 +5,7 @@
 //! for group resolution. Failed copies release their allocated storage.
 
 const std = @import("std");
+const Arena = @import("internal/arena.zig");
 const model = @import("model.zig");
 const schema = @import("schema.zig");
 const copy = @import("internal/owned_copy.zig");
@@ -28,12 +29,13 @@ pub const Header = Owned(model.Header, copy.Copier.header);
 
 fn Owned(comptime T: type, comptime copyValue: fn (*copy.Copier, T) Error!T) type {
     return struct {
-        arena: std.heap.ArenaAllocator,
+        /// The copied slices' storage: a single-threaded arena, released by deinit.
+        arena: Arena,
         value: T,
 
         /// Deep-copies every source slice; the caller releases the result with deinit.
         pub fn init(allocator: std.mem.Allocator, source: T, limits: Limits) Error!@This() {
-            var arena: std.heap.ArenaAllocator = .init(allocator);
+            var arena: Arena = .init(allocator);
             errdefer arena.deinit();
             var copier: copy.Copier = .{ .allocator = arena.allocator(), .remaining = limits.bytes };
             const value = try copyValue(&copier, source);
