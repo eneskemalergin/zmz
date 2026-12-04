@@ -59,7 +59,7 @@ The tests use small fixtures on purpose. Real instrument files are where the sur
 zig build check-mzml -Doptimize=ReleaseFast -- run1.mzML run2.mzML
 ```
 
-For each file it rebuilds the index, streams every record, reads its metadata, decodes its arrays, and compares the first, middle, and last records with their indexed lookups, then prints the totals. A malformed selected-ion or isolation-window field is counted and the check moves on; any other failure stops that file with its diagnostic and exits with status 1.
+For each file it rebuilds the index from the records. When the file carries an index of its own, it also opens that one as `IndexedReader` does by default and checks that both list the same records in the same order, with stored offsets at each opening tag or only whitespace before it. Then it streams every record, reads its metadata, decodes its arrays, compares the first, middle, and last records with their indexed lookups, and prints the totals. The first line ends with `embedded_index=matches`, `none` for a file without an index, or `refused` with the reason on standard error for an index the library will not open, such as one whose offsets went stale when the file was changed after it was indexed; the records are still checked through the rebuilt index. An index the library opens but that disagrees with the records stops the file. A malformed selected-ion or isolation-window field is counted and the check moves on; any other failure stops that file with its diagnostic and exits with status 1.
 
 `check-mgf` does the same for MGF:
 

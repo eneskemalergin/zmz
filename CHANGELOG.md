@@ -15,6 +15,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
   - `zmz.zstd` (also `zmz.mzml.zstd`) holds the codec: `decompress`, `Decoder`, `Compressor`, and `compressBound`. `arrays.Encoder` allocates its Zstandard compressor, about 4.8 MiB, on the first Zstandard array.
   - A value stream can use `.zstd` on file output, as it can zlib.
 - `zig build bench` encodes with Zstandard and with the shuffle (`encode_zstd`, `encode_shuffle`).
+- `check-mzml` also opens a file's embedded index the way `IndexedReader` does by default, checks it entry by entry against the index rebuilt from the records, and compares the first, middle, and last records looked up through both; its first line ends with `embedded_index=matches`, `none`, or `refused` (with the reason on standard error; the records are still checked). An accepted index that disagrees with the records stops the file.
 
 ### Changed
 
