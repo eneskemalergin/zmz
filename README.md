@@ -100,7 +100,7 @@ In this repository:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmark-summary-dark.svg">
-    <img src="assets/benchmark-summary-light.svg" alt="zmz and five other mzML readers on the same real files: zmz decodes 221 MB/s, peaks at 2.8 MiB on a 673 MB file, and handles 69 of 69 damaged or unusual files" width="100%">
+    <img src="assets/benchmark-summary-light.svg" alt="zmz and five other mzML readers on the same real files: zmz decodes 272 MB/s, peaks at 3.0 MiB on a 673 MB file, and handles 69 of 69 damaged or unusual files" width="100%">
   </picture>
 </p>
 
@@ -108,14 +108,14 @@ Six mzML libraries read the same real files through their own public APIs. Every
 
 | Library           | Language    | Full decode | Peak memory | Hard cases |
 | ----------------- | ----------- | ----------: | ----------: | ---------: |
-| **zmz**           | Zig         |    221 MB/s |     2.8 MiB |      69/69 |
+| **zmz**           | Zig         |    272 MB/s |     3.0 MiB |      69/69 |
 | mzdata            | Rust        |    130 MB/s |      29 MiB |      36/69 |
 | OpenMS (pyopenms) | C++, Python |     50 MB/s |     597 MiB |      64/69 |
 | mzmlpy            | Python      |     28 MB/s |     116 MiB |      65/69 |
 | pymzML            | Python      |     23 MB/s |     151 MiB |      62/69 |
 | pyteomics         | Python      |     10 MB/s |     118 MiB |      67/69 |
 
-- Full decode is the median over files from 15 MB to 4 GB (673 MB for the Python libraries); peak memory is on a 673 MB file. On a 4 GB file, zmz peaks at 3.8 MiB.
+- Full decode is the median over files from 15 MB to 4 GB (673 MB for the Python libraries); peak memory is on a 673 MB file. On a 4 GB file, zmz peaks at 4.0 MiB. zmz was measured again after 0.2.0; the other libraries' numbers are from the earlier run on the same machine.
 - Hard cases are damaged files (cut, stale or missing index) and unusual but valid mzML (encodings, CDATA, comments, number spellings).
 - [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) in the wiki has the method, machine, versions, per-file numbers, and what each library got wrong.
 
