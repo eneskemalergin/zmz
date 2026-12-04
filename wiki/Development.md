@@ -75,7 +75,7 @@ For each file it builds the index, reads every block and every value (precursors
 ## Continuous integration
 
 - **Pushes to `main` and pull requests:** format check and the full test suite in Debug on x86_64 and aarch64 Linux, plus a `CITATION.cff` check.
-- **Pull requests to `main`:** the release gate adds ReleaseFast on x86_64 Linux (once with CPU-specific code and once without), ReleaseFast on aarch64 Linux, and Debug on aarch64 macOS.
+- **Pull requests to `main`:** the release gate adds ReleaseFast on x86_64 Linux (with code chosen for the CPU at run time, without CPU-specific code, and built for x86-64-v3), ReleaseFast on aarch64 Linux, and Debug on aarch64 macOS.
 - **Weekly:** the vocabulary workflow checks for new PSI-MS and Unit Ontology releases and opens a pull request when there is one.
 - **Workflow changes:** actionlint and zizmor check the workflow files themselves.
 - **Changes to `wiki/` on `main`:** published to this wiki from `main`'s head, so the wiki always matches `main`.
