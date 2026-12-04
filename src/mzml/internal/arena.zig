@@ -105,9 +105,10 @@ fn allocInNewChunk(self: *Arena, len: usize, alignment: Alignment) ?[*]u8 {
     // Half again the larger of the previous chunk and the request: geometric growth for small
     // requests, and a large reservation costs half again itself, not the arena's history.
     const wanted = @max(previous, needed) +| 16;
-    // Half again, rounded up, must not overflow: such a request cannot be met anyway.
+    // Half again must not overflow: up to this bound it is at most maxInt, and a request past it
+    // cannot be met anyway.
     if (wanted > std.math.maxInt(usize) / 3 * 2) return null;
-    const size = @max(FIRST_CHUNK, std.mem.alignForward(usize, wanted +| wanted / 2, 2));
+    const size = @max(FIRST_CHUNK, wanted + wanted / 2);
     const memory = self.child.alignedAlloc(u8, .@"16", size) catch return null;
     const chunk: *Chunk = @ptrCast(memory.ptr);
     chunk.* = .{ .next = self.chunks, .size = size };
@@ -246,6 +247,10 @@ test "[failure] - [reader arena]: a request too large to size a chunk for fails 
     _ = try a.alloc(u8, 10);
     try std.testing.expectEqual(@as(?[*]u8, null), a.rawAlloc(12_500_000_000_000_000_000, .@"16", @returnAddress()));
     try std.testing.expectEqual(@as(?[*]u8, null), a.rawAlloc(std.math.maxInt(usize) - 8, .@"16", @returnAddress()));
+    // Around the largest request the bound admits: the header, the alignment, and the 16 bytes
+    // the new chunk adds bring the request to the bound itself.
+    const bound = std.math.maxInt(usize) / 3 * 2 - 48;
+    for (bound - 4..bound + 5) |len| try std.testing.expectEqual(@as(?[*]u8, null), a.rawAlloc(len, .@"16", @returnAddress()));
     // The arena still works.
     try std.testing.expectEqual(@as(usize, 5), (try a.alloc(u8, 5)).len);
 }
