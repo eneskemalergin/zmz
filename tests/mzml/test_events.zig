@@ -583,6 +583,29 @@ test "[unit] - [mzML events]: name modeled elements in both mzML namespaces only
     try std.testing.expectEqual(expected.len, position);
 }
 
+test "[unit] - [mzML events]: name every modeled element and no near miss" {
+    const uri = "http://psi.hupo.org/ms/mzml";
+    for (std.meta.tags(mzml.model.Kind)) |kind| {
+        const name = kind.xmlName();
+        try std.testing.expectEqual(kind, mzml.Events.kindOf(.{ .raw = name, .expanded = .{ .prefix = null, .local = name, .namespace_uri = uri } }));
+        // The same length, first, middle, and last bytes with one other byte changed, a byte
+        // more, and a byte less name no element.
+        var buffer: [64]u8 = undefined;
+        const near = [_][]const u8{
+            std.fmt.bufPrint(&buffer, "{s}x", .{name}) catch unreachable,
+            name[0 .. name.len - 1],
+        };
+        for (near) |local| try std.testing.expectEqual(null, mzml.Events.kindOf(.{ .raw = local, .expanded = .{ .prefix = null, .local = local, .namespace_uri = uri } }));
+        if (name.len > 3) {
+            var changed = buffer[0..name.len];
+            @memcpy(changed, name);
+            changed[1] = if (changed[1] == 'Q') 'Z' else 'Q';
+            if (name.len / 2 != 1) try std.testing.expectEqual(null, mzml.Events.kindOf(.{ .raw = changed, .expanded = .{ .prefix = null, .local = changed, .namespace_uri = uri } }));
+        }
+    }
+    try std.testing.expectEqual(null, mzml.Events.kindOf(.{ .raw = "", .expanded = .{ .prefix = null, .local = "", .namespace_uri = uri } }));
+}
+
 test "[property] - [mzML encoding terms]: classify encoding terms with the readers' table" {
     try std.testing.expectEqual(mzml.model.EncodingTerm{ .primitive = .float64 }, mzml.model.encodingTerm("MS:1000523").?);
     try std.testing.expectEqual(mzml.model.EncodingTerm{ .compression = .slof_zlib }, mzml.model.encodingTerm("MS:1002748").?);

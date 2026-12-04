@@ -840,10 +840,13 @@ pub const Cursor = struct {
         return result;
     }
 
+    // Names of one tag nearly always differ in length or first byte (mzML's `cvRef` and `value`,
+    // `accession` and `unitCvRef`), so those two are compared before the bytes.
     fn hasAttribute(self: *const Cursor, bytes: []const u8, name: NameRange) bool {
         const raw = bytes[name.start..][0..name.len];
         for (self.attribute_ranges.items) |previous| {
-            if (std.mem.eql(u8, bytes[previous.name.start..][0..previous.name.len], raw)) return true;
+            if (previous.name.len != raw.len or bytes[previous.name.start] != raw[0]) continue;
+            if (std.mem.eql(u8, bytes[previous.name.start..][0..raw.len], raw)) return true;
         }
         return false;
     }
@@ -1739,6 +1742,28 @@ noinline fn textRunAvx2(bytes: []const u8) usize {
     return if (mask == 0xffff_ffff) offset else offset + @ctz(~mask);
 }
 
+// Copies with at most two overlapping loads and stores of one width instead of a call: names and
+// values are mostly under 16 bytes, where calling memcpy costs more than the copy.
+inline fn copyShort(destination: [*]u8, source: []const u8) void {
+    const n = source.len;
+    if (n > 16) return @memcpy(destination[0..n], source);
+    if (n >= 8) {
+        const head = std.mem.readInt(u64, source[0..8], .little);
+        const tail = std.mem.readInt(u64, source[n - 8 ..][0..8], .little);
+        std.mem.writeInt(u64, destination[0..8], head, .little);
+        std.mem.writeInt(u64, destination[n - 8 ..][0..8], tail, .little);
+    } else if (n >= 4) {
+        const head = std.mem.readInt(u32, source[0..4], .little);
+        const tail = std.mem.readInt(u32, source[n - 4 ..][0..4], .little);
+        std.mem.writeInt(u32, destination[0..4], head, .little);
+        std.mem.writeInt(u32, destination[n - 4 ..][0..4], tail, .little);
+    } else if (n != 0) {
+        destination[0] = source[0];
+        destination[n / 2] = source[n / 2];
+        destination[n - 1] = source[n - 1];
+    }
+}
+
 fn ordinaryAttributeRun(bytes: []const u8, quote: u8) usize {
     return ordinaryRun(16, bytes, .{ quote, '&', '<' });
 }
@@ -2454,7 +2479,7 @@ pub const Writer = struct {
         const next = std.math.add(u64, self.logical_offset, total) catch return self.fail(error.LimitExceeded);
         var position: usize = 0;
         inline for (parts) |part| {
-            @memcpy(available[position..][0..part.len], part);
+            if (@TypeOf(part) == []const u8) copyShort(available[position..].ptr, part) else @memcpy(available[position..][0..part.len], part);
             position += part.len;
         }
         self.sink.advance(total);

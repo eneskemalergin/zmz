@@ -24,7 +24,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
   - `model.encodingTerm` returns `.compression` for the five Zstandard terms, which it returned as `.unsupported`. Code that treats every `.compression` pipeline it does not name as uncompressed must handle `hasZstd()`.
 - `Pipeline.hasZstd`, `isShuffled`, and `compression` describe a pipeline's steps; `Encoder.zstdCompressor` and `compressorFor` return its compressors.
 - Dictionary-encoded Zstandard (`MS:1003782`) is still refused with `UnsupportedEncoding`: writers disagree on its index width.
-- **Speed:** reading records allocates from a single-threaded arena, without the atomic operations `std.heap.ArenaAllocator` performs on every allocation, and parameter attributes are matched without a call per attribute. `owned.Record`, `owned.Header`, and `owned.Item` keep their copies in that arena, so their `arena` field has its type; `deinit` releases it as before.
+- **Speed:** reading records allocates from a single-threaded arena, without the atomic operations `std.heap.ArenaAllocator` performs on every allocation, and parameter attributes are matched without a call per attribute. Start tags compare attribute names by length and first byte before their bytes when checking for duplicates, element names find their kind in a table built at compile time, and the writer copies short names and values without calling `memcpy`. `owned.Record`, `owned.Header`, and `owned.Item` keep their copies in that arena, so their `arena` field has its type; `deinit` releases it as before.
 
 ## [0.2.0] - 2026-12-02
 

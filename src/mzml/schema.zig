@@ -31,7 +31,9 @@ pub const Error = error{InvalidStructure};
 
 // The caller checks the namespace.
 pub fn kindOf(local_name: []const u8) ?model.Kind {
-    return ELEMENT_KINDS.get(local_name);
+    if (local_name.len == 0) return null;
+    const slot = KIND_SLOTS[kindSlot(local_name, KIND_MULTIPLIER)] orelse return null;
+    return if (std.mem.eql(u8, local_name, KIND_NAMES[@intFromEnum(slot)])) slot else null;
 }
 
 pub fn children(kind: model.Kind) []const Rule {
@@ -113,9 +115,38 @@ pub fn checkHeader(header: model.Header) Error!void {
 // A child kind a parent allows, at most once unless many.
 const Rule = struct { kind: model.Kind, many: bool = false };
 
-const ELEMENT_KINDS = std.StaticStringMap(model.Kind).initComptime(blk: {
+// Element names find their kind in a table indexed by a hash of the name's length and its first,
+// middle, and last bytes. The multiplier is found at compile time so that no two names share a
+// slot, so a lookup costs one multiplication and one comparison.
+const KIND_NAMES = blk: {
     const kinds = std.meta.tags(model.Kind);
-    var entries: [kinds.len]struct { []const u8, model.Kind } = undefined;
-    for (kinds, &entries) |value, *entry| entry.* = .{ value.xmlName(), value };
-    break :blk entries;
-});
+    var names: [kinds.len][]const u8 = undefined;
+    for (kinds, &names) |value, *name| name.* = value.xmlName();
+    break :blk names;
+};
+const KIND_SLOT_BITS = 9;
+
+fn kindSlot(name: []const u8, multiplier: u32) usize {
+    const key = @as(u32, @truncate(name.len)) | @as(u32, name[0]) << 8 | @as(u32, name[name.len / 2]) << 16 | @as(u32, name[name.len - 1]) << 24;
+    return (key *% multiplier) >> (32 - KIND_SLOT_BITS);
+}
+
+const KIND_MULTIPLIER: u32 = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var multiplier: u32 = 0x9E3779B1;
+    search: while (true) : (multiplier +%= 2) {
+        var used: [1 << KIND_SLOT_BITS]bool = @splat(false);
+        for (KIND_NAMES) |name| {
+            const slot = kindSlot(name, multiplier);
+            if (used[slot]) continue :search;
+            used[slot] = true;
+        }
+        break :blk multiplier;
+    }
+};
+
+const KIND_SLOTS = blk: {
+    var slots: [1 << KIND_SLOT_BITS]?model.Kind = @splat(null);
+    for (std.meta.tags(model.Kind), KIND_NAMES) |value, name| slots[kindSlot(name, KIND_MULTIPLIER)] = value;
+    break :blk slots;
+};
