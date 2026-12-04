@@ -9,7 +9,8 @@
 //! decompressor pulls from, so no buffer holds the payload whole. A Zstandard array keeps its
 //! Base64-decoded payload until its text ends, then decodes straight into typed output: a
 //! shuffled array unshuffles through the payload's buffer once decoded, and Numpress through
-//! scratch the size of its bytes; both buffers are kept for reuse. Selected results stay in source order;
+//! scratch the size of its bytes. Both buffers grow no further than `array_bytes` and are kept for
+//! reuse up to 1 MiB each. Selected results stay in source order;
 //! `source_position` indexes `record.binaryArrays()`, and is 0 for `decodeArray` and
 //! `decodeArrayText`. Results become visible only after the complete record succeeds. Returned
 //! slices last until the next decoded read using this owner, reset, or deinit; ordinary reads do
@@ -490,6 +491,14 @@ fn decompressText(self: *DecodedArrays, source: anytype) !void {
     }
 }
 
+// Grows a buffer as ArrayList does (half again, plus a cache line), but never past `cap` bytes
+// unless `needed` itself is larger: a buffer bounded by array_bytes is never allocated half again
+// past it.
+fn growCapped(list: *std.ArrayList(u8), allocator: std.mem.Allocator, needed: usize, cap: usize) !void {
+    if (list.capacity >= needed) return;
+    try list.ensureTotalCapacityPrecise(allocator, @max(needed, @min(std.ArrayList(u8).growCapacity(needed), cap)));
+}
+
 // Gathers a Zstandard array's Base64-decoded payload while its text arrives, then decodes it
 // whole. Source and Base64 errors come first, as the whole text is read before decoding.
 fn gatherText(self: *DecodedArrays, source: anytype) !void {
@@ -505,7 +514,7 @@ fn gatherText(self: *DecodedArrays, source: anytype) !void {
         // reservation stops one byte past array_bytes, so a payload past the limit fails here
         // without first reserving room for all of its text.
         const room = @min(bytes.len / 4 * 3 + 3, (self.options.array_bytes -| self.gathered.items.len) +| 1);
-        try self.gathered.ensureUnusedCapacity(self.allocator, room);
+        try growCapped(&self.gathered, self.allocator, self.gathered.items.len + room, self.options.array_bytes +| 1);
         self.decoder.retarget(self.gathered.unusedCapacitySlice()[0..room]);
         self.decoder.update(bytes) catch |err| {
             if (err != error.OutputTooSmall) {
@@ -537,7 +546,11 @@ fn gatherText(self: *DecodedArrays, source: anytype) !void {
     if (self.zstd_decoder == null) self.zstd_decoder = try zstd.Decoder.init(self.allocator);
     const decoder = &self.zstd_decoder.?;
     if (pipeline.isShuffled()) return self.unshuffleGathered(output, decoder);
-    if (pipeline.isNumpress()) try self.unpacked.resize(self.allocator, try arrays.wireBound(f64, output.length, pipeline));
+    if (pipeline.isNumpress()) {
+        const bound = try arrays.wireBound(f64, output.length, pipeline);
+        try growCapped(&self.unpacked, self.allocator, bound, self.options.array_bytes);
+        self.unpacked.items.len = bound;
+    }
     switch (output.encoding.decodedPrimitive()) {
         inline else => |kind| arrays.decodeWireWith(kind.Type(), output.values(kind.Type()), wire, pipeline, self.unpacked.items, decoder) catch |err| {
             // Only on this error path: decode again for the length of a payload that ended short.

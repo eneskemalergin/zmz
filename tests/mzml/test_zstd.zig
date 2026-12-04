@@ -234,6 +234,39 @@ test "[failure] - [mzML zstd arrays]: a text piece far past array_bytes fails wi
     try std.testing.expect(tracker.peak < 64 * 1024);
 }
 
+test "[property] - [mzML zstd arrays]: a payload near array_bytes is never allocated past it" {
+    const limit = 1 << 20;
+    var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
+    defer encoder.deinit();
+    // Noise does not compress, so the payload is as large as the array: 960 KiB, under the limit.
+    const values = try std.testing.allocator.alloc(f64, 120 * 1024);
+    defer std.testing.allocator.free(values);
+    var random = std.Random.DefaultPrng.init(5);
+    random.random().bytes(std.mem.sliceAsBytes(values));
+    for (values) |*value| if (std.math.isNan(value.*)) {
+        value.* = 0;
+    };
+    for ([_]mzml.arrays.Pipeline{ .zstd, .shuffle_zstd }) |pipeline| {
+        encoder.reset();
+        const wire = try encoder.encode(f64, values, .{ .pipeline = pipeline });
+        try std.testing.expect(wire.len < limit);
+        const text = try std.testing.allocator.alloc(u8, try mzml.base64.encodedSize(wire.len));
+        defer std.testing.allocator.free(text);
+        // One piece, as a retained payload arrives: list growth alone would reserve half again
+        // the piece, past the limit.
+        var pieces: Pieces = .{ .text = try mzml.base64.encode(text, wire), .step = text.len };
+        var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+        {
+            var output = mzml.DecodedArrays.init(tracker.allocator(), .{ .array_bytes = limit });
+            defer output.deinit();
+            const decoded = try output.decodeArrayText(.{ .primitive = .float64, .pipeline = pipeline }, values.len, &pieces);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(values), std.mem.sliceAsBytes(decoded.float64));
+        }
+        // The payload buffer, the values, and fixed state (window and decoding tables).
+        try std.testing.expect(tracker.peak <= limit + 1 + values.len * @sizeOf(f64) + 256 * 1024);
+    }
+}
+
 test "[property] - [mzML zstd arrays]: payload buffers that grew for an outlier array are released after it" {
     var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
     var output = mzml.DecodedArrays.init(tracker.allocator(), .{});
