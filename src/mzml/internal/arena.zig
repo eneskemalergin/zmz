@@ -184,6 +184,32 @@ test "[unit] - [reader arena]: allocates aligned, grows the last allocation in p
     try std.testing.expectEqual(@as(?*Chunk, null), arena.chunks);
 }
 
+test "[unit] - [reader arena]: frees and shrinks only the last allocation, refuses growing others, and honors large alignments" {
+    var arena = Arena.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = try a.alloc(u8, 32);
+    const last = try a.alloc(u8, 32);
+    // Growing an allocation that is not the last would overwrite the next one.
+    try std.testing.expect(!a.resize(first, 64));
+    // Shrinking the last gives its tail back: the next allocation starts where it now ends.
+    try std.testing.expect(a.resize(last, 8));
+    const after_shrink = try a.alloc(u8, 8);
+    try std.testing.expectEqual(@intFromPtr(last.ptr) + 8, @intFromPtr(after_shrink.ptr));
+    // Freeing the last allocation lets the next one reuse its bytes.
+    a.free(after_shrink);
+    const reused = try a.alloc(u8, 8);
+    try std.testing.expectEqual(after_shrink.ptr, reused.ptr);
+    // Alignments above the chunks' own 16 bytes, in the current chunk and in a new one.
+    const page = try a.alignedAlloc(u8, .fromByteUnits(4096), 100);
+    try std.testing.expect(std.mem.isAligned(@intFromPtr(page.ptr), 4096));
+    const large = try a.alignedAlloc(u8, .fromByteUnits(4096), 200_000);
+    try std.testing.expect(std.mem.isAligned(@intFromPtr(large.ptr), 4096));
+    @memset(large, 7);
+    @memset(page, 6);
+    try std.testing.expectEqual(@as(u8, 7), large[large.len - 1]);
+}
+
 test "[failure] - [reader arena]: releases every chunk after each failed allocation" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(child: std.mem.Allocator) !void {

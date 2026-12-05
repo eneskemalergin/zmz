@@ -33,6 +33,7 @@ test {
     _ = @import("number.zig");
     _ = @import("input.zig");
     _ = @import("mgf/block.zig");
+    _ = @import("mgf/decimal.zig");
     _ = @import("mzml/internal/reader_engine.zig");
     _ = @import("mzml/internal/arena.zig");
     _ = @import("xml/mzml_adapter.zig");

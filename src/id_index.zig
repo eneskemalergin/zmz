@@ -444,6 +444,11 @@ test "[edge] - [mzML ID index]: gives back every ID exactly, whatever its digits
         "12345678901234567891",
         "123456789012345678",
         "123456789012345679",
+        // Nineteen digits stay text: neighbours this long can differ by more than an i64 holds.
+        "9999999999999999999",
+        "1000000000000000000",
+        "999999999999999999",
+        "100000000000000000",
         "0",
         "1 2 3 4 5 6 7 8",
         "1 2 3 4 5 6 7 9",

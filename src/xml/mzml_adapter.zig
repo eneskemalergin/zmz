@@ -3373,6 +3373,21 @@ test "[failure] - [mzML XML writer]: keeps duplicate-attribute failures sticky" 
     try std.testing.expectError(error.DuplicateAttribute, writer.text("later"));
 }
 
+test "[failure] - [mzML XML writer]: has no byte offset after a sink failure" {
+    // A fixed sink with room for part of the tag: the sink may have taken some of a failed write,
+    // so no offset is a true count.
+    var output: [64]u8 = undefined;
+    var sink = std.Io.Writer.fixed(&output);
+    var writer = Writer.init(std.testing.allocator, &sink, .{});
+    defer writer.deinit();
+    try writer.startDocument();
+    try writer.startElement("mzML");
+    try std.testing.expect(writer.byteOffset() != null);
+    try std.testing.expectError(error.WriteFailed, writer.attribute("id", "a" ** 80));
+    try std.testing.expectEqual(@as(?u64, null), writer.byteOffset());
+    try std.testing.expectError(error.WriteFailed, writer.endElement());
+}
+
 test "[property] - [mzML XML writer]: gives the same bytes and offsets at every sink buffer size" {
     // A sink whose small buffer drains into one list, so writes stop fitting at every point.
     const Collect = struct {

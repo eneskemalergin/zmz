@@ -208,6 +208,25 @@ fn expectSameAsStd(value: f64) !void {
     try std.testing.expectEqual(@as(u64, @bitCast(value)), @as(u64, @bitCast(back)));
 }
 
+test "[edge] - [MGF decimal]: the fast path's edges read as std.fmt.parseFloat reads them" {
+    // The exact-integer bound (2^53 and one past it), the exact powers of ten (22 and 23, both
+    // signs), 19 kept digits with a nonzero digit dropped and with only zeros dropped.
+    const tokens = [_][]const u8{
+        "9007199254740992",        "9007199254740993",       "1e22",                "1e23",
+        "1e-22",                   "1e-23",                  "4.5e22",              "123456789012345678901",
+        "123456789012345678900",   "1234567890123456789000", "0.1",                 "-0",
+        "0.000000000000000000001", "9007199254740991e-22",   "9007199254740991e22",
+        // One past the exact bound, and powers of ten one past the exact ones, where a fast path
+        // would round twice.
+        "9007199254740993e-16",
+        "9007199254740993e-22",    "3e23",                   "7e-23",
+    };
+    for (tokens) |token| {
+        const expected = try std.fmt.parseFloat(f64, token);
+        try std.testing.expectEqual(@as(u64, @bitCast(expected)), @as(u64, @bitCast(try parse(token))));
+    }
+}
+
 test "formats every value as Ryu does and reads it back" {
     var prng = std.Random.DefaultPrng.init(0x6d67_6600);
     const random = prng.random();

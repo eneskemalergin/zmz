@@ -160,3 +160,45 @@ test "[integration] - [mzML ownership]: copies optional text and bounds storage 
     defer exact.deinit();
     try std.testing.expectEqualStrings("x", exact.value.id);
 }
+
+// The smallest byte limit that copies `source`, found by halving, and the copy at one byte less.
+fn smallestLimit(comptime Owner: type, source: anytype) !usize {
+    var low: usize = 0;
+    var high: usize = 1 << 20;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        if (Owner.init(std.testing.allocator, source, .{ .bytes = middle })) |copy| {
+            var owned = copy;
+            owned.deinit();
+            high = middle;
+        } else |err| {
+            try std.testing.expectEqual(error.LimitExceeded, err);
+            low = middle + 1;
+        }
+    }
+    return low;
+}
+
+test "[failure] - [mzML ownership]: a limit one byte short of a nested record or header fails cleanly" {
+    var input = std.Io.Reader.fixed(support.DOCUMENT);
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    const header = (try reader.readHeader()).*;
+    const record = (try reader.nextRecord()).?;
+    // A record with parameters, groups, attributes, and arrays, and a header with every part:
+    // the limit fails partway through, where the testing allocator would see a leak.
+    inline for (.{ .{ mzml.owned.Record, record }, .{ mzml.owned.Header, header } }) |case| {
+        const exact = try smallestLimit(case[0], case[1]);
+        try std.testing.expect(exact > 0);
+        try std.testing.expectError(error.LimitExceeded, case[0].init(std.testing.allocator, case[1], .{ .bytes = exact - 1 }));
+        var copy = try case[0].init(std.testing.allocator, case[1], .{ .bytes = exact });
+        copy.deinit();
+    }
+}
+
+test "[failure] - [mzML ownership]: a header whose parameter group has no ID is a missing attribute" {
+    const groups = [_]mzml.model.Node{.{ .kind = .referenceable_param_group }};
+    const lists = [_]mzml.model.Node{.{ .kind = .referenceable_param_group_list, .children = &groups }};
+    const header: mzml.model.Header = .{ .document = .{ .kind = .mzml, .children = &lists }, .run = .{ .kind = .run } };
+    try std.testing.expectError(error.MissingAttribute, mzml.owned.Header.init(std.testing.allocator, header, .{}));
+}

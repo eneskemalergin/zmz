@@ -160,6 +160,26 @@ fn readOne(reader: *mgf.Reader, input: *std.Io.Reader, source: []const u8) !*mgf
     return (try reader.next()).?;
 }
 
+test "[unit] - [MGF values]: reads peaks around comments and params, and refuses short outputs" {
+    var input: std.Io.Reader = undefined;
+    var reader: mgf.Reader = undefined;
+    const block = try readOne(&reader, &input, "BEGIN IONS\nCHARGE=2+ and 3+ and 4+\n100 1\n# a comment\n200 2 2+\nX=late\n300 3\nEND IONS\n");
+    defer reader.deinit();
+    var mz: [3]f64 = undefined;
+    var intensity: [3]f64 = undefined;
+    var charge: [3]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try block.readPeaks(.{ .mz = &mz, .intensity = &intensity, .charge = &charge }));
+    try std.testing.expectEqualSlices(f64, &.{ 100, 200, 300 }, &mz);
+    try std.testing.expectEqualSlices(f64, &.{ 1, 2, 3 }, &intensity);
+    try std.testing.expectEqualSlices(i32, &.{ 0, 2, 0 }, &charge);
+    // An output shorter than the peaks or the charges, checked before anything is written.
+    var two: [2]i32 = undefined;
+    try std.testing.expectError(error.OutputTooSmall, block.readPeaks(.{ .mz = &mz, .intensity = &intensity, .charge = &two }));
+    try std.testing.expectError(error.OutputTooSmall, block.charges(&two));
+    var all: [3]i32 = undefined;
+    try std.testing.expectEqualSlices(i32, &.{ 2, 3, 4 }, (try block.charges(&all)).?);
+}
+
 test "[unit] - [MGF values]: reads precursors with optional intensity and charge" {
     var input: std.Io.Reader = undefined;
     var reader: mgf.Reader = undefined;
@@ -485,6 +505,52 @@ test "[unit] - [MGF diagnostics]: an error shared with mzML gets mzML's ID" {
     try std.testing.expectEqual(mgf.Diagnostic.Id.source_changed, mgf.Diagnostic.idOf(error.StaleSource));
 }
 
+test "[failure] - [MGF index]: lookups free what they took when an allocation fails" {
+    // MATRIX's titles plus "Spectrum 1" twice more, so the repeated-title path runs too.
+    const source = MATRIX ++ "BEGIN IONS\nTITLE=Spectrum 1\nEND IONS\nBEGIN IONS\nTITLE=Spectrum 1\nEND IONS\n";
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator, bytes: []const u8) !void {
+            var index = try mgf.IndexedReader.build(allocator, .{ .bytes = bytes }, .{});
+            defer index.deinit();
+            for (0..index.entryCount()) |position| {
+                var block = (try index.at(allocator, position)).?;
+                block.deinit();
+            }
+            var titled = (try index.byTitle(allocator, "Spectrum 2")).?;
+            titled.deinit();
+            if (index.byTitle(allocator, "Spectrum 1")) |_| return error.TestUnexpectedResult else |err| if (err != error.AmbiguousId) return err;
+        }
+    }.run, .{source});
+}
+
+test "[failure] - [MGF index]: holds exactly as many blocks as records allows, and names its failures" {
+    var probe = try mgf.IndexedReader.build(std.testing.allocator, .{ .bytes = MATRIX }, .{});
+    const count = probe.entryCount();
+    probe.deinit();
+    var exact = try mgf.IndexedReader.build(std.testing.allocator, .{ .bytes = MATRIX }, .{ .records = count });
+    exact.deinit();
+    var report: ?mgf.Diagnostic = null;
+    try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = MATRIX }, .{ .records = count - 1 }, &report));
+    try std.testing.expectEqual(mgf.Diagnostic.Id.limit_exceeded, report.?.id);
+
+    const repeated = MATRIX ++ "BEGIN IONS\nTITLE=Spectrum 1\nEND IONS\n";
+    var index = try mgf.IndexedReader.build(std.testing.allocator, .{ .bytes = repeated }, .{});
+    defer index.deinit();
+    try std.testing.expectError(error.AmbiguousId, index.byTitle(std.testing.allocator, "Spectrum 1"));
+    try std.testing.expectEqual(mgf.Diagnostic.Id.ambiguous_id, index.diagnostic().?.id);
+
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const file = try directory.dir.createFile(std.testing.io, "changed.mgf", .{ .read = true });
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, MATRIX);
+    var on_disk = try mgf.IndexedReader.build(std.testing.allocator, .{ .file = .{ .handle = file, .io = std.testing.io } }, .{});
+    defer on_disk.deinit();
+    try file.writeStreamingAll(std.testing.io, "more\n");
+    try std.testing.expectError(error.StaleSource, on_disk.at(std.testing.allocator, 0));
+    try std.testing.expectEqual(mgf.Diagnostic.Id.source_changed, on_disk.diagnostic().?.id);
+}
+
 test "[unit] - [MGF diagnostics]: formats the shared ID, line, and detail" {
     const report: mgf.Diagnostic = .{ .id = .invalid_value, .code = error.InvalidValue, .operation = .interpret, .line = 12, .offset = 340, .detail = .{ .field = .charge } };
     var buffer: [160]u8 = undefined;
@@ -675,6 +741,18 @@ test "[integration] - [MGF writing]: refuses keys that would read back as peaks 
     try writer.param("_DISTILLER_RAWFILE[0]", "c:\\a b.raw");
 }
 
+test "[failure] - [MGF writing]: refuses a peak charge no line can hold, and writes nothing" {
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var writer = mgf.Writer.init(&output.writer);
+    try writer.begin();
+    const written = output.written().len;
+    try std.testing.expectError(error.InvalidValue, writer.peaks(&.{100}, &.{1}, &.{std.math.minInt(i32)}));
+    try std.testing.expectEqual(written, output.written().len);
+    try writer.peaks(&.{100}, &.{1}, &.{-2});
+    try writer.end();
+}
+
 test "[integration] - [MGF writing]: copies parts without a final line break and keeps the next line apart" {
     const parts = [_][]const u8{ "COM=no break", "BEGIN IONS\nTITLE=a\nEND IONS", "BEGIN IONS\rTITLE=b\rEND IONS\r" };
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -807,4 +885,13 @@ test "[failure] - [MGF values]: refuses a range with NaN or an infinity" {
     defer reader.deinit();
     var times = block.retentionTimes().?;
     try std.testing.expectError(error.InvalidValue, times.next());
+}
+
+test "[failure] - [MGF index]: refuses a source that is not a regular file" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const handle: std.Io.File = .{ .handle = directory.dir.handle, .flags = .{ .nonblocking = false } };
+    var report: ?mgf.Diagnostic = null;
+    try std.testing.expectError(error.UnsupportedSource, mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .file = .{ .handle = handle, .io = std.testing.io } }, .{}, &report));
+    try std.testing.expectEqual(mgf.Diagnostic.Id.unsupported_source, report.?.id);
 }

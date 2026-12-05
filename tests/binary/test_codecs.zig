@@ -153,6 +153,10 @@ test "[failure] - [base64]: rejects malformed tails and remains failed" {
     const cases = .{
         .{ "Z", error.TruncatedInput },
         .{ "Zg=", error.TruncatedInput },
+        // Unpadded tails are refused, as BINARY.md says, whatever their length.
+        .{ "Zg", error.TruncatedInput },
+        .{ "Zm9vYg", error.TruncatedInput },
+        .{ "Zm9vYmE", error.TruncatedInput },
         .{ "=g==", error.InvalidPadding },
         .{ "Z===", error.InvalidPadding },
         .{ "Zg=A", error.InvalidPadding },
@@ -623,6 +627,32 @@ test "[property] - [zlib]: matches valid streaming output and bounds corrupt or 
             try std.testing.expectError(error.TruncatedInput, zlib.decompress(&actual, wire[0..position]));
         }
     }
+}
+
+test "[failure] - [zlib]: a byte after the stream is trailing input on every route" {
+    var compressor = try zlib.Compressor.init(std.testing.allocator, .even);
+    defer compressor.deinit();
+    var decompressor = try zlib.Decompressor.init(std.testing.allocator);
+    defer decompressor.deinit();
+    var compressed: [256]u8 = undefined;
+    const valid = try compressor.compress(&compressed, "values values values values");
+    compressed[valid.len] = 0;
+    const wire = compressed[0 .. valid.len + 1];
+    var output: [64]u8 = undefined;
+    try std.testing.expectError(error.TrailingInput, zlib.decompress(&output, wire));
+    // Streamed from a slice, and from a reader, in every build including the portable one.
+    decompressor.start(wire);
+    const from_slice = while (true) {
+        _ = (decompressor.read(&output) catch |err| break err) orelse break error.NoFailure;
+    };
+    try std.testing.expectError(error.TrailingInput, @as(anyerror!void, from_slice));
+    var buffer: [64]u8 = undefined;
+    var input: std.testing.Reader = .init(&buffer, &.{.{ .buffer = wire }});
+    decompressor.startReader(&input.interface);
+    const from_reader = while (true) {
+        _ = (decompressor.next(output.len) catch |err| break err) orelse break error.NoFailure;
+    };
+    try std.testing.expectError(error.TrailingInput, @as(anyerror!void, from_reader));
 }
 
 test "[property] - [zlib]: streamed inflation matches whole-stream results and errors" {

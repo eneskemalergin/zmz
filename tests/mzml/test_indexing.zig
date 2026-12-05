@@ -2048,3 +2048,12 @@ test "[failure] - [mzML index]: an embedded index that lists no spectrum of a fi
     try std.testing.expectError(error.InvalidIndex, mzml.IndexedReader.buildWithDiagnostic(allocator, .{ .bytes = bytes }, .{}, &report));
     try std.testing.expectEqual(mzml.Diagnostic.Id.invalid_index, report.?.id);
 }
+
+test "[failure] - [mzML index]: refuses a source that is not a regular file" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const handle: std.Io.File = .{ .handle = directory.dir.handle, .flags = .{ .nonblocking = false } };
+    var report: ?mzml.Diagnostic = null;
+    try std.testing.expectError(error.UnsupportedSource, mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .file = .{ .handle = handle, .io = std.testing.io } }, .{}, &report));
+    try std.testing.expectEqual(mzml.Diagnostic.Id.unsupported_source, report.?.id);
+}

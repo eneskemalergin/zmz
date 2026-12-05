@@ -302,6 +302,10 @@ test "[failure] - [mzML events]: report a broken encoding at the byte that canno
         .{ "<mzML>\xe0\x9f\xbf</mzML>", error.InvalidEncoding, 7 },
         .{ "<mzML>\xed\xa0\x80</mzML>", error.InvalidEncoding, 7 },
         .{ "<mzML>\xf4\x90\x80\x80</mzML>", error.InvalidEncoding, 7 },
+        // An overlong four-byte form, and leads that start no sequence.
+        .{ "<mzML>\xf0\x8f\xbf\xbf</mzML>", error.InvalidEncoding, 7 },
+        .{ "<mzML>\xc1\xbf</mzML>", error.InvalidEncoding, 6 },
+        .{ "<mzML>\xf5\x80\x80\x80</mzML>", error.InvalidEncoding, 6 },
         .{ "<mzML>\xf0\x9f\x98", error.InvalidEncoding, 9 },
         .{ "<?xml version='1.1'?><mzML/>", error.UnsupportedVersion, 15 },
         .{ "<?xml version='1.0' encoding='UTF-16'?><mzML/>", error.InvalidEncoding, 30 },
@@ -530,6 +534,8 @@ test "[failure] - [mzML events]: an input reader cannot reenter the stream it fe
 test "[failure] - [mzML events]: report limits with their maximum" {
     const cases = .{
         .{ "<root a='1' b='2' c='3'/>", mzml.Diagnostic.Limit.attributes, 2 },
+        // Namespace declarations count as attributes.
+        .{ "<root xmlns='urn:d' xmlns:p='urn:p' a='1'/>", mzml.Diagnostic.Limit.attributes, 2 },
         .{ "<?xml version='1.0'" ++ " " ** 4096 ++ "?><root/>", mzml.Diagnostic.Limit.xml_declaration_bytes, 4096 },
     };
     inline for (cases) |case| {
