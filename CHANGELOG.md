@@ -29,6 +29,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 
 ### Fixed
 
+- **Vocabulary:** `Vocabulary.parseObo` bounds the ancestor sets it builds (16,777,216 entries in all; `TooLarge` past that) and the relation kinds it keeps (255, as for subsets; `InvalidObo` past that). A small file with a deep `is_a` chain could make it build ancestor sets quadratic in the chain's length, and many distinct relation kinds made it scan quadratically. Real vocabularies are far below both bounds.
 - **Reading:** retained array text is still reserved from its declared `encodedLength` (up to 2 MiB an array), but what a record leaves unused of those reservations now counts against the room its later arrays may reserve, so arrays that declare far more text than they hold cannot make one record reserve past `record_bytes`. Which records pass the limit does not change.
 - **Zstandard arrays:** the buffer that gathers a payload, and the scratch for Numpress, grow no further than `array_bytes`; list growth could reserve half again a payload near the limit.
 - **Vocabulary history:** a term a release adds already obsolete is recorded as obsolete since that release, so `Term.obsoleteSince` answers for it. In the bundled PSI-MS this is `PEFF:0000014`, now obsolete since 4.0.19; terms obsolete before the first recorded release still return null.

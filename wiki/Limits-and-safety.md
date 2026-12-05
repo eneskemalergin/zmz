@@ -40,8 +40,11 @@ Fixed bounds, not configurable:
 | Group expansion work | 1,000,000 |
 | XML text run | 64 KiB a piece |
 | OBO file for `parseObo` | 32 MiB |
+| Ancestor entries in a parsed OBO, all terms | 16,777,216 |
+| Subsets or relation kinds in a parsed OBO | 255 each |
 
 - A longer text run is not refused: `Events` delivers it in pieces of at most 64 KiB.
+- `parseObo` keeps every term's ancestors, which grow with the square of an `is_a` chain's depth; past the bound it returns `TooLarge`. The full PSI-MS file has about 24,000 such entries. More than 255 subsets or relation kinds is `InvalidObo`.
 - MGF has its own limits, on lines, blocks, the header, and its index ([MGF](MGF#limits-and-errors)).
 
 What the configurable limits count:

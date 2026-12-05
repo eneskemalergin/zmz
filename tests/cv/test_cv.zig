@@ -430,6 +430,32 @@ test "[edge] - [CV vocabulary graph]: answers ancestry at any depth and identifi
     try std.testing.expectError(error.UnknownTerm, chain.vocabulary.valueTypes("X:199", &destination, 10));
 }
 
+test "[failure] - [CV OBO]: refuses an is_a chain whose ancestor sets grow past the limit" {
+    var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer source.deinit();
+    try source.writer.writeAll("format-version: 1.2\ndata-version: current\n");
+    // About 200 KB of text whose ancestor sets would hold 18 million entries: each term has every
+    // later term as an ancestor.
+    for (0..6000) |index| {
+        try source.writer.print("[Term]\nid: X:{d:0>4}\nname: t\n", .{index});
+        if (index < 5999) try source.writer.print("is_a: X:{d:0>4}\n", .{index + 1});
+    }
+    try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY));
+}
+
+test "[failure] - [CV OBO]: refuses more than 255 relation kinds, as more than 255 subsets" {
+    for ([_]usize{ 255, 256 }) |kinds| {
+        var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer source.deinit();
+        try source.writer.writeAll("format-version: 1.2\ndata-version: current\n[Term]\nid: X:1\nname: t\n");
+        for (0..kinds) |kind| try source.writer.print("relationship: kind{d} X:1\n", .{kind});
+        if (kinds == 255) {
+            const parsed = try cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY);
+            parsed.deinit();
+        } else try std.testing.expectError(error.InvalidObo, cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY));
+    }
+}
+
 test "[unit] - [CV identity]: keeps exact accessions and optional numeric local parts" {
     const accession: cv.Accession = .{ .raw = "MS:00123" };
     const curie = accession.curie().?;
