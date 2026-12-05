@@ -68,7 +68,7 @@ These are strict on purpose. Ambiguous metadata is an error, not a coin toss.
 
 When one bad field should not cost you the others, the `...Fields` variants (`selectedIonFields`, `isolationWindowFields`) return each field as its own error union.
 
-Historical files get a little help: the selected-ion m/z falls back to the generic term `MS:1000040` (m/z) that older writers used, and polarity and centroid/profile flags are also found in an mzML 1.0 spectrum description.
+Historical files get a little help: the selected-ion m/z falls back to the generic term `MS:1000040` (m/z) that older writers used, and polarity and centroid/profile flags are also found where mzML 1.0 allows them: on the spectrum, on its `spectrumDescription`, or on the description's `scan`. Flags in more than one of those places must agree, or the helper returns `ConflictingParameter`.
 
 ## Parameters as written
 

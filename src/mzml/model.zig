@@ -341,24 +341,24 @@ pub const Record = struct {
         return self.node.integer(i32, groups, Terms.MS_LEVEL);
     }
 
-    /// Reads record polarity, or the single scan's polarity in an mzML 1.0 description.
-    /// Absence of both flags returns null; repeats and opposing flags return distinct errors.
+    /// Reads record polarity. An mzML 1.0 spectrum may declare it on itself, on its description,
+    /// or on the description's scan; declarations in several of them must agree
+    /// (`ConflictingParameter`). Absence of both flags returns null; repeats and opposing flags
+    /// within one element return distinct errors.
     pub fn polarity(self: Record, groups: []const cv.Group) (ParameterError || error{ UnexpectedElement, ConflictingParameter })!?Polarity {
         if (self.node.kind != .spectrum and self.node.kind != .chromatogram)
             return error.UnexpectedElement;
-        const node = if (self.node.child(.spectrum_description)) |description| description.child(.scan) orelse return null else self.node;
-        const positive = try exclusiveFlags(node, groups, Terms.POSITIVE_SCAN, Terms.NEGATIVE_SCAN) orelse return null;
+        const positive = try recordFlags(self.node, groups, Terms.POSITIVE_SCAN, Terms.NEGATIVE_SCAN) orelse return null;
         return if (positive) .positive else .negative;
     }
 
-    /// Reads centroid/profile flags from the record or its mzML 1.0 description.
+    /// Reads centroid/profile flags, from the same elements and by the same rules as `polarity`.
     pub fn representation(
         self: Record,
         groups: []const cv.Group,
     ) (ParameterError || error{ UnexpectedElement, ConflictingParameter })!?Representation {
         if (self.node.kind != .spectrum) return error.UnexpectedElement;
-        const node = self.node.child(.spectrum_description) orelse self.node;
-        const centroid = try exclusiveFlags(node, groups, Terms.CENTROID_SPECTRUM, Terms.PROFILE_SPECTRUM) orelse return null;
+        const centroid = try recordFlags(self.node, groups, Terms.CENTROID_SPECTRUM, Terms.PROFILE_SPECTRUM) orelse return null;
         return if (centroid) .centroid else .profile;
     }
 
@@ -540,6 +540,24 @@ fn firstChild(node: Node, kind: Kind) []const Node {
     for (node.children, 0..) |child, i|
         if (child.kind == kind) return node.children[i .. i + 1];
     return &.{};
+}
+
+// The mzML 1.0 schema gives the spectrum, its description, and the description's scan the same
+// parameter type, so a pair of exclusive flags may sit on any of the three.
+fn recordFlags(
+    node: Node,
+    groups: []const cv.Group,
+    first: cv.Accession,
+    second: cv.Accession,
+) (ParameterError || error{ConflictingParameter})!?bool {
+    var result = try exclusiveFlags(node, groups, first, second);
+    const description = node.child(.spectrum_description) orelse return result;
+    for ([_]?Node{ description, description.child(.scan) }) |placement| {
+        const found = try exclusiveFlags(placement orelse continue, groups, first, second) orelse continue;
+        if (result != null and result.? != found) return error.ConflictingParameter;
+        result = found;
+    }
+    return result;
 }
 
 fn exclusiveFlags(
