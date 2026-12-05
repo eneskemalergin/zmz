@@ -119,6 +119,23 @@ test "[property] - [zstd arrays]: the shuffle puts byte i of every value in plan
     }
 }
 
+test "[failure] - [zstd arrays]: the public plane and wire decoders refuse wrong lengths and shared buffers" {
+    var planes: [32]u8 = @splat(1);
+    var output: [32]u8 = undefined;
+    try arrays.unshuffle(4, &output, &planes);
+    try std.testing.expectError(error.DecodedSizeMismatch, arrays.unshuffle(4, &output, planes[0..16]));
+    try std.testing.expectError(error.DecodedSizeMismatch, arrays.unshuffle(8, output[0..30], planes[0..30]));
+    try std.testing.expectError(error.OverlappingBuffers, arrays.unshuffle(4, &output, &output));
+
+    var decoder = try zstd.Decoder.init(std.testing.allocator);
+    defer decoder.deinit();
+    var values: [4]f64 = undefined;
+    const bytes = std.mem.sliceAsBytes(&values);
+    try std.testing.expectError(error.OverlappingBuffers, arrays.decodeWireWith(f64, &values, bytes, .zstd, &.{}, &decoder));
+    var scratch: [64]u8 = undefined;
+    try std.testing.expectError(error.OverlappingBuffers, arrays.decodeWireWith(f64, &values, &scratch, .shuffle_zstd, &scratch, &decoder));
+}
+
 test "[property] - [array encoder]: round trips every zstd pipeline and type at each preset" {
     for ([_]mzml.zlib.Preset{ .fast, .even, .dense }) |preset| {
         var encoder = arrays.Encoder.init(std.testing.allocator, preset);

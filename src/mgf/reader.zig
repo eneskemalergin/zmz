@@ -15,7 +15,7 @@ const Diagnostic = @import("diagnostic.zig");
 const Reader = @This();
 
 pub const Limits = struct {
-    /// Bytes in one line, its line ending included.
+    /// Bytes in one line, its line ending included; at most 1 GiB.
     line_bytes: usize = 1024 * 1024,
     /// Bytes in one block, its leading lines included, and in the trailer.
     block_bytes: usize = 256 * 1024 * 1024,
@@ -75,12 +75,17 @@ pending: ?usize = null,
 pending_cr: bool = false,
 failure: ?Diagnostic = null,
 
+// The largest `line_bytes` accepted: 1 GiB.
+const MAX_LINE_BYTES = 1 << 30;
+
 /// Call deinit even after a failure.
 pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader, options: Options) error{InvalidOptions}!Reader {
     const limits = options.limits;
-    // Offsets in a part and line indexes are 32 bits.
+    // Offsets in a part and line indexes are 32 bits; a line, and so a number in it, is at most
+    // MAX_LINE_BYTES, which keeps the number parser's 32-bit exponent count from overflowing.
     if (limits.block_bytes > std.math.maxInt(u32) or limits.header_bytes > std.math.maxInt(u32) or
-        limits.lines > std.math.maxInt(u32) or limits.line_bytes == 0 or limits.lines == 0) return error.InvalidOptions;
+        limits.line_bytes > MAX_LINE_BYTES or limits.lines > std.math.maxInt(u32) or limits.line_bytes == 0 or
+        limits.lines == 0) return error.InvalidOptions;
     return .{ .allocator = allocator, .input = input, .options = options };
 }
 

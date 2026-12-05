@@ -727,6 +727,47 @@ test "[integration] - [mzML events]: decode arrays from text runs as the readers
     }
 }
 
+test "[property] - [mzML events]: skipping whitespace judges chunk-sized runs alike at every buffer size" {
+    // Whitespace runs around one 64 KiB text chunk, of spaces alone or with line feeds, tabs, or
+    // CR LF line ends, before a reference or markup. Chunks are judged whole: one a reference
+    // follows is kept, other blank chunks and runs before markup are dropped, and the input's
+    // buffer size changes nothing.
+    for ([_]usize{ 64 * 1024 - 1, 64 * 1024, 64 * 1024 + 7, 128 * 1024 }) |length| {
+        for ([_][]const u8{ "&amp;", "&#32;", "<b/>" }) |after| for (0..4) |shape| {
+            const run = try std.testing.allocator.alloc(u8, length);
+            defer std.testing.allocator.free(run);
+            for (run, 0..) |*byte, k| byte.* = switch (shape) {
+                0 => ' ',
+                1 => if (k % 80 == 0) '\n' else ' ',
+                2 => if (k % 2 == 0) '\t' else ' ',
+                else => if (k % 80 == 78) '\r' else if (k % 80 == 79) '\n' else ' ',
+            };
+            const document = try std.mem.concat(std.testing.allocator, u8, &.{ "<a>", run, after, "</a>" });
+            defer std.testing.allocator.free(document);
+            const whole = try rootText(document, true);
+            defer std.testing.allocator.free(whole);
+            for ([_]usize{ 4096, 70_000 }) |size| {
+                const buffer = try std.testing.allocator.alloc(u8, size);
+                defer std.testing.allocator.free(buffer);
+                var input: std.testing.Reader = .init(buffer, &.{.{ .buffer = document }});
+                input.artificial_limit = .limited(size);
+                var events = try mzml.Events.init(std.testing.allocator, &input.interface, .{ .skip_whitespace_text = true });
+                defer events.deinit();
+                var split: std.ArrayList(u8) = .empty;
+                defer split.deinit(std.testing.allocator);
+                while (try events.next()) |event| switch (event.data) {
+                    .text => |value| try split.appendSlice(std.testing.allocator, value.bytes),
+                    else => {},
+                };
+                try std.testing.expectEqualStrings(whole, split.items);
+            }
+            if (after[0] == '<') try std.testing.expectEqual(@as(usize, 0), whole.len);
+            // A run of spaces that is exactly one chunk, before a reference, is kept whole.
+            if (shape == 0 and length == 64 * 1024 and std.mem.eql(u8, after, "&amp;")) try std.testing.expectEqual(length + 1, whole.len);
+        };
+    }
+}
+
 // The text a document's root holds, joined across text events, with whitespace-only events left
 // out as `skip_whitespace_text` leaves them.
 fn rootText(document: []const u8, skip: bool) ![]u8 {

@@ -137,6 +137,10 @@ test "[failure] - [MGF reading]: names the line, block, and header limits" {
     }
     var input = std.Io.Reader.fixed("");
     try std.testing.expectError(error.InvalidOptions, mgf.Reader.init(std.testing.allocator, &input, .{ .limits = .{ .lines = 0 } }));
+    // A line is at most 1 GiB.
+    try std.testing.expectError(error.InvalidOptions, mgf.Reader.init(std.testing.allocator, &input, .{ .limits = .{ .line_bytes = (1 << 30) + 1 } }));
+    var largest = try mgf.Reader.init(std.testing.allocator, &input, .{ .limits = .{ .line_bytes = 1 << 30 } });
+    largest.deinit();
 }
 
 test "[failure] - [MGF reading]: releases every allocation when one fails" {
@@ -472,6 +476,13 @@ test "[failure] - [MGF index]: charges each title its stored bytes, its hash and
     try std.testing.expectEqual(mgf.Diagnostic.Limit.index_bytes, report.?.detail.limit.name);
     var index = try mgf.IndexedReader.build(std.testing.allocator, .{ .bytes = source.written() }, .{ .index_bytes = at_least * 2 });
     index.deinit();
+}
+
+test "[unit] - [MGF diagnostics]: an error shared with mzML gets mzML's ID" {
+    try std.testing.expectEqual(mgf.Diagnostic.Id.invalid_state, mgf.Diagnostic.idOf(error.FailedState));
+    try std.testing.expectEqual(mgf.Diagnostic.Id.invalid_state, mgf.Diagnostic.idOf(error.InvalidState));
+    try std.testing.expectEqual(mgf.Diagnostic.Id.canceled, mgf.Diagnostic.idOf(error.Canceled));
+    try std.testing.expectEqual(mgf.Diagnostic.Id.source_changed, mgf.Diagnostic.idOf(error.StaleSource));
 }
 
 test "[unit] - [MGF diagnostics]: formats the shared ID, line, and detail" {

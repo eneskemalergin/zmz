@@ -29,6 +29,8 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 
 ### Fixed
 
+- **MGF diagnostics:** a cancelled read reports `canceled` (ZMZ0028) and `FailedState` reports `invalid_state` (ZMZ0014), as in mzML; both reported `io_failed`.
+- **MGF limits:** `Reader.init` refuses a `line_bytes` above 1 GiB with `InvalidOptions`; a longer line could overflow the number parser's exponent count.
 - **MGF index:** `index_bytes` charges each distinct title its stored bytes, 16 bytes for its hash and share of the map, and 4 for its block, as mzML's index charges an ID; it charged the title's length and 4, so an index of many titles could pass its budget by about a fifth.
 - **Vocabulary:** `Vocabulary.parseObo` bounds the ancestor sets it builds (16,777,216 entries in all; `TooLarge` past that) and the relation kinds it keeps (255, as for subsets; `InvalidObo` past that). A small file with a deep `is_a` chain could make it build ancestor sets quadratic in the chain's length, and many distinct relation kinds made it scan quadratically. Real vocabularies are far below both bounds.
 - **Reading:** retained array text is still reserved from its declared `encodedLength` (up to 2 MiB an array), but what a record leaves unused of those reservations now counts against the room its later arrays may reserve, so arrays that declare far more text than they hold cannot make one record reserve past `record_bytes`. Which records pass the limit does not change.

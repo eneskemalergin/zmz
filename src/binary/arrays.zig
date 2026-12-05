@@ -261,8 +261,8 @@ pub fn decodeWire(
     try decodeWireInner(T, output, source, pipeline, transformed, null);
 }
 
-// decodeWire with reusable Zstandard tables, for `DecodedArrays`; the buffers are checked by its
-// caller.
+/// Like decodeWire, with Zstandard tables the caller reuses across arrays. The buffers must not
+/// overlap (`OverlappingBuffers`), with no in-place exception.
 pub fn decodeWireWith(
     comptime T: type,
     output: []T,
@@ -271,6 +271,8 @@ pub fn decodeWireWith(
     transformed: []u8,
     decoder: *zstd.Decoder,
 ) WireDecodeError!void {
+    _ = encoding.Primitive.of(T);
+    try checkBuffers(std.mem.sliceAsBytes(output), source, .{ .wire = &.{}, .transformed = transformed });
     if (pipeline.isNumpress() and T != f64) return error.TypeMismatch;
     try decodeWireInner(T, output, source, pipeline, transformed, decoder);
 }
@@ -429,10 +431,14 @@ fn as(comptime E: type, vector: anytype) @Vector(16 / @sizeOf(E), E) {
     return @bitCast(vector);
 }
 
-// Gathers planes back into values: byte i of value j is planes[i * count + j]. Sixteen values
-// a step: byte planes are interleaved into pairs, pairs into quads, and quads into eights.
-// `DecodedArrays` calls it after decoding a shuffled payload itself.
-pub fn unshuffle(comptime width: usize, output: []u8, planes: []const u8) void {
+/// Gathers byte planes back into values of `width` bytes: byte i of value j is
+/// `planes[i * count + j]`. `planes` must be as long as `output`, a whole number of values
+/// (`DecodedSizeMismatch`), and apart from it (`OverlappingBuffers`).
+pub fn unshuffle(comptime width: usize, output: []u8, planes: []const u8) error{ DecodedSizeMismatch, OverlappingBuffers }!void {
+    if (planes.len != output.len or output.len % width != 0) return error.DecodedSizeMismatch;
+    if (overlaps(output, planes)) return error.OverlappingBuffers;
+    // Sixteen values a step: byte planes are interleaved into pairs, pairs into quads, and quads
+    // into eights.
     const count = output.len / width;
     var value: usize = 0;
     while (value + 16 <= count) : (value += 16) {

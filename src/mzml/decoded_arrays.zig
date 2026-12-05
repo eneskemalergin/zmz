@@ -590,7 +590,7 @@ fn unshuffleGathered(self: *DecodedArrays, output: *Output, decoder: *zstd.Decod
     self.gathered.clearRetainingCapacity();
     try self.gathered.appendSlice(self.allocator, bytes);
     switch (output.encoding.primitive.size()) {
-        inline 4, 8 => |width| arrays.unshuffle(width, bytes, self.gathered.items),
+        inline 4, 8 => |width| try arrays.unshuffle(width, bytes, self.gathered.items),
         else => unreachable,
     }
 }
