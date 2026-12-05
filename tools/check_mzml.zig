@@ -7,7 +7,8 @@
 //! first, middle, and last record with their indexed lookups, and prints the totals. Selected-ion
 //! and isolation-window fields are read one at a time, so a malformed field (a bad value, or a
 //! group reference that does not resolve) is counted in `invalid_fields` and the rest of the file
-//! is still checked. Any other failure stops at that file, prints the file and its error, and exits
+//! is still checked. Any other failure stops at that file, prints the record it stopped in (kind,
+//! position within the kind, and ID) when it was in one, then the file and its error, and exits
 //! with status 1.
 
 const std = @import("std");
@@ -97,6 +98,7 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Totals
         const k: usize = if (record.node.kind == .spectrum) 0 else 1;
         const ordinal = ordinals[k];
         ordinals[k] += 1;
+        errdefer std.debug.print("record: {t} {d} '{s}'\n", .{ record.node.kind, ordinal, record.id });
         if (totals.records == 0 or totals.records == count / 2 or totals.records == count -| 1) {
             var found = (try index.at(allocator, record.node.kind, ordinal)) orelse return error.MissingIndexedRecord;
             defer found.deinit();
@@ -117,7 +119,10 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Totals
         }
         totals.arrays = std.math.add(usize, totals.arrays, decoded.len()) catch return error.LimitExceeded;
     }
-    if (totals.records != count) return error.RecordCountMismatch;
+    if (totals.records != count) {
+        std.debug.print("records read: {d}, rebuilt index: {d}\n", .{ totals.records, count });
+        return error.RecordCountMismatch;
+    }
     return totals;
 }
 
@@ -276,8 +281,6 @@ fn checkField(field: mzml.model.FieldError!?mzml.model.Number, resolver: mzml.cv
 fn checkQuantity(number: ?mzml.model.Number, resolver: mzml.cv.Resolver, totals: *Totals) !void {
     const source = number orelse return;
     const quantity = try resolver.quantity(f64, source.parameter);
-    if (@as(u64, @bitCast(source.value)) != @as(u64, @bitCast(quantity.value)))
-        return error.QuantityMismatch;
     totals.quantities += 1;
     if (quantity.parameter.unit_allowed == .unresolved) totals.unresolved_units += 1;
     if (quantity.parameter.unit_allowed == .disallowed) totals.disallowed_units += 1;

@@ -3,16 +3,20 @@
 const std = @import("std");
 const options = @import("check_test_options");
 
-// One MS2 spectrum whose peak intensity and lower isolation offset are malformed, beside a valid
-// m/z, charge, and target.
-const MALFORMED_FIELDS =
+// A document up to its run's opening tag.
+const HEAD =
     "<?xml version='1.0' encoding='UTF-8'?><mzML xmlns='http://psi.hupo.org/ms/mzml' version='1.1.0'>" ++
     "<cvList count='1'><cv id='MS' fullName='PSI-MS' URI='urn:test'/></cvList>" ++
     "<fileDescription><fileContent/></fileDescription>" ++
     "<softwareList count='1'><software id='s' version='1'/></softwareList>" ++
     "<instrumentConfigurationList count='1'><instrumentConfiguration id='ic'/></instrumentConfigurationList>" ++
     "<dataProcessingList count='1'><dataProcessing id='dp'/></dataProcessingList>" ++
-    "<run id='r' defaultInstrumentConfigurationRef='ic'><spectrumList count='1' defaultDataProcessingRef='dp'>" ++
+    "<run id='r' defaultInstrumentConfigurationRef='ic'>";
+
+// One MS2 spectrum whose peak intensity and lower isolation offset are malformed, beside a valid
+// m/z, charge, and target.
+const MALFORMED_FIELDS =
+    HEAD ++ "<spectrumList count='1' defaultDataProcessingRef='dp'>" ++
     "<spectrum id='scan=1' index='0' defaultArrayLength='0'>" ++
     "<cvParam cvRef='MS' accession='MS:1000511' name='ms level' value='2'/>" ++
     "<precursorList count='1'><precursor><isolationWindow>" ++
@@ -62,6 +66,27 @@ test "[cli] - [check-mzml]: stops at a file it cannot read, names it, and reject
     defer std.testing.allocator.free(usage.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, usage.term);
     try std.testing.expectEqualStrings("usage: zig build check-mzml -- FILE.mzML [FILE.mzML ...]\n", usage.stderr);
+}
+
+// Two spectra; the second declares both polarities.
+const CONFLICTING_POLARITY =
+    HEAD ++ "<spectrumList count='2' defaultDataProcessingRef='dp'>" ++
+    "<spectrum id='scan=1' index='0' defaultArrayLength='0'/>" ++
+    "<spectrum id='scan=2' index='1' defaultArrayLength='0'>" ++
+    "<cvParam cvRef='MS' accession='MS:1000130' name='positive scan'/>" ++
+    "<cvParam cvRef='MS' accession='MS:1000129' name='negative scan'/>" ++
+    "</spectrum></spectrumList></run></mzML>";
+
+test "[cli] - [check-mzml]: names the record a metadata failure stops at" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "conflict.mzML", .data = CONFLICTING_POLARITY });
+    const result = try runChecker(dir.dir, "conflict.mzML");
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
+    try std.testing.expectEqualStrings("", result.stdout);
+    try std.testing.expectEqualStrings("record: spectrum 1 'scan=2'\nconflict.mzML: ConflictingParameter\n", result.stderr);
 }
 
 const NO_METADATA = "metadata: scans=0 precursors=0 selected_ions=0 products=0 quantities=0 unresolved_units=0" ++
