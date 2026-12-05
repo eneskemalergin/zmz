@@ -1742,8 +1742,9 @@ noinline fn textRunAvx2(bytes: []const u8) usize {
     return if (mask == 0xffff_ffff) offset else offset + @ctz(~mask);
 }
 
-// Copies with at most two overlapping loads and stores of one width instead of a call: names and
-// values are mostly under 16 bytes, where calling memcpy costs more than the copy.
+// Copies with two overlapping 8- or 4-byte loads and stores, or byte copies below 4 bytes, instead
+// of a call: names and values are mostly under 16 bytes, where calling memcpy costs more than the
+// copy. Longer slices use memcpy.
 inline fn copyShort(destination: [*]u8, source: []const u8) void {
     const n = source.len;
     if (n > 16) return @memcpy(destination[0..n], source);

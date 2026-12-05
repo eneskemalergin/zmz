@@ -140,7 +140,8 @@ fn paramLine(self: *const Block, param: Param) Line {
     };
 }
 
-/// The value of the first param whose key equals `name` without regard to case.
+/// The value of the first param whose key equals `name` without regard to case. Params on lines
+/// before `BEGIN IONS`, which belong to this block, count; this applies to every accessor below.
 pub fn get(self: *const Block, name: []const u8) ?[]const u8 {
     for (self.params) |param| {
         if (std.ascii.eqlIgnoreCase(self.bytes[param.key_start..][0..param.key_len], name))

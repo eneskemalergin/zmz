@@ -20,7 +20,7 @@ RTINSECONDS=1834.12
 END IONS
 ```
 
-- The **header** is every line before the first `BEGIN IONS`. Lines between two blocks belong to the following block as its leading lines, and lines after the last block are the **trailer**.
+- The **header** is every line before the first `BEGIN IONS`. Lines between two blocks belong to the following block as its leading lines, and lines after the last block are the **trailer**. A `KEY=value` line among a block's leading lines is one of that block's params, so `get`, `title`, `precursors`, and the other accessors see it.
 - `BEGIN IONS` and `END IONS` match in any case. A UTF-8 byte-order mark at the start of the file is skipped; a UTF-16 or UTF-32 file is refused with `error.UnsupportedEncoding` rather than read as garbage.
 - A line ends at LF, at CR LF, or at a lone CR (files from old Mac tools), and the last line needs no line ending.
 - Inside a block each line is a **param** (`KEY=value`), a **comment** (starting with `#`, `;`, `!`, or `/`), blank, a marker, or a **peak**. Every other line inside a block counts as a peak, so a line zmz cannot read is never passed over in silence: it fails when you read the peaks.

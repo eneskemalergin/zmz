@@ -1,6 +1,6 @@
 //! The IDs of one record kind's index entries, kept compactly and found by ID. Most mzML IDs are
 //! fixed text around integers (`controllerType=0 controllerNumber=1 scan=17`), so an ID whose text
-//! matches the previous ID's is stored as the change of each integer, one or two bytes each; any
+//! matches the previous ID's is stored as the change of each integer, a zigzag varint each; any
 //! other ID, and the first of every block, is stored whole. Decoding an ID reads at most `BLOCK`
 //! records, and reading IDs in order reads one each. A position is the ID's insertion order, so
 //! positions and the map's keys are 32 bits. The module is internal: the mzML writer, mzML's

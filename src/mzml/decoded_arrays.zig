@@ -61,7 +61,9 @@ pub const Options = struct {
     array_bytes: usize = 192 * 1024 * 1024,
     /// Bounds the decoded typed bytes of all of a record's arrays together, each array counted in
     /// whole 8-byte words, so the memory one record takes does not grow with its array count.
-    /// The array storage this owner holds, kept for reuse between records, never exceeds it.
+    /// The value storage this owner keeps for reuse between records never exceeds it; a Zstandard
+    /// array's payload and Numpress buffers are bounded by `array_bytes` and kept only up to 1 MiB
+    /// each.
     /// Arrays are allocated from their declared lengths before their payloads are read, so a small
     /// compressed payload can claim the whole limit; lower it for untrusted files.
     record_array_bytes: usize = 512 * 1024 * 1024,
@@ -208,8 +210,9 @@ pub fn beginArray(
 }
 
 // source.next() returns the next logical text fragment, valid until the following call, and null
-// at the end; its errors pass through unchanged and take precedence, as do Base64 errors anywhere
-// in the text over zlib or Zstandard errors, and those over Numpress errors.
+// at the end. Source and Base64 errors are reported in text order, at the first one, without
+// reading further; a zlib, Zstandard, or Numpress error never hides a Base64 error of the same
+// array.
 pub fn decodeText(self: *DecodedArrays, source: anytype) !void {
     if (self.count == 0) return error.InvalidState;
     const output = &self.outputs.items[self.count - 1];
@@ -500,7 +503,7 @@ fn growCapped(list: *std.ArrayList(u8), allocator: std.mem.Allocator, needed: us
 }
 
 // Gathers a Zstandard array's Base64-decoded payload while its text arrives, then decodes it
-// whole. Source and Base64 errors come first, as the whole text is read before decoding.
+// whole. Source and Base64 errors come first, in text order, since decoding waits for the text.
 fn gatherText(self: *DecodedArrays, source: anytype) !void {
     const output = &self.outputs.items[self.count - 1];
     self.gathered.clearRetainingCapacity();

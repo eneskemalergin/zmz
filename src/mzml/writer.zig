@@ -43,13 +43,14 @@ pub const IndexOptions = struct {
 pub const ArrayPayload = union(enum) {
     /// Finished wire bytes, written as Base64.
     wire: []const u8,
-    /// Values encoded while they are written. File output streams every source, writing a
-    /// placeholder `encodedLength` as wide as the longest possible text and patching it after the
-    /// text, so it may carry leading zeros. Other output streams sources whose length is known
-    /// without encoding (primitives without compression) or after a counting pass (shuffled or
-    /// Numpress bytes without compression), and encodes zlib and Zstandard sources into the
-    /// source's encoder first, so a failing source writes nothing there. On file output, a source whose length is not known before encoding can stop a record
-    /// midway: on a Numpress value error, or when its text turns out longer than
+    /// Values encoded while they are written. A primitive source without compression has a known
+    /// length, written as its exact `encodedLength` on any output. For the others, file output
+    /// streams the source, writing a placeholder `encodedLength` as wide as the longest possible
+    /// text and patching it after the text, so it may carry leading zeros; other output counts
+    /// Numpress bytes without compression in a pass before the record, and encodes zlib and
+    /// Zstandard sources into the source's encoder first, so a failing source writes nothing
+    /// there. On file output, a source whose length is not known before encoding can stop a
+    /// record midway: on a Numpress value error, or when its text turns out longer than
     /// `Limits.text_bytes`. The writer then fails as for an output error.
     source: arrays.Source,
     /// Values pulled from the caller in pieces while written; the writer holds none of them.

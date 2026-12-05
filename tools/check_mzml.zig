@@ -4,10 +4,11 @@
 //! also opens that one as readers do by default (policy `open_embedded`), compares every entry
 //! with the rebuilt index, and compares the first, middle, and last records looked up through both.
 //! It then streams every record, resolving its metadata and decoding its arrays, compares the
-//! first, middle, and last record with their indexed lookups, and prints the totals. Selected-ion and isolation-window fields are read one at a
-//! time, so a malformed field is counted in `invalid_fields` and the rest of the file is still
-//! checked. Any other failure stops at that file, prints the file and its error, and exits with
-//! status 1.
+//! first, middle, and last record with their indexed lookups, and prints the totals. Selected-ion
+//! and isolation-window fields are read one at a time, so a malformed field (a bad value, or a
+//! group reference that does not resolve) is counted in `invalid_fields` and the rest of the file
+//! is still checked. Any other failure stops at that file, prints the file and its error, and exits
+//! with status 1.
 
 const std = @import("std");
 const mzml = @import("zmz").mzml;

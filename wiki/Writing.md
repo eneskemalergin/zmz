@@ -4,7 +4,7 @@
 
 ## The order of calls
 
-The writer enforces the document's shape. Calls out of order return `InvalidState`; a record list out of order, or a second list of the same kind, is `InvalidStructure`.
+The writer enforces the document's shape. Calls out of order return `InvalidState`; a record list out of order, or a second list of the same kind, is `InvalidStructure`. Either stops the writer, as any failure does: later calls return `FailedState`, and `diagnostic()` keeps the first failure, including a second `finish` after a successful one.
 
 ```mermaid
 stateDiagram-v2

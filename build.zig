@@ -241,8 +241,9 @@ fn configureLibraryModule(module: *std.Build.Module, library_kernels: Kernels, p
     if (library_kernels.fast_zlib) |object| module.addObject(object);
 }
 
-// One option for every CPU-specific path: Base64's AVX2, SHA-1's SHA extensions, zipir's
-// checksum kernels, and the x86-64-v3 zlib decoder, each chosen at run time under dispatch.
+// One option for every CPU-specific path: the AVX2 of Base64 and the XML text scan, SHA-1's SHA
+// extensions, zipir's checksum kernels, and the x86-64-v3 zlib and Zstandard decoders, each
+// chosen at run time under dispatch.
 fn buildKernels(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, backend: KernelBackend) Kernels {
     const zipir = b.dependency("zipir", .{ .target = target, .optimize = optimize, .@"kernel-backend" = backend }).module("zipir");
     const fast_zlib: FastZlib = if (backend == .portable or target.result.cpu.arch != .x86_64)

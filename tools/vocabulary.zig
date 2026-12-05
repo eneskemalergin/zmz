@@ -5,9 +5,10 @@
 //! commits: digests, versions, and counts filled in. `review` compares candidates with the
 //! bundled tables, failing on changes nobody reviewed. `history` records each resource's releases
 //! from lists of its OBO files, oldest first: when each term first appeared, became obsolete, and
-//! what it was called before. `generate` reviews, generates the tables twice, and writes
-//! `OUTPUT.zig` atomically only when both runs match. `scan` resolves the parameters of explicit
-//! mzML files and lists each term finding.
+//! what it was called before. `extend` records further releases onto a history already written.
+//! `generate` reviews, generates the tables twice, and writes `OUTPUT.zig` atomically only when
+//! both runs match. `scan` resolves the parameters of explicit mzML files and lists each term
+//! finding.
 //! Nothing uses the network; a failure prints its error and exits with status 1.
 
 const std = @import("std");

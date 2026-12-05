@@ -76,7 +76,7 @@ pub const Decoder = struct {
 
     /// Returns the text characters per update that always fit a window of `window` bytes with
     /// `take`: a quartet left from the previous update has at most 3 characters, so 4 per 3 bytes
-    /// fit.
+    /// fit. A window under 3 bytes gives 0, which fits nothing: give it 3 bytes or more.
     pub fn pieceFor(window: usize) usize {
         return window / 3 * 4;
     }

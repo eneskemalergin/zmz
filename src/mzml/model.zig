@@ -324,7 +324,8 @@ pub const RecordList = struct {
 };
 
 /// A spectrum or chromatogram with its complete child hierarchy. id, index, and
-/// `default_array_length` are parsed copies of node attributes (null when absent): writers use
+/// `default_array_length` are parsed copies of node attributes (index and the length null when
+/// absent; the reader requires id): writers use
 /// node, so edit node to change output and keep these fields consistent when reading the
 /// edited record. Helpers read modeled children, not extra containers kept in `Node.content`.
 pub const Record = struct {
