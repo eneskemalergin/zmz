@@ -17,7 +17,8 @@ pub const Source = seekable.Source;
 pub const Options = struct {
     /// Blocks in the index.
     records: usize = 16_000_000,
-    /// Bytes for titles and block spans.
+    /// Bytes for block spans (24 each) and titles: each distinct title's stored bytes, 16 for its
+    /// hash and share of the map, and 4 for its block.
     index_bytes: usize = 1024 * 1024 * 1024,
     /// The limits of reading the source, and of each block a lookup returns.
     limits: Reader.Limits = .{},
@@ -148,8 +149,10 @@ fn add(self: *IndexedReader, block: *const Block) Error!void {
     try self.entries.append(self.allocator, .{ .offset = block.offset, .first_line = block.first_line, .len = @intCast(block.bytes.len) });
     const title = block.title() orelse return;
     if (self.repeated.contains(title)) return;
-    try self.charge(title.len + @sizeOf(u32));
     const prepared = self.titles.prepare(title);
+    // A title costs its encoded bytes, its hash and share of the map (9 to 17 bytes, charged as
+    // 16, as mzML's index charges an ID), and its block position.
+    try self.charge(prepared.length + 16 + @sizeOf(u32));
     self.titles.add(self.allocator, title, prepared) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.DuplicateId => {
