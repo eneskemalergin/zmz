@@ -613,10 +613,10 @@ const DISPOSITIONS = [_]Disposition{
     .{ .family = 2, .terms = &.{"MS:1001479"}, .read = .blocked, .write = .blocked, .preservation = .supported, .reason = "The array API has no string primitive; retained source arrays can be re-emitted" },
     .{ .family = 4, .terms = &.{
         "MS:1000574", "MS:1000576", "MS:1002312", "MS:1002313", "MS:1002314", "MS:1002746", "MS:1002747", "MS:1002748",
-    }, .read = .supported, .write = .supported, .preservation = .supported, .reason = "Eight established pipelines in binary/encoding.zig; frozen writer bytes, Numpress vectors, and malformed-array tests" },
+        "MS:1003780", "MS:1003781", "MS:1003783", "MS:1003784", "MS:1003785",
+    }, .read = .supported, .write = .supported, .preservation = .supported, .reason = "binary/encoding.zig maps each term to a pipeline; frozen writer bytes, Numpress and Zstandard vectors, and malformed-array tests" },
     .{ .family = 4, .terms = &.{
-        "MS:1003088", "MS:1003089", "MS:1003090", "MS:1003780", "MS:1003781", "MS:1003782",
-        "MS:1003783", "MS:1003784", "MS:1003785", "MS:1003826",
+        "MS:1003088", "MS:1003089", "MS:1003090", "MS:1003782", "MS:1003826",
     }, .read = .blocked, .write = .blocked, .preservation = .supported, .reason = "No production implementation for these transforms; ontology recognition does not enable payload operations" },
 };
 
@@ -1286,6 +1286,21 @@ test "[property] - [vocabulary coverage]: every active monitored term has one re
         try std.testing.expectEqual(entry.family, try monitored(resource, term));
     };
     for (mzml.cv.Resolver.BUNDLED) |*bundled| try std.testing.expectEqualDeep(bundled.identity.counts, resourceCounts(bundled));
+}
+
+test "[property] - [vocabulary coverage]: an encoding term is supported exactly when the library decodes it" {
+    for (DISPOSITIONS) |entry| {
+        // Array roles select no bytes; the primitives and codecs do.
+        if (entry.family == 1) continue;
+        for (entry.terms) |id| {
+            const decoded = switch (mzml.model.encodingTerm(id) orelse return error.TestUnexpectedResult) {
+                .primitive, .compression => true,
+                .unsupported => false,
+            };
+            try std.testing.expectEqual(decoded, entry.read == .supported);
+            try std.testing.expectEqual(decoded, entry.write == .supported);
+        }
+    }
 }
 
 test "[property] - [vocabulary manifest]: matches pinned identities and rejects invalid metadata" {
