@@ -5,9 +5,11 @@
 //! charges, retention times, scans, and peaks with their fragment charges), copies every part
 //! through the writer and compares the copy's hash with the file's, compares the first, middle,
 //! and last block with their indexed lookups, and prints the totals. A value that does not parse is
-//! counted in `invalid_values`, the first one named with its line and field, and the rest of the
-//! file is still checked. Any other failure stops at that file, prints the file, its error, and the
-//! saved diagnostic, and exits with status 1.
+//! counted in `invalid_values`, the first one in the file named with its line and field, and the
+//! rest of the file is still checked. A peak's third column is read as a fragment charge; one that
+//! is not a charge may be an annotation or a malformed charge, which cannot be told apart, so its
+//! block is counted in `unread_third_columns`, not as an invalid value. Any other failure stops at
+//! that file, prints the file, its error, and the saved diagnostic, and exits with status 1.
 
 const std = @import("std");
 const mgf = @import("zmz").mgf;
@@ -31,9 +33,14 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         };
         try output.interface.print("{s}: blocks={d} peaks={d} lookups={d} copy=exact\n", .{ path, totals.blocks, totals.peaks, totals.lookups });
-        try output.interface.print("values: titles={d} precursors={d} charges={d} retention_times={d} scans={d} invalid_values={d}\n", .{
-            totals.titles, totals.precursors, totals.charges, totals.retention_times, totals.scans, totals.invalid_values,
-        });
+        try output.interface.print(
+            "values: titles={d} precursors={d} charges={d} retention_times={d} scans={d} invalid_values={d}" ++
+                " fragment_charges={d} unread_third_columns={d}\n",
+            .{
+                totals.titles,         totals.precursors,       totals.charges,              totals.retention_times, totals.scans,
+                totals.invalid_values, totals.fragment_charges, totals.unread_third_columns,
+            },
+        );
         if (totals.first_invalid) |first| try output.interface.print("first invalid value: {f}\n", .{first});
         try output.interface.flush();
     }
@@ -49,12 +56,20 @@ const Totals = struct {
     retention_times: usize = 0,
     scans: usize = 0,
     invalid_values: usize = 0,
+    fragment_charges: usize = 0,
+    unread_third_columns: usize = 0,
     first_invalid: ?mgf.Diagnostic = null,
 
-    // Counts a value that did not parse, keeping the first block's report.
-    fn invalid(self: *Totals, block: *const mgf.Block) void {
+    // Counts a value that did not parse and keeps its report when it is the earliest in the file.
+    // Blocks arrive in file order, so only reports of one block compete, by their line.
+    fn invalid(self: *Totals, report: ?mgf.Diagnostic) void {
         self.invalid_values += 1;
-        if (self.first_invalid == null) self.first_invalid = block.diagnostic();
+        const found = report orelse return;
+        if (self.first_invalid) |first| {
+            const earlier = found.line != null and first.line != null and found.line.? < first.line.?;
+            if (!earlier) return;
+        }
+        self.first_invalid = found;
     }
 };
 
@@ -85,9 +100,11 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, report:
     defer intensity.deinit(allocator);
     var charge: std.ArrayList(i32) = .empty;
     defer charge.deinit(allocator);
+    var charges: std.ArrayList(i32) = .empty;
+    defer charges.deinit(allocator);
     while (try reader.next()) |block| : (totals.blocks += 1) {
         try writer.copy(block);
-        try readValues(allocator, block, &totals, &mz, &intensity, &charge);
+        try readValues(allocator, block, &totals, &mz, &intensity, &charge, &charges);
         if (count != 0 and std.mem.indexOfScalar(usize, &probes, totals.blocks) != null) {
             var found = (try index.at(allocator, totals.blocks)) orelse return error.IndexMismatch;
             defer found.deinit();
@@ -116,52 +133,86 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, report:
     return totals;
 }
 
-// Reads every value of one block, counting each that does not parse.
-fn readValues(allocator: std.mem.Allocator, block: *mgf.Block, totals: *Totals, mz: *std.ArrayList(f64), intensity: *std.ArrayList(f64), charge: *std.ArrayList(i32)) !void {
+// Reads every value of one block, counting each that does not parse. A block keeps only the first
+// report its accessors save, so each accessor reads its own copy of the block and every failure
+// reports its own line.
+fn readValues(
+    allocator: std.mem.Allocator,
+    block: *const mgf.Block,
+    totals: *Totals,
+    mz: *std.ArrayList(f64),
+    intensity: *std.ArrayList(f64),
+    charge: *std.ArrayList(i32),
+    charges: *std.ArrayList(i32),
+) !void {
     if (block.title() != null) totals.titles += 1;
-    var precursors = block.precursors();
-    while (true) {
-        const found = precursors.next() catch {
-            totals.invalid(block);
-            break;
-        } orelse break;
-        _ = found;
-        totals.precursors += 1;
-    }
-    var charge_buffer: [64]i32 = undefined;
-    if (block.charges(&charge_buffer)) |found| {
-        if (found) |values| totals.charges += values.len;
-    } else |_| totals.invalid(block);
-    if (block.retentionTimes()) |found| {
-        var times = found;
+    {
+        var copy = block.*;
+        var precursors = copy.precursors();
         while (true) {
-            _ = (times.next() catch {
-                totals.invalid(block);
+            _ = precursors.next() catch {
+                totals.invalid(copy.diagnostic());
                 break;
-            }) orelse break;
-            totals.retention_times += 1;
+            } orelse break;
+            totals.precursors += 1;
         }
     }
-    if (block.scans()) |found| {
-        var scans = found;
-        while (true) {
-            _ = (scans.next() catch {
-                totals.invalid(block);
+    // A CHARGE list may hold any number of items: the buffer doubles until the list fits.
+    try charges.resize(allocator, @max(charges.items.len, 64));
+    while (true) {
+        var copy = block.*;
+        if (copy.charges(charges.items)) |found| {
+            if (found) |values| totals.charges += values.len;
+            break;
+        } else |err| switch (err) {
+            error.OutputTooSmall => try charges.resize(allocator, charges.items.len * 2),
+            error.InvalidValue, error.Overflow => {
+                totals.invalid(copy.diagnostic());
                 break;
-            }) orelse break;
-            totals.scans += 1;
+            },
+        }
+    }
+    {
+        var copy = block.*;
+        if (copy.retentionTimes()) |found| {
+            var times = found;
+            while (true) {
+                _ = (times.next() catch {
+                    totals.invalid(copy.diagnostic());
+                    break;
+                }) orelse break;
+                totals.retention_times += 1;
+            }
+        }
+    }
+    {
+        var copy = block.*;
+        if (copy.scans()) |found| {
+            var scans = found;
+            while (true) {
+                _ = (scans.next() catch {
+                    totals.invalid(copy.diagnostic());
+                    break;
+                }) orelse break;
+                totals.scans += 1;
+            }
         }
     }
     const count = block.peakCount();
     try mz.resize(allocator, count);
     try intensity.resize(allocator, count);
     try charge.resize(allocator, count);
-    // The peaks first, so a block's first report is a peak that does not parse; then their
-    // fragment charges, where a third column that is not a charge (an annotation) is not counted.
-    const read = block.readPeaks(.{ .mz = mz.items, .intensity = intensity.items }) catch {
-        totals.invalid(block);
-        return;
-    };
-    totals.peaks += read;
-    _ = block.readPeaks(.{ .mz = mz.items, .intensity = intensity.items, .charge = charge.items }) catch {};
+    {
+        var copy = block.*;
+        const read = copy.readPeaks(.{ .mz = mz.items, .intensity = intensity.items }) catch {
+            totals.invalid(copy.diagnostic());
+            return;
+        };
+        totals.peaks += read;
+    }
+    // The third column as fragment charges; a peak without one reads as zero.
+    var copy = block.*;
+    if (copy.readPeaks(.{ .mz = mz.items, .intensity = intensity.items, .charge = charge.items })) |_| {
+        for (charge.items) |value| totals.fragment_charges += @intFromBool(value != 0);
+    } else |_| totals.unread_third_columns += 1;
 }

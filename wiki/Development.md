@@ -67,7 +67,7 @@ For each file it rebuilds the index from the records. When the file carries an i
 zig build check-mgf -Doptimize=ReleaseFast -- peaks.mgf
 ```
 
-For each file it builds the index, reads every block and every value (precursors, charges, retention times, scans, peaks and their fragment charges), copies every part through the writer and checks the copy hashes like the file, and compares the first, middle, and last blocks with their lookups. A value that does not parse is counted, and the first one is printed with its line; a structural failure (a nested or missing marker, a limit) stops the file with its diagnostic and exits with status 1.
+For each file it builds the index, reads every block and every value (precursors, charges, retention times, scans, peaks and their fragment charges), copies every part through the writer and checks the copy hashes like the file, and compares the first, middle, and last blocks with their lookups. A value that does not parse is counted, and the first one in the file is printed with its line. A peak's third column is read as a fragment charge: `fragment_charges` counts the peaks that have one, and `unread_third_columns` the blocks whose third column is something else, which may be an annotation or a malformed charge, since the two cannot be told apart. A structural failure (a nested or missing marker, a limit) stops the file with its diagnostic and exits with status 1.
 
 > [!TIP]
 > Got a file that zmz reads wrong, or refuses? That is the most useful bug report there is. Run `check-mzml` on it and attach the output to an issue; even without the file, the diagnostic usually says enough to start.
