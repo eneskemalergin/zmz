@@ -29,6 +29,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 
 ### Fixed
 
+- **Writing:** a `schemaLocation` attribute given by its local name and the XML Schema instance namespace makes the writer declare `xsi` on its tag. When an earlier attribute of that tag had already used `xsi` under an inherited binding to another namespace, the declaration silently moved that attribute into the XML Schema instance namespace; the write now fails with `InvalidNamespace`.
 - **mzML 1.0 metadata:** `Record.polarity` and `Record.representation` read their flags from the spectrum, its `spectrumDescription`, or the description's `scan`, each of which the 1.0 schema allows; declarations in more than one of them must agree (`ConflictingParameter`). Polarity was read only from the scan and the centroid or profile flag only from the description, so a file that placed either elsewhere returned null.
 - **MGF diagnostics:** a cancelled read reports `canceled` (ZMZ0028) and `FailedState` reports `invalid_state` (ZMZ0014), as in mzML; both reported `io_failed`.
 - **MGF limits:** `Reader.init` refuses a `line_bytes` above 1 GiB with `InvalidOptions`; a longer line could overflow the number parser's exponent count.

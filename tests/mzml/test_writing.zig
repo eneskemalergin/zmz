@@ -697,6 +697,55 @@ test "[failure] - [mzML writer]: a parameter attribute repeating a fixed field i
     try std.testing.expectError(error.FailedState, writer.endList());
 }
 
+test "[failure] - [mzML writer]: refuses a schemaLocation that would rebind xsi under an attribute already written" {
+    const xmlns = "http://www.w3.org/2000/xmlns/";
+    const xsi = "http://www.w3.org/2001/XMLSchema-instance";
+    // The document binds xsi to another namespace, so a record's xsi:note is in that one.
+    const header: mzml.model.Header = .{
+        .document = .{ .kind = .mzml, .attributes = &.{.{ .name = "xmlns:xsi", .value = "urn:other", .namespace_uri = xmlns }} },
+        .run = .{ .kind = .run },
+    };
+    const location: mzml.model.Attribute = .{ .name = "schemaLocation", .value = "urn:a a.xsd", .namespace_uri = xsi };
+    {
+        var bytes: [4096]u8 = undefined;
+        var sink = std.Io.Writer.fixed(&bytes);
+        var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+        defer writer.deinit();
+        try writer.writeHeader(header);
+        try writer.beginList(.spectrum_list, 1, "dp");
+        try std.testing.expectError(error.InvalidNamespace, writer.writeRecord(.{
+            .kind = .spectrum,
+            .attributes = &.{
+                .{ .name = "id", .value = "scan=1" },
+                .{ .name = "index", .value = "0" },
+                .{ .name = "xsi:note", .value = "keep", .namespace_uri = "urn:other" },
+                location,
+            },
+        }));
+        try std.testing.expectError(error.FailedState, writer.endList());
+    }
+    {
+        // Without an earlier use of the prefix on its tag, the record declares xsi for itself.
+        var bytes: [4096]u8 = undefined;
+        var sink = std.Io.Writer.fixed(&bytes);
+        var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+        defer writer.deinit();
+        try writer.writeHeader(header);
+        try writer.beginList(.spectrum_list, 1, "dp");
+        try writer.writeRecord(.{
+            .kind = .spectrum,
+            .attributes = &.{ .{ .name = "id", .value = "scan=1" }, .{ .name = "index", .value = "0" }, location },
+        });
+        try writer.endList();
+        try writer.finish();
+        try std.testing.expect(std.mem.indexOf(
+            u8,
+            sink.buffered(),
+            "<spectrum id=\"scan=1\" index=\"0\" xmlns:xsi=\"" ++ xsi ++ "\" xsi:schemaLocation=\"urn:a a.xsd\"/>",
+        ) != null);
+    }
+}
+
 test "[integration] - [mzML writer]: preserves metadata and records through a plain rewrite" {
     var bytes: [8192]u8 = undefined;
     var sink = std.Io.Writer.fixed(&bytes);

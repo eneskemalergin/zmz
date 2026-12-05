@@ -2231,6 +2231,19 @@ pub const Writer = struct {
             if (std.mem.eql(u8, self.namespace_bytes.items[binding.prefix_start..][0..binding.prefix_len], actual_prefix))
                 return self.fail(error.DuplicateAttribute);
         }
+        // A declaration binds its prefix for the whole tag, so one that follows an attribute with
+        // that prefix would move the attribute out of the namespace it was checked in.
+        if (prefix != null) {
+            var position = frame.attribute_start;
+            while (position < self.attribute_names.items.len) {
+                const length = std.mem.bytesToValue(usize, self.attribute_names.items[position..][0..@sizeOf(usize)]);
+                position += @sizeOf(usize);
+                const name = self.attribute_names.items[position..][0..length];
+                if (name.len > actual_prefix.len and name[actual_prefix.len] == ':' and std.mem.startsWith(u8, name, actual_prefix))
+                    return self.fail(error.InvalidNamespace);
+                position += length;
+            }
+        }
         const prefix_start = self.namespace_bytes.items.len;
         self.namespace_bytes.appendSlice(self.allocator, actual_prefix) catch return self.fail(error.OutOfMemory);
         const uri_start = self.namespace_bytes.items.len;
@@ -3498,6 +3511,25 @@ test "[failure] - [mzML XML writer]: rejects undeclared namespace names" {
         try writer.startElement("p:child");
         try std.testing.expectError(error.InvalidNamespace, writer.endElement());
     }
+}
+
+test "[failure] - [mzML XML writer]: refuses to rebind a prefix an attribute of the same tag used" {
+    var output: [256]u8 = undefined;
+    var sink = std.Io.Writer.fixed(&output);
+    var writer = Writer.init(std.testing.allocator, &sink, .{});
+    defer writer.deinit();
+
+    try writer.startDocument();
+    try writer.startElement("mzML");
+    try writer.namespace(null, NAMESPACE);
+    try writer.namespace("p", "urn:outer");
+    try writer.startElement("run");
+    try writer.attribute("id", "r");
+    try writer.attribute("p:note", "keep");
+    // A prefix no attribute of this tag used may still be declared after them.
+    try writer.namespace("q", "urn:q");
+    try std.testing.expectError(error.InvalidNamespace, writer.namespace("p", "urn:inner"));
+    try std.testing.expectError(error.InvalidNamespace, writer.attribute("q:later", "1"));
 }
 
 test "[failure] - [mzML XML cursor]: rejects a lone UTF-16 surrogate after the root" {
