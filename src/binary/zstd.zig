@@ -130,9 +130,10 @@ pub const Compressor = struct {
         self.open = .none;
     }
 
-    /// Ends the frame begun by `startWriter`. The frame is closed even when a write fails.
+    /// Ends the frame begun by `startWriter`. The frame is closed even when a write fails. A
+    /// frame begun by `start` is `InvalidState` and stays open for `finish`.
     pub fn finishWriter(self: *Compressor) (std.Io.Writer.Error || error{InvalidState})!void {
-        if (self.open == .none) return error.InvalidState;
+        if (self.open != .writer) return error.InvalidState;
         self.open = .none;
         _ = try self.state.finish();
     }

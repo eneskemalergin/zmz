@@ -209,9 +209,10 @@ pub const Compressor = struct {
         self.open = .none;
     }
 
-    /// Ends the stream begun by `startWriter`. The stream is closed even when a write fails.
+    /// Ends the stream begun by `startWriter`. The stream is closed even when a write fails. A
+    /// stream begun by `start` is `InvalidState` and stays open for `finish`.
     pub fn finishWriter(self: *Compressor) (std.Io.Writer.Error || error{InvalidState})!void {
-        if (self.open == .none) return error.InvalidState;
+        if (self.open != .writer) return error.InvalidState;
         self.open = .none;
         _ = try self.state.finish();
     }

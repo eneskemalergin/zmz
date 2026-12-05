@@ -193,3 +193,24 @@ test "[failure] - [zstd]: refuses aliasing, and a one-call compression that runs
     var back: [noise.len]u8 = undefined;
     try std.testing.expectEqualSlices(u8, &noise, try zstd.decompress(&back, try compressor.compress(&output, &noise)));
 }
+
+test "[failure] - [zstd]: compressor calls out of order fail with InvalidState" {
+    var compressor = try zstd.Compressor.init(std.testing.allocator, .fast);
+    defer compressor.deinit();
+    try std.testing.expectError(error.InvalidState, compressor.finish());
+    try std.testing.expectError(error.InvalidState, compressor.finishWriter());
+    var output: [64]u8 = undefined;
+    const source = try compressor.start(&output, 3);
+    // finishWriter ends a startWriter frame; this one stays open for finish.
+    try std.testing.expectError(error.InvalidState, compressor.finishWriter());
+    try source.writeAll("abc");
+    var plain: [3]u8 = undefined;
+    try std.testing.expectEqualStrings("abc", try zstd.decompress(&plain, try compressor.finish()));
+    try std.testing.expectError(error.InvalidState, compressor.finish());
+    // finish returns start's output, which a startWriter frame does not have.
+    var sink = std.Io.Writer.fixed(&output);
+    _ = try compressor.startWriter(&sink, null);
+    try std.testing.expectError(error.InvalidState, compressor.finish());
+    try compressor.finishWriter();
+    try std.testing.expectError(error.InvalidState, compressor.finishWriter());
+}

@@ -528,8 +528,12 @@ test "[failure] - [zlib]: streaming calls out of order fail with InvalidState" {
     try std.testing.expectError(error.InvalidState, compressor.finish());
     try std.testing.expectError(error.InvalidState, compressor.finishWriter());
     var output: [64]u8 = undefined;
-    _ = try compressor.start(&output);
-    _ = try compressor.finish();
+    const source = try compressor.start(&output);
+    // finishWriter ends a startWriter stream; this one stays open for finish.
+    try std.testing.expectError(error.InvalidState, compressor.finishWriter());
+    try source.writeAll("abc");
+    var plain: [3]u8 = undefined;
+    try std.testing.expectEqualStrings("abc", try zlib.decompress(&plain, try compressor.finish()));
     try std.testing.expectError(error.InvalidState, compressor.finish());
     // finish returns start's output, which a startWriter stream does not have.
     var sink = std.Io.Writer.fixed(&output);
