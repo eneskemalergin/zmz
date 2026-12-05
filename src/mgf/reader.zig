@@ -197,7 +197,7 @@ fn run(self: *Reader, start_which: Which) Error!bool {
                 self.stage = .in_block;
                 return true;
             }
-            try self.checkBudget(which, part.bytes.items.len + end);
+            try self.checkBudget(which, part.bytes.items.len + end, line.number, line.input_offset);
             self.advance(end - position);
             const stop = try self.handle(&which, line);
             position = end;
@@ -209,7 +209,7 @@ fn run(self: *Reader, start_which: Which) Error!bool {
         }
         // The rest is a line whose end is not here yet; it counts against the part's budget once
         // complete (checkPending), when it is known whether it is the header's first marker.
-        try self.checkBudget(which, self.partOf(which).bytes.items.len + position);
+        try self.checkBudget(which, self.partOf(which).bytes.items.len + position, self.line_number, self.offset);
         try self.copy(which, available[0..position]);
         if (position < available.len) {
             const part = self.partOf(which);
@@ -265,10 +265,11 @@ fn continuePending(self: *Reader, which: Which) Error!Continued {
 }
 
 // A pending line counts against its part's budget once it is complete, as a line read whole does:
-// the header's first marker belongs to the block, not the header.
+// the header's first marker belongs to the block, not the header. The reader has moved past the
+// line by then, so a failure is reported at the line's own number and offset.
 fn checkPending(self: *Reader, which: Which, line: RawLine) Error!void {
     if (which == .head and Block.classify(stripBom(line).text, false) == .begin) return;
-    try self.checkBudget(which, self.partOf(which).bytes.items.len);
+    try self.checkBudget(which, self.partOf(which).bytes.items.len, line.number, line.input_offset);
 }
 
 fn extendPending(self: *Reader, which: Which, available: []const u8, take: usize) Error!void {
@@ -368,10 +369,10 @@ fn copy(self: *Reader, which: Which, bytes: []const u8) Error!void {
     try self.partOf(which).bytes.appendSlice(self.allocator, bytes);
 }
 
-fn checkBudget(self: *Reader, which: Which, needed: usize) Error!void {
+fn checkBudget(self: *Reader, which: Which, needed: usize, line: u64, offset: u64) Error!void {
     const budget = self.budgetOf(which);
     if (needed > budget.bytes)
-        return self.fail(error.LimitExceeded, self.line_number, self.offset, .{ .limit = .{ .name = budget.name, .maximum = budget.bytes, .needed = needed } });
+        return self.fail(error.LimitExceeded, line, offset, .{ .limit = .{ .name = budget.name, .maximum = budget.bytes, .needed = needed } });
 }
 
 fn lineLimit(self: *Reader, needed: usize) Error {

@@ -29,6 +29,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 
 ### Fixed
 
+- **MGF limit reports:** a `header_bytes` or `block_bytes` failure names the line that passed the limit, by its own number and offset, whatever the input reader's buffer size. A line that arrived across buffer refills was reported as the line after it.
 - **Compressors:** `zlib.Compressor.finishWriter` and `zstd.Compressor.finishWriter` return `InvalidState` for a stream begun by `start`, which stays open for `finish`. They ended it instead: the zlib one reported success and left `finish` to fail, and the Zstandard one failed with `WriteFailed` when a content size had been given.
 - **Vocabulary review:** `zig build vocabulary -- review` reports the five Zstandard encodings (`MS:1003780`, `MS:1003781`, `MS:1003783` to `MS:1003785`) as supported for reading and writing; it reported them as blocked, as before the library read them.
 - **Writing:** a `schemaLocation` attribute given by its local name and the XML Schema instance namespace makes the writer declare `xsi` on its tag. When an earlier attribute of that tag had already used `xsi` under an inherited binding to another namespace, the declaration silently moved that attribute into the XML Schema instance namespace; the write now fails with `InvalidNamespace`.

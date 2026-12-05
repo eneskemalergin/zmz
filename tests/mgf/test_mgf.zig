@@ -122,18 +122,23 @@ test "[failure] - [MGF reading]: reports nested, stray, and unterminated markers
 }
 
 test "[failure] - [MGF reading]: names the line, block, and header limits" {
-    const cases = [_]struct { source: []const u8, limits: mgf.Reader.Limits, name: mgf.Diagnostic.Limit }{
-        .{ .source = "BEGIN IONS\nTITLE=0123456789\nEND IONS\n", .limits = .{ .line_bytes = 12 }, .name = .line_bytes },
-        .{ .source = "BEGIN IONS\nTITLE=a\nEND IONS\n", .limits = .{ .block_bytes = 20 }, .name = .block_bytes },
-        .{ .source = "BEGIN IONS\nTITLE=a\n1 2\nEND IONS\n", .limits = .{ .lines = 3 }, .name = .lines },
-        .{ .source = "COM=0123456789\nBEGIN IONS\nEND IONS\n", .limits = .{ .header_bytes = 8 }, .name = .header_bytes },
+    // Each report names the line that passed the limit: its number, its offset, and the size reached.
+    const cases = [_]struct { source: []const u8, limits: mgf.Reader.Limits, name: mgf.Diagnostic.Limit, line: u64, offset: u64, needed: u64 }{
+        .{ .source = "BEGIN IONS\nTITLE=0123456789\nEND IONS\n", .limits = .{ .line_bytes = 12 }, .name = .line_bytes, .line = 2, .offset = 11, .needed = 17 },
+        .{ .source = "BEGIN IONS\nTITLE=a\nEND IONS\n", .limits = .{ .block_bytes = 20 }, .name = .block_bytes, .line = 3, .offset = 19, .needed = 28 },
+        .{ .source = "BEGIN IONS\nTITLE=a\n1 2\nEND IONS\n", .limits = .{ .lines = 3 }, .name = .lines, .line = 4, .offset = 23, .needed = 4 },
+        .{ .source = "COM=0123456789\nBEGIN IONS\nEND IONS\n", .limits = .{ .header_bytes = 8 }, .name = .header_bytes, .line = 1, .offset = 0, .needed = 15 },
     };
     for (cases) |case| {
         var input = std.Io.Reader.fixed(case.source);
         var reader = try mgf.Reader.init(std.testing.allocator, &input, .{ .limits = case.limits });
         defer reader.deinit();
         try std.testing.expectError(error.LimitExceeded, reader.next());
-        try std.testing.expectEqual(case.name, reader.diagnostic().?.detail.limit.name);
+        const report = reader.diagnostic().?;
+        try std.testing.expectEqual(case.name, report.detail.limit.name);
+        try std.testing.expectEqual(case.line, report.line.?);
+        try std.testing.expectEqual(case.offset, report.offset.?);
+        try std.testing.expectEqual(case.needed, report.detail.limit.needed.?);
     }
     var input = std.Io.Reader.fixed("");
     try std.testing.expectError(error.InvalidOptions, mgf.Reader.init(std.testing.allocator, &input, .{ .limits = .{ .lines = 0 } }));
@@ -645,19 +650,26 @@ fn expectSameThroughBufferWith(source: []const u8, buffer_len: usize, directory:
     defer chunked.deinit();
     const expected_header = whole.header() catch |err| {
         try std.testing.expectError(err, chunked.header());
+        try expectSameReport(whole.diagnostic().?, chunked.diagnostic().?);
         return;
     };
     try expectSameBlock(expected_header, try chunked.header());
     while (true) {
         const expected = whole.next() catch |err| {
             try std.testing.expectError(err, chunked.next());
-            try std.testing.expectEqual(whole.diagnostic().?.line, chunked.diagnostic().?.line);
+            try expectSameReport(whole.diagnostic().?, chunked.diagnostic().?);
             return;
         } orelse break;
         try expectSameBlock(expected, (try chunked.next()).?);
     }
     try std.testing.expectEqual(@as(?*mgf.Block, null), try chunked.next());
     try expectSameBlock(whole.trailer(), chunked.trailer());
+}
+
+fn expectSameReport(expected: mgf.Diagnostic, actual: mgf.Diagnostic) !void {
+    try std.testing.expectEqual(expected.line, actual.line);
+    try std.testing.expectEqual(expected.offset, actual.offset);
+    try std.testing.expectEqual(expected.detail, actual.detail);
 }
 
 fn expectSameBlock(expected: *const mgf.Block, actual: *const mgf.Block) !void {
@@ -684,6 +696,12 @@ test "[property] - [MGF reading]: lines and line breaks split across every refil
     // The header's limit counts the same lines whether its first marker arrives whole or in pieces.
     const header = "-5 7\nRTINSECONDS=1,2\nBEGIN IONS\nTITLE=a\n1 2\nEND IONS\n";
     for (1..41) |buffer_len| try expectSameThroughBufferWith(header, buffer_len, directory.dir, .{ .header_bytes = 21 });
+    // A line that passes the header's or the block's limit is reported at its own number and
+    // offset, with the same need, whether it arrives whole or across refills.
+    for (1..41) |buffer_len| {
+        try expectSameThroughBufferWith(header, buffer_len, directory.dir, .{ .header_bytes = 20 });
+        try expectSameThroughBufferWith(header, buffer_len, directory.dir, .{ .block_bytes = 12 });
+    }
 }
 
 test "[edge] - [MGF reading]: reads LF, CR LF, and lone CR line endings, and a last line without one" {
