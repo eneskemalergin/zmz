@@ -32,7 +32,9 @@ pub const Options = struct {
     index_bytes: usize = 256 * 1024 * 1024,
     /// Largest raw XML record span a lookup reads.
     record_span_bytes: usize = 256 * 1024 * 1024,
-    /// Bounded backward search for `indexListOffset` when opening an embedded index.
+    /// Bounded backward search for `indexListOffset` when opening an embedded index. The search
+    /// also takes a bounded number of steps for each of these bytes, and a tail that uses them up
+    /// is `MissingIndex`.
     tail_bytes: usize = 64 * 1024,
     /// Applies to headers and returned records; index building skips payload text.
     reader: StreamReader.Options = .{},
@@ -337,12 +339,17 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
     var index_start: ?u64 = null;
     var trailer_options = self.options.reader;
     trailer_options.limits = self.trailerLimits();
-    while (offsetTag(tail[0..search_end], endian)) |start| {
+    // One allowance for every candidate, spent by checking a footer's shape and by parsing one,
+    // so the search costs a fixed multiple of the tail whatever the tail holds.
+    var work: usize = tail.len *| TAIL_WORK;
+    while (work != 0) {
+        const start = offsetTag(tail[0..search_end], endian) orelse break;
         search_end = start;
         const physical_start = tail_start + start;
         if (physical_start < prefix_len) continue;
-        if (!footerShape(tail, start, endian)) continue;
+        if (!footerShape(tail, start, endian, &work)) continue;
         const length = std.math.add(usize, prefix_len, tail.len - start) catch return error.LimitExceeded;
+        work -|= length;
         const bytes = try self.allocator.alloc(u8, length);
         defer self.allocator.free(bytes);
         @memcpy(bytes[0..prefix_len], prefix);
@@ -565,16 +572,26 @@ fn offsetTag(bytes: []const u8, endian: ?std.builtin.Endian) ?usize {
             if (unit == '<') return before;
             if (unit == '/' or unit == '>' or unit <= ' ') break;
         }
+        // The walk met no '<', so a name it passed over would walk to the same place and be
+        // refused too: the search goes on before it, and each byte is walked once.
+        end = before;
     }
     return null;
 }
 
+// The steps the embedded-index search may spend per byte of the tail it searches. A file's own
+// footer is checked in one pass over what follows it, and a stray candidate fails at its first
+// wrong tag, so the allowance runs out only on a tail built to be searched again and again; the
+// search then ends without an index.
+const TAIL_WORK = 8;
+
 // Whether the tail from an indexListOffset candidate has the only shape a footer can have:
 // the offset, fileChecksum, and the end of indexedmzML, apart only by whitespace, comments, and
-// processing instructions, then nothing else. A decoy fails at its first wrong tag, so the
-// search stays linear in the tail; the parse that follows still decides.
-fn footerShape(bytes: []const u8, start: usize, endian: ?std.builtin.Endian) bool {
-    var shape: FooterShape = .{ .bytes = bytes, .endian = endian, .position = start };
+// processing instructions, then nothing else. Each code unit passed takes one step from `work`,
+// which every candidate shares, and the check fails when none is left; the parse that follows
+// still decides.
+fn footerShape(bytes: []const u8, start: usize, endian: ?std.builtin.Endian, work: *usize) bool {
+    var shape: FooterShape = .{ .bytes = bytes, .endian = endian, .position = start, .work = work };
     return shape.element("indexListOffset") and shape.space() and
         shape.element("fileChecksum") and shape.space() and
         shape.tag(true, "indexedmzML") != .none and shape.space() and shape.position == bytes.len;
@@ -584,19 +601,23 @@ const FooterShape = struct {
     bytes: []const u8,
     endian: ?std.builtin.Endian,
     position: usize,
+    // Steps left, shared with the other candidates of the search.
+    work: *usize,
 
     fn width(self: *const FooterShape) usize {
         return if (self.endian != null) 2 else 1;
     }
 
+    // Null at the end of the input, and once no steps are left, which ends every scan.
     fn peek(self: *const FooterShape, ahead: usize) ?u16 {
         const offset = self.position + ahead * self.width();
-        if (offset + self.width() > self.bytes.len) return null;
+        if (self.work.* == 0 or offset + self.width() > self.bytes.len) return null;
         return codeUnit(self.bytes, offset, self.endian);
     }
 
     fn skip(self: *FooterShape, units: usize) void {
         self.position += units * self.width();
+        self.work.* -|= units;
     }
 
     fn startsWith(self: *const FooterShape, text: []const u8) bool {
@@ -650,7 +671,7 @@ const FooterShape = struct {
         }
         const name_start = self.position;
         while (self.peek(0)) |unit| : (self.skip(1)) {
-            if (unit == '>' or unit == '/' or unit == ' ' or unit == '\t' or unit == '\r' or unit == '\n') break;
+            if (unit == '>' or unit == '/' or unit == '<' or unit == ' ' or unit == '\t' or unit == '\r' or unit == '\n') break;
         }
         const units = (self.position - name_start) / self.width();
         if (units < name.len) return .none;

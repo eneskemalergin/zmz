@@ -31,6 +31,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 
 ### Fixed
 
+- **Embedded index search:** looking for `indexListOffset` in the last `tail_bytes` of a file takes a bounded number of steps, eight for each byte searched, shared by every candidate it checks or parses. A tail built of candidates that each made the reader scan the rest of it cost the square of its size; such a tail ends the search with `MissingIndex`, and `.rebuild` still reads the file. Names that only resemble the tag are each passed once.
 - **Retained array text:** when an array's Base64 text outgrows the room reserved for it (its declared `encodedLength`, at most 2 MiB), its buffer grows without leaving a copy behind where the allocator can extend or move the record's memory, as Zig's page-based allocators do on Linux. It was copied to a larger buffer each time, and every outgrown copy stayed in the record's memory until the next record, up to twice the final buffer in all.
 - **MGF limit reports:** a `header_bytes` or `block_bytes` failure names the line that passed the limit, by its own number and offset, whatever the input reader's buffer size. A line that arrived across buffer refills was reported as the line after it.
 - **Compressors:** `zlib.Compressor.finishWriter` and `zstd.Compressor.finishWriter` return `InvalidState` for a stream begun by `start`, which stays open for `finish`. They ended it instead: the zlib one reported success and left `finish` to fail, and the Zstandard one failed with `WriteFailed` when a content size had been given.

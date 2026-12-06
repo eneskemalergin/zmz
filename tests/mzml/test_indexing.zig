@@ -140,13 +140,41 @@ test "[failure] - [mzML diagnostics]: translates fresh and reused UTF-16 lookup 
 
 test "[regression] - [mzML index]: decoy offset tags after the index are passed over cheaply" {
     const allocator = std.testing.allocator;
+    // Each is the text of a comment after the document.
+    for ([_][]const u8{
+        // Bare tags, then a complete footer.
+        " <indexListOffset" ** 2_000 ++ "<indexListOffset>1</indexListOffset><fileChecksum>0</fileChecksum></indexedmzML>",
+        // Tags that run into each other, so no name ends before the next tag begins.
+        "<indexListOffset" ** 2_000,
+        // Names behind a prefix that no tag opens, each of which leads back through all before it.
+        " >" ++ ":indexListOffset" ** 2_000 ++ " x:indexListOffset:indexListOffset",
+    }) |decoys| {
+        var sink: std.Io.Writer.Allocating = .init(allocator);
+        defer sink.deinit();
+        try support.constructFixture(allocator, &sink.writer, true, &.{.none});
+        try sink.writer.print("<!--{s}-->", .{decoys});
+        var index = try mzml.IndexedReader.build(allocator, .{ .bytes = sink.written() }, .{ .policy = .open_embedded });
+        defer index.deinit();
+        var record = (try index.at(allocator, .spectrum, 0)).?;
+        defer record.deinit();
+        try std.testing.expectEqualStrings("scan=none", record.value.id);
+    }
+}
+
+test "[failure] - [mzML index]: a tail of decoys that each cost a scan of the tail ends the search without an index" {
+    const allocator = std.testing.allocator;
     var sink: std.Io.Writer.Allocating = .init(allocator);
     defer sink.deinit();
     try support.constructFixture(allocator, &sink.writer, true, &.{.none});
-    // Bare tags, then a complete footer, inside a comment after the document.
-    try sink.writer.writeAll("<!--" ++ " <indexListOffset" ** 2_000);
-    try sink.writer.writeAll("<indexListOffset>1</indexListOffset><fileChecksum>0</fileChecksum></indexedmzML>-->");
-    var index = try mzml.IndexedReader.build(allocator, .{ .bytes = sink.written() }, .{ .policy = .open_embedded });
+    // Inside a processing instruction after the document, each offset tag is followed by the
+    // opening of a comment that never ends, so checking it means reading the rest of the tail.
+    try sink.writer.writeAll("<?decoys " ++ "<indexListOffset/><!--" ** 2_000 ++ "?>");
+    try std.testing.expect(sink.written().len < 64 * 1024);
+    var report: ?mzml.Diagnostic = null;
+    try std.testing.expectError(error.MissingIndex, mzml.IndexedReader.buildWithDiagnostic(allocator, .{ .bytes = sink.written() }, .{ .policy = .open_embedded }, &report));
+    try std.testing.expectEqual(.missing_index, report.?.id);
+    // The records are still there to index.
+    var index = try mzml.IndexedReader.build(allocator, .{ .bytes = sink.written() }, .{ .policy = .rebuild });
     defer index.deinit();
     var record = (try index.at(allocator, .spectrum, 0)).?;
     defer record.deinit();

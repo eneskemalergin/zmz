@@ -55,7 +55,7 @@ What the configurable limits count:
 - **`array_bytes`, `record_array_bytes`**: decoded bytes of one array, and of all arrays of one record together, each array counted in whole 8-byte words. `record_array_bytes` also bounds all the array storage a `DecodedArrays` keeps between records. Arrays are sized from their declared lengths before their payloads are read, so a small compressed payload can claim the whole limit; lower it for untrusted files.
 - **`records`, `index_bytes`**: entries and ID storage in an index.
 - **`record_span_bytes`**: the size of one record's XML that a lookup reads.
-- **`tail_bytes`**: how far from the end of the file to look for the embedded index's offset.
+- **`tail_bytes`**: how far from the end of the file to look for the embedded index's offset. The search takes at most eight steps for each of those bytes, so a tail filled with text that resembles the offset cannot stall it; a tail that uses them up gives `MissingIndex`.
 - **Writer `nodes`, `text_bytes`**: elements written by one call, and the size of one text such as an array's Base64.
 
 ## Changing a limit
