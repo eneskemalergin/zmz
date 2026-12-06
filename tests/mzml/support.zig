@@ -89,12 +89,114 @@ pub fn corpusDocument(comptime document: []const u8) []const u8 {
     return comptime std.mem.toBytes(@as(u32, document.len)) ++ document;
 }
 
-/// Runs a fuzz target on `count` inputs drawn from the test seed: each a corpus entry with a few
-/// bytes changed or cut, or random bytes when there is no corpus. Zig 0.16.0 does not build tests
-/// in fuzz mode, so this is the generated input each ordinary test run gives the target.
+/// The choices a fuzz target makes. Under the fuzzer they come from its Smith. In an ordinary
+/// test run they come from a seeded generator, because a Smith that reads plain bytes varies
+/// nothing: it answers a draw with the lowest value of its range unless eight input bytes spell
+/// a value inside it, and it ends a loop at the first non-zero byte.
+pub const Draws = union(enum) {
+    smith: *std.testing.Smith,
+    seeded: *Seeded,
+
+    pub const Weight = std.testing.Smith.Weight;
+
+    pub const Seeded = struct {
+        random: std.Random,
+        /// What the first `sliceWeightedBytes` gives, for a target that reads a document.
+        document: ?[]const u8 = null,
+    };
+
+    /// Whether a loop goes on: `go` times in `go + stop`.
+    pub fn more(self: Draws, go: u64, stop: u64) bool {
+        return switch (self) {
+            .smith => |smith| !smith.eosWeightedSimple(go, stop),
+            .seeded => |seeded| seeded.random.uintLessThan(u64, go + stop) < go,
+        };
+    }
+
+    /// True `yes` times in `yes + no`.
+    pub fn chance(self: Draws, yes: u64, no: u64) bool {
+        return switch (self) {
+            .smith => |smith| smith.boolWeighted(no, yes),
+            .seeded => |seeded| seeded.random.uintLessThan(u64, yes + no) < yes,
+        };
+    }
+
+    pub fn index(self: Draws, len: usize) usize {
+        return switch (self) {
+            .smith => |smith| smith.index(len),
+            .seeded => |seeded| seeded.random.uintLessThan(usize, len),
+        };
+    }
+
+    pub fn valueRangeAtMost(self: Draws, comptime T: type, at_least: T, at_most: T) T {
+        return switch (self) {
+            .smith => |smith| smith.valueRangeAtMost(T, at_least, at_most),
+            .seeded => |seeded| seeded.random.intRangeAtMost(T, at_least, at_most),
+        };
+    }
+
+    /// Any value of an unsigned integer or an enum.
+    pub fn value(self: Draws, comptime T: type) T {
+        return switch (self) {
+            .smith => |smith| smith.value(T),
+            .seeded => |seeded| if (@typeInfo(T) == .@"enum") seeded.random.enumValue(T) else seeded.random.int(T),
+        };
+    }
+
+    /// A byte, each value as likely as the weights of the ranges that hold it.
+    pub fn valueWeighted(self: Draws, weights: []const Weight) u8 {
+        const seeded = switch (self) {
+            .smith => |smith| return smith.valueWeighted(u8, weights),
+            .seeded => |seeded| seeded,
+        };
+        var total: u64 = 0;
+        for (weights) |weight| total += (weight.max - weight.min + 1) * weight.weight;
+        var at = seeded.random.uintLessThan(u64, total);
+        for (weights) |weight| {
+            const span = (weight.max - weight.min + 1) * weight.weight;
+            if (at < span) return @intCast(weight.min + at / weight.weight);
+            at -= span;
+        }
+        unreachable;
+    }
+
+    /// Fills the start of `buffer` and returns how much: the seeded document when there is one,
+    /// else weighted bytes of any length.
+    pub fn sliceWeightedBytes(self: Draws, buffer: []u8, weights: []const Weight) usize {
+        const seeded = switch (self) {
+            .smith => |smith| return smith.sliceWeightedBytes(buffer, weights),
+            .seeded => |seeded| seeded,
+        };
+        if (seeded.document) |document| {
+            seeded.document = null;
+            const len = @min(document.len, buffer.len);
+            @memcpy(buffer[0..len], document[0..len]);
+            return len;
+        }
+        const len = seeded.random.uintAtMost(usize, buffer.len);
+        for (buffer[0..len]) |*byte| byte.* = self.valueWeighted(weights);
+        return len;
+    }
+};
+
+/// A target that takes `Draws`, as the function `std.testing.fuzz` runs.
+pub fn underSmith(
+    comptime Context: type,
+    comptime testOne: fn (Context, Draws) anyerror!void,
+) fn (Context, *std.testing.Smith) anyerror!void {
+    return struct {
+        fn run(context: Context, smith: *std.testing.Smith) anyerror!void {
+            return testOne(context, .{ .smith = smith });
+        }
+    }.run;
+}
+
+/// Runs a fuzz target `count` times on choices drawn from the test seed. With a corpus, each run
+/// reads one of its documents with a few bytes changed, or cut short. Zig 0.16.0 does not build
+/// tests in fuzz mode, so these are the inputs each ordinary test run gives the target.
 pub fn fuzzSeeded(
     context: anytype,
-    comptime testOne: fn (@TypeOf(context), *std.testing.Smith) anyerror!void,
+    comptime testOne: fn (@TypeOf(context), Draws) anyerror!void,
     corpus: []const []const u8,
     count: usize,
 ) !void {
@@ -102,22 +204,19 @@ pub fn fuzzSeeded(
     const random = prng.random();
     var bytes: [8192]u8 = undefined;
     for (0..count) |_| {
-        var len: usize = 0;
-        if (corpus.len == 0) {
-            len = random.uintAtMost(usize, 1024);
-            random.bytes(bytes[0..len]);
-        } else {
-            const entry = corpus[random.uintLessThan(usize, corpus.len)];
-            len = entry.len;
-            @memcpy(bytes[0..len], entry);
-            // Past the 4-byte length the Smith reads first, so the entry keeps its shape.
-            if (len > 4) for (0..random.uintAtMost(usize, 8)) |_| {
-                bytes[4 + random.uintLessThan(usize, len - 4)] = random.int(u8);
+        var seeded: Draws.Seeded = .{ .random = random };
+        if (corpus.len != 0) {
+            // An entry is its document behind the 4-byte length a Smith reads first.
+            const document = corpus[random.uintLessThan(usize, corpus.len)][4..];
+            var len = document.len;
+            @memcpy(bytes[0..len], document);
+            if (len != 0) for (0..random.uintAtMost(usize, 8)) |_| {
+                bytes[random.uintLessThan(usize, len)] = random.int(u8);
             };
             if (random.uintLessThan(u8, 8) == 0) len = random.uintAtMost(usize, len);
+            seeded.document = bytes[0..len];
         }
-        var smith: std.testing.Smith = .{ .in = bytes[0..len] };
-        try testOne(context, &smith);
+        try testOne(context, .{ .seeded = &seeded });
     }
 }
 

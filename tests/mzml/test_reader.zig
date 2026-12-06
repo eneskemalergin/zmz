@@ -3794,10 +3794,10 @@ const DOCUMENT_BYTES = [_]std.testing.Smith.Weight{
     .value(u8, ' ', 4),              .value(u8, '+', 1),            .value(u8, '&', 1),
 };
 
-fn readingAtAnySplit(_: void, smith: *std.testing.Smith) !void {
+fn readingAtAnySplit(_: void, draws: support.Draws) !void {
     var source: [4096]u8 = undefined;
-    const bytes = source[0..smith.sliceWeightedBytes(&source, &DOCUMENT_BYTES)];
-    const size = smith.valueRangeAtMost(u8, 1, 64);
+    const bytes = source[0..draws.sliceWeightedBytes(&source, &DOCUMENT_BYTES)];
+    const size = draws.valueRangeAtMost(u8, 1, 64);
     var whole: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer whole.deinit();
     var fixed = std.Io.Reader.fixed(bytes);
@@ -3820,7 +3820,7 @@ const READING_CORPUS = [_][]const u8{
 };
 
 test "[fuzz] - [mzML reader]: any bytes decode to the same records and failure at any split" {
-    try std.testing.fuzz({}, readingAtAnySplit, .{ .corpus = &READING_CORPUS });
+    try std.testing.fuzz({}, support.underSmith(void, readingAtAnySplit), .{ .corpus = &READING_CORPUS });
     try support.fuzzSeeded({}, readingAtAnySplit, &READING_CORPUS, 300);
 }
 
@@ -3856,14 +3856,14 @@ fn decodeText(encoding: mzml.model.Encoding, length: usize, runs: []const []cons
     }
 }
 
-fn arrayTextInAnyRuns(_: void, smith: *std.testing.Smith) !void {
+fn arrayTextInAnyRuns(_: void, draws: support.Draws) !void {
     var text: [1024]u8 = undefined;
-    const bytes = text[0..smith.sliceWeightedBytes(&text, &BASE64_BYTES)];
+    const bytes = text[0..draws.sliceWeightedBytes(&text, &BASE64_BYTES)];
     const encoding: mzml.model.Encoding = .{
-        .primitive = smith.value(@FieldType(mzml.model.Encoding, "primitive")),
-        .pipeline = smith.value(@FieldType(mzml.model.Encoding, "pipeline")),
+        .primitive = draws.value(@FieldType(mzml.model.Encoding, "primitive")),
+        .pipeline = draws.value(@FieldType(mzml.model.Encoding, "pipeline")),
     };
-    const length = smith.valueRangeAtMost(u16, 0, 512);
+    const length = draws.valueRangeAtMost(u16, 0, 512);
     var whole: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer whole.deinit();
     try decodeText(encoding, length, &.{bytes}, &whole.writer);
@@ -3871,8 +3871,8 @@ fn arrayTextInAnyRuns(_: void, smith: *std.testing.Smith) !void {
     var runs: [16][]const u8 = undefined;
     var count: usize = 0;
     var rest = bytes;
-    while (count < runs.len - 1 and rest.len != 0 and !smith.eosWeightedSimple(1, 2)) : (count += 1) {
-        const cut = smith.index(rest.len + 1);
+    while (count < runs.len - 1 and rest.len != 0 and draws.more(2, 1)) : (count += 1) {
+        const cut = draws.index(rest.len + 1);
         runs[count] = rest[0..cut];
         rest = rest[cut..];
     }
@@ -3886,7 +3886,7 @@ fn arrayTextInAnyRuns(_: void, smith: *std.testing.Smith) !void {
 const ARRAY_TEXT_CORPUS = [_][]const u8{ support.corpusDocument("AAAAAAAA8D8="), support.corpusDocument("eJxjYAABBgQIAP//AwAJ+AGi") };
 
 test "[fuzz] - [mzML decoded arrays]: any array text decodes to the same values or failure in any runs" {
-    try std.testing.fuzz({}, arrayTextInAnyRuns, .{ .corpus = &ARRAY_TEXT_CORPUS });
+    try std.testing.fuzz({}, support.underSmith(void, arrayTextInAnyRuns), .{ .corpus = &ARRAY_TEXT_CORPUS });
     try support.fuzzSeeded({}, arrayTextInAnyRuns, &ARRAY_TEXT_CORPUS, 400);
 }
 

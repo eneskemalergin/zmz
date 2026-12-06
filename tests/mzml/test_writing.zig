@@ -2135,18 +2135,18 @@ test "[property] - [mzML streamed writing]: holds no more memory for twenty time
     }
 }
 
-fn writtenArraysReadBack(header: *const mzml.model.Header, smith: *std.testing.Smith) !void {
+fn writtenArraysReadBack(header: *const mzml.model.Header, draws: support.Draws) !void {
     const allocator = std.testing.allocator;
     var bits: [256]u64 = undefined;
     var count: usize = 0;
-    while (count < bits.len and !smith.eosWeightedSimple(1, 8)) : (count += 1) bits[count] = smith.value(u64);
+    while (count < bits.len and draws.more(8, 1)) : (count += 1) bits[count] = draws.value(u64);
     var doubles: [256]f64 = undefined;
     var ints: [256]i32 = undefined;
     for (bits[0..count], doubles[0..count], ints[0..count]) |value, *double, *int| {
         double.* = @bitCast(value);
         int.* = @truncate(@as(i64, @bitCast(value)));
     }
-    const pipeline = smith.value(mzml.arrays.Pipeline);
+    const pipeline = draws.value(mzml.arrays.Pipeline);
     // Numpress takes nonnegative finite values; other pipelines keep any bit pattern.
     if (pipeline.isNumpress()) for (doubles[0..count]) |*double| {
         double.* = if (std.math.isFinite(double.*)) @abs(double.*) else 0;
@@ -2205,7 +2205,7 @@ test "[fuzz] - [mzML streamed writing]: arrays of any values read back as writte
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
     defer reader.deinit();
     const header = try reader.readHeader();
-    try std.testing.fuzz(header, writtenArraysReadBack, .{});
+    try std.testing.fuzz(header, support.underSmith(*const mzml.model.Header, writtenArraysReadBack), .{});
     try support.fuzzSeeded(header, writtenArraysReadBack, &.{}, 300);
 }
 

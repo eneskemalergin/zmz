@@ -636,9 +636,9 @@ const OBO_BYTES = [_]std.testing.Smith.Weight{
 
 // Parsed tables either fail with a parse error or keep their invariants: IDs sorted and unique,
 // every ID found as itself, ancestors sorted and exactly the terms a parent walk reaches.
-fn parseAnyObo(_: void, smith: *std.testing.Smith) !void {
+fn parseAnyObo(_: void, draws: support.Draws) !void {
     var source: [1024]u8 = undefined;
-    const bytes = source[0..smith.sliceWeightedBytes(&source, &OBO_BYTES)];
+    const bytes = source[0..draws.sliceWeightedBytes(&source, &OBO_BYTES)];
     const owned = cv.Vocabulary.parseObo(std.testing.allocator, bytes, .{ .key = "fuzz", .version = "", .namespace = "X" }) catch return;
     defer owned.deinit();
     const resource = &owned.vocabulary;
@@ -682,6 +682,6 @@ const OBO_CORPUS = [_][]const u8{
 };
 
 test "[fuzz] - [CV vocabulary]: any OBO bytes parse to consistent tables or a parse error" {
-    try std.testing.fuzz({}, parseAnyObo, .{ .corpus = &OBO_CORPUS });
+    try std.testing.fuzz({}, support.underSmith(void, parseAnyObo), .{ .corpus = &OBO_CORPUS });
     try support.fuzzSeeded({}, parseAnyObo, &OBO_CORPUS, 400);
 }

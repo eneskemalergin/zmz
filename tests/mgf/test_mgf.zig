@@ -568,18 +568,18 @@ test "[unit] - [MGF diagnostics]: formats the shared ID, line, and detail" {
 // error, a file that reads copies back byte for byte, and the index agrees with the reader.
 const Mutation = struct { base: []const u8, directory: std.Io.Dir };
 
-fn readAfterMutation(context: Mutation, smith: *std.testing.Smith) !void {
+fn readAfterMutation(context: Mutation, draws: support.Draws) !void {
     const base = context.base;
     var bytes: [4096]u8 = undefined;
     @memcpy(bytes[0..base.len], base);
     var len = base.len;
-    while (!smith.eosWeightedSimple(1, 3)) {
-        const at = smith.index(len);
-        bytes[at] = smith.valueWeighted(u8, &.{ .rangeAtMost(u8, 0, 255, 1), .rangeAtMost(u8, '0', '9', 4), .value(u8, '\n', 3), .value(u8, '\r', 2), .value(u8, '=', 2), .value(u8, '-', 2), .value(u8, ' ', 2) });
+    while (draws.more(3, 1)) {
+        const at = draws.index(len);
+        bytes[at] = draws.valueWeighted(&.{ .rangeAtMost(u8, 0, 255, 1), .rangeAtMost(u8, '0', '9', 4), .value(u8, '\n', 3), .value(u8, '\r', 2), .value(u8, '=', 2), .value(u8, '-', 2), .value(u8, ' ', 2) });
     }
-    if (smith.boolWeighted(1, 4)) len = smith.index(len + 1);
+    if (draws.chance(1, 4)) len = draws.index(len + 1);
     const source = bytes[0..len];
-    try expectSameThroughBuffer(source, 1 + smith.index(40), context.directory);
+    try expectSameThroughBuffer(source, 1 + draws.index(40), context.directory);
 
     var input = std.Io.Reader.fixed(source);
     var reader = try mgf.Reader.init(std.testing.allocator, &input, .{ .limits = .{ .line_bytes = 256, .lines = 64 } });
@@ -627,7 +627,7 @@ test "[fuzz] - [MGF reading]: mutated files read alike whole and in chunks, copy
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     const context: Mutation = .{ .base = MATRIX ++ LINE_ENDINGS, .directory = directory.dir };
-    try std.testing.fuzz(context, readAfterMutation, .{});
+    try std.testing.fuzz(context, support.underSmith(Mutation, readAfterMutation), .{});
     try support.fuzzSeeded(context, readAfterMutation, &.{}, 500);
 }
 

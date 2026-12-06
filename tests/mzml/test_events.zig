@@ -426,10 +426,10 @@ const XML_BYTES = [_]std.testing.Smith.Weight{
     .value(u8, '\n', 3),             .value(u8, '\r', 2),           .value(u8, '#', 1),
 };
 
-fn eventsAtAnySplit(_: void, smith: *std.testing.Smith) !void {
+fn eventsAtAnySplit(_: void, draws: support.Draws) !void {
     var source: [768]u8 = undefined;
-    const bytes = source[0..smith.sliceWeightedBytes(&source, &XML_BYTES)];
-    const size = smith.valueRangeAtMost(u8, 1, 64);
+    const bytes = source[0..draws.sliceWeightedBytes(&source, &XML_BYTES)];
+    const size = draws.valueRangeAtMost(u8, 1, 64);
     var whole: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer whole.deinit();
     var fixed = std.Io.Reader.fixed(bytes);
@@ -452,7 +452,7 @@ const EVENTS_CORPUS = [_][]const u8{
 };
 
 test "[fuzz] - [mzML events]: any bytes give the same events and failure at any split" {
-    try std.testing.fuzz({}, eventsAtAnySplit, .{ .corpus = &EVENTS_CORPUS });
+    try std.testing.fuzz({}, support.underSmith(void, eventsAtAnySplit), .{ .corpus = &EVENTS_CORPUS });
     try support.fuzzSeeded({}, eventsAtAnySplit, &EVENTS_CORPUS, 400);
 }
 

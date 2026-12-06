@@ -567,7 +567,19 @@ test "[edge] - [mzML ID index]: tells IDs apart when their stored hashes collide
     try std.testing.expect(index.encoded.items.len < count * 7);
 }
 
-fn idsAgainstReference(_: void, smith: *std.testing.Smith) !void {
+// A byte of a generated ID: digits most often, so IDs share templates and integers change,
+// overflow, and gain zeros.
+fn idByte(random: std.Random) u8 {
+    return switch (random.uintLessThan(u8, 19)) {
+        0...11 => random.intRangeAtMost(u8, '0', '9'),
+        12, 13 => '=',
+        14, 15 => ' ',
+        16, 17 => random.intRangeAtMost(u8, 'a', 'c'),
+        else => random.int(u8),
+    };
+}
+
+fn idsAgainstReference(random: std.Random) !void {
     const allocator = std.testing.allocator;
     var index: IdIndex = .{};
     defer index.deinit(allocator);
@@ -579,21 +591,21 @@ fn idsAgainstReference(_: void, smith: *std.testing.Smith) !void {
     }
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer seen.deinit(allocator);
-    // Digits most often, so IDs share templates and integers change, overflow, and gain zeros.
-    const weights = [_]std.testing.Smith.Weight{
-        .rangeAtMost(u8, '0', '9', 12), .value(u8, '=', 2),          .value(u8, ' ', 2),
-        .rangeAtMost(u8, 'a', 'c', 2),  .rangeAtMost(u8, 0, 255, 1),
-    };
     var buffer: [24]u8 = undefined;
-    while (added.items.len < 400 and !smith.eosWeightedSimple(1, 40)) {
-        // Often a small change to the last ID, as consecutive mzML IDs are.
-        const len = if (added.items.len != 0 and smith.boolWeighted(1, 3)) len: {
+    // About 40 IDs a run, at most 400.
+    while (added.items.len < 400 and random.uintLessThan(u8, 41) != 0) {
+        // Three times in four a small change to the last ID, as consecutive mzML IDs are.
+        const len = if (added.items.len != 0 and random.uintLessThan(u8, 4) != 0) len: {
             const last = added.items[added.items.len - 1];
             @memcpy(buffer[0..last.len], last);
             // One to four bytes, so a changed digit can sit beside other changed bytes in its run.
-            for (0..1 + smith.index(4)) |_| buffer[smith.index(last.len + 1) -| 1] = smith.valueWeighted(u8, &weights);
+            for (0..1 + random.uintLessThan(usize, 4)) |_| buffer[random.uintLessThan(usize, last.len + 1) -| 1] = idByte(random);
             break :len last.len;
-        } else smith.sliceWeightedBytes(&buffer, &weights);
+        } else len: {
+            const len = random.uintAtMost(usize, buffer.len);
+            for (buffer[0..len]) |*byte| byte.* = idByte(random);
+            break :len len;
+        };
         const id = buffer[0..len];
         const before = index.encoded.items.len;
         const prepared = index.prepare(id);
@@ -616,16 +628,16 @@ fn idsAgainstReference(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "[fuzz] - [mzML ID index]: stores any IDs exactly and finds each, rejecting exactly the repeats" {
-    try std.testing.fuzz({}, idsAgainstReference, .{});
-    // Zig 0.16.0 does not build tests in fuzz mode, so ordinary runs also try seeded random inputs.
+    // Under the fuzzer, its input seeds the generator the IDs are drawn from.
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var prng = std.Random.DefaultPrng.init(smith.value(u64));
+            try idsAgainstReference(prng.random());
+        }
+    }.run, .{});
+    // Zig 0.16.0 does not build tests in fuzz mode, so ordinary runs draw from the test seed.
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
-    var bytes: [4096]u8 = undefined;
-    for (0..300) |_| {
-        const len = prng.random().uintAtMost(usize, bytes.len);
-        prng.random().bytes(bytes[0..len]);
-        var smith: std.testing.Smith = .{ .in = bytes[0..len] };
-        try idsAgainstReference({}, &smith);
-    }
+    for (0..300) |_| try idsAgainstReference(prng.random());
 }
 
 test "[failure] - [mzML ID index]: leaves the index unchanged when adding fails" {
