@@ -651,8 +651,11 @@ const FooterShape = struct {
             if (unit == ' ' or unit == '\t' or unit == '\r' or unit == '\n') {
                 self.skip(1);
             } else if (self.startsWith("<!--")) {
+                // From past the opener: the text of "<!-->" has not ended.
+                self.skip(4);
                 if (!self.skipPast("-->")) return false;
             } else if (self.startsWith("<?")) {
+                self.skip(2);
                 if (!self.skipPast("?>")) return false;
             } else break;
         }

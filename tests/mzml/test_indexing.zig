@@ -161,6 +161,23 @@ test "[regression] - [mzML index]: decoy offset tags after the index are passed 
     }
 }
 
+test "[regression] - [mzML index]: a comment after the document whose text starts like its own end does not hide the index" {
+    const allocator = std.testing.allocator;
+    // The comment's text begins with ">" or "->", so "-->" can be read across its opener; and
+    // an empty comment, which does end right after its opener.
+    for ([_][]const u8{ "<!-->trailing note-->", "<!--->trailing note-->", "<!---->", "<?note >?>" }) |trailing| {
+        var sink: std.Io.Writer.Allocating = .init(allocator);
+        defer sink.deinit();
+        try support.constructFixture(allocator, &sink.writer, true, &.{.none});
+        try sink.writer.writeAll(trailing);
+        var index = try mzml.IndexedReader.build(allocator, .{ .bytes = sink.written() }, .{ .policy = .open_embedded });
+        defer index.deinit();
+        var record = (try index.at(allocator, .spectrum, 0)).?;
+        defer record.deinit();
+        try std.testing.expectEqualStrings("scan=none", record.value.id);
+    }
+}
+
 test "[failure] - [mzML index]: a tail of decoys that each cost a scan of the tail ends the search without an index" {
     const allocator = std.testing.allocator;
     var sink: std.Io.Writer.Allocating = .init(allocator);
