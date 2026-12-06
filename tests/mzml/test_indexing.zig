@@ -1210,7 +1210,7 @@ test "[failure] - [mzML index]: opening reports read failures and truncation at 
                     var failure: FailedRead = .{ .start = start, .stop = start + 65536, .truncated = truncated };
                     const io: std.Io = .{ .userdata = &failure, .vtable = &vtable };
                     const expected = if (malformed)
-                        (if (start == index_start) error.InvalidXml else error.InvalidStructure)
+                        (if (start == index_start) error.InvalidIndex else error.InvalidStructure)
                     else if (truncated) error.TruncatedSource else error.InputOutput;
                     var report: ?mzml.Diagnostic = null;
                     try std.testing.expectError(expected, mzml.IndexedReader.buildWithDiagnostic(allocator, .{ .file = .{ .handle = file, .io = io } }, .{ .policy = .open_embedded }, &report));
@@ -1477,6 +1477,34 @@ test "[integration] - [mzML index]: separates trailer budgets from header and re
     try std.testing.expectEqual(.record_bytes, opened.diagnostic().?.detail.limit.name);
 }
 
+test "[failure] - [mzML index]: an indexListOffset that leads anywhere but the index list is an index fault at that offset" {
+    const allocator = std.testing.allocator;
+    const source = @embedFile("data/writer_indexed.mzML");
+    const digits = std.mem.indexOf(u8, source, "<indexListOffset>").? + "<indexListOffset>".len;
+    const footer = std.mem.indexOfPos(u8, source, digits, "</indexListOffset>").?;
+    const index_list = try std.fmt.parseInt(usize, source[digits..footer], 10);
+    const Case = struct { offset: usize, rule: ?mzml.Diagnostic.XmlRule };
+    for ([_]Case{
+        // Into the text of the last array.
+        .{ .offset = std.mem.lastIndexOf(u8, source[0..index_list], "</binary>").? - 4, .rule = .unexpected_text },
+        // To the end tag before the index list.
+        .{ .offset = std.mem.lastIndexOf(u8, source[0..index_list], "</mzML>").?, .rule = .mismatched_end_tag },
+        // Past the opening tag, to the first index.
+        .{ .offset = std.mem.indexOfPos(u8, source, index_list, "<index ").?, .rule = null },
+    }) |case| {
+        var bytes: std.Io.Writer.Allocating = .init(allocator);
+        defer bytes.deinit();
+        try bytes.writer.print("{s}{d}{s}", .{ source[0..digits], case.offset, source[footer..] });
+        var report: ?mzml.Diagnostic = null;
+        try std.testing.expectError(error.InvalidIndex, mzml.IndexedReader.buildWithDiagnostic(allocator, .{ .bytes = bytes.written() }, .{}, &report));
+        try std.testing.expectEqual(.invalid_index, report.?.id);
+        try std.testing.expectEqual(.index, report.?.stage);
+        try std.testing.expectEqual(.open_index, report.?.operation);
+        try std.testing.expectEqual(@as(u64, case.offset), report.?.location.?.input_event);
+        if (case.rule) |rule| try std.testing.expectEqual(rule, report.?.detail.xml) else try std.testing.expectEqual(.none, std.meta.activeTag(report.?.detail));
+    }
+}
+
 test "[failure] - [mzML index]: rejects unusable and truncated indexes without rebuilding" {
     const source = @embedFile("data/writer_indexed.mzML");
     var bytes: [source.len]u8 = source.*;
@@ -1484,7 +1512,7 @@ test "[failure] - [mzML index]: rejects unusable and truncated indexes without r
     const list_offset = std.mem.indexOf(u8, &bytes, "<indexListOffset>").? + "<indexListOffset>".len;
     bytes[target] = 'x';
     bytes[list_offset] = '0';
-    try std.testing.expectError(error.InvalidXml, mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = &bytes }, .{}));
+    try std.testing.expectError(error.InvalidIndex, mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = &bytes }, .{}));
     bytes[list_offset] = source[list_offset];
     try std.testing.expectError(error.InvalidValue, mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = &bytes }, .{}));
     const closing = std.mem.indexOf(u8, &bytes, "</fileChecksum>") orelse return error.TestUnexpectedResult;

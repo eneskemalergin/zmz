@@ -462,7 +462,8 @@ fn readEmbeddedEntries(
     var cursor = try xml.Cursor.init(self.allocator, input, limits.attributes, limits.attribute_bytes);
     defer cursor.deinit();
     errdefer |err| {
-        self.capture(err, if (cursor.failure != null) .xml else .index, Diagnostic.xmlDetail(&cursor));
+        // An index fault keeps the XML rule broken at the stored offset, when one was, as its detail.
+        self.capture(err, if (cursor.failure != null and err != error.InvalidIndex) .xml else .index, Diagnostic.xmlDetail(&cursor));
         self.failure.?.location = .{ .input_event = cursor.offset };
         self.failure.?.translate(index_start, self.size - index_start, prefix_length);
     }
@@ -470,8 +471,16 @@ fn readEmbeddedEntries(
     defer text.deinit(self.allocator);
     try cursor.advance(false);
     _ = try indexStart(&cursor, .indexed_mzml);
-    try cursor.advance(false);
-    _ = try indexStart(&cursor, .index_list);
+    // The stored offset must lead to the index list's opening tag. Text, another element, or
+    // markup that does not parse there is the offset's fault, not the document's.
+    cursor.advance(false) catch |err| return switch (err) {
+        error.InvalidXml, error.InvalidEncoding => error.InvalidIndex,
+        else => err,
+    };
+    _ = indexStart(&cursor, .index_list) catch |err| return switch (err) {
+        error.InvalidStructure, error.UnexpectedEnd => error.InvalidIndex,
+        else => err,
+    };
     var seen = [_]bool{ false, false };
     try cursor.advance(false);
     while ((cursor.current orelse return error.UnexpectedEnd).data == .start_element) {
