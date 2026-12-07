@@ -339,11 +339,12 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
     var index_start: ?u64 = null;
     var trailer_options = self.options.reader;
     trailer_options.limits = self.trailerLimits();
-    // One allowance for every candidate, spent by checking a footer's shape and by parsing one,
-    // so the search costs a fixed multiple of the tail whatever the tail holds.
+    // One allowance for every candidate, spent by walking back to its tag, by checking a footer's
+    // shape, and by parsing one, so the search costs a fixed multiple of the tail whatever the
+    // tail holds.
     var work: usize = tail.len *| TAIL_WORK;
     while (work != 0) {
-        const start = offsetTag(tail[0..search_end], endian) orelse break;
+        const start = offsetTag(tail[0..search_end], endian, &work) orelse break;
         search_end = start;
         const physical_start = tail_start + start;
         if (physical_start < prefix_len) continue;
@@ -558,8 +559,10 @@ fn indexText(self: *IndexedReader, cursor: *xml.Cursor, text: *std.ArrayList(u8)
     return text.items;
 }
 
-// This only finds candidates. The XML cursor parses the candidate and complete trailer.
-fn offsetTag(bytes: []const u8, endian: ?std.builtin.Endian) ?usize {
+// This only finds candidates. The XML cursor parses the candidate and complete trailer. Each
+// code unit walked back over a prefix takes one step from `work`, and the search ends when none
+// is left.
+fn offsetTag(bytes: []const u8, endian: ?std.builtin.Endian, work: *usize) ?usize {
     const name = "indexListOffset";
     var encoded: [name.len * 2]u8 = undefined;
     const width: usize = if (endian != null) 2 else 1;
@@ -576,6 +579,8 @@ fn offsetTag(bytes: []const u8, endian: ?std.builtin.Endian) ?usize {
         if (preceding == '<') return before;
         if (preceding != ':') continue;
         while (before >= width) {
+            if (work.* == 0) return null;
+            work.* -= 1;
             before -= width;
             const unit = codeUnit(bytes, before, endian);
             if (unit == '<') return before;

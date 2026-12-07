@@ -140,7 +140,9 @@ test "[failure] - [mzML diagnostics]: translates fresh and reused UTF-16 lookup 
 
 test "[regression] - [mzML index]: decoy offset tags after the index are passed over cheaply" {
     const allocator = std.testing.allocator;
-    // Each is the text of a comment after the document.
+    // Each is the text of a comment after the document. Passing over it costs a few steps a decoy:
+    // if a decoy cost a scan of the others, the search's allowance would end before the footer
+    // and the file would not open.
     for ([_][]const u8{
         // Bare tags, then a complete footer.
         " <indexListOffset" ** 2_000 ++ "<indexListOffset>1</indexListOffset><fileChecksum>0</fileChecksum></indexedmzML>",
