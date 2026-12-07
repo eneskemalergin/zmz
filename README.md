@@ -53,7 +53,7 @@ The wiki covers each part: [reading](https://github.com/eneskemalergin/zmz/wiki/
 zmz needs Zig 0.16.0 and nothing else; zlib and Zstandard come from [zipir](https://github.com/eneskemalergin/zipir), fetched by hash.
 
 ```sh
-zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.2.0
+zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.3.0
 ```
 
 Then import the module in `build.zig`:
@@ -152,7 +152,7 @@ The tools with a lock are not public yet. [Built with zmz](https://github.com/en
 
 ## Status and limits
 
-zmz is in early development. Until 1.0 the API can change between versions. The tests run on x86_64 and aarch64 Linux on every push, and on aarch64 macOS before each release; big-endian targets are refused at build time.
+zmz is in early development. Until 1.0 the API can change between versions. The tests run on x86_64 and aarch64 Linux on every pull request and every push to `main`, and on aarch64 macOS before each release; big-endian targets are refused at build time.
 
 Not supported yet:
 

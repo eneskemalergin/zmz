@@ -5,7 +5,7 @@ An empty Zig project is one `zig fetch` and about twenty lines of Zig away from 
 ## Requirements
 
 - Zig 0.16.0.
-- A little-endian target. zmz is tested on x86_64 and aarch64 Linux on every push and on aarch64 macOS before each release; big-endian targets are refused at build time.
+- A little-endian target. zmz is tested on x86_64 and aarch64 Linux on every pull request and every push to `main`, and on aarch64 macOS before each release; big-endian targets are refused at build time.
 
 Nothing else: no C library, no system packages. zlib and Zstandard come from [zipir](https://github.com/eneskemalergin/zipir), a Zig package that `zig fetch` pins by hash.
 
@@ -14,10 +14,10 @@ Nothing else: no C library, no system packages. zlib and Zstandard come from [zi
 From your project's directory:
 
 ```sh
-zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.2.0
+zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.3.0
 ```
 
-This adds zmz 0.2.0 to your `build.zig.zon` with a content hash. Then import its module in `build.zig`:
+This adds zmz 0.3.0 to your `build.zig.zon` with a content hash. Then import its module in `build.zig`:
 
 ```zig
 const zmz = b.dependency("zmz", .{ .target = target, .optimize = optimize });

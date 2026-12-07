@@ -4,7 +4,9 @@
 
 All notable changes to zmz are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Each version starts with a short release summary, followed by user-visible changes grouped by area. Until 1.0, any version may change the API, and every breaking change is listed under its version.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-06
+
+A feature release: mzML arrays in the five PSI-MS Zstandard encodings, read and written; faster record reading; and fixes across reading, the embedded index, writing, MGF, and the vocabulary, many of them bounds on what damaged or hostile input can make the library do. The changes listed under Breaking can stop code from compiling or refuse input that 0.2.0 accepted; each says what changed.
 
 ### Added
 
@@ -14,6 +16,8 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
   - A Zstandard array keeps its compressed bytes until its text ends, then decodes into its values; `DecodedArrays.Options.array_bytes` bounds the compressed bytes as well.
   - `zmz.zstd` (also `zmz.mzml.zstd`) holds the codec: `decompress`, `Decoder`, `Compressor`, and `compressBound`. `arrays.Encoder` allocates its Zstandard compressor, about 4.8 MiB, on the first Zstandard array.
   - A value stream can use `.zstd` on file output, as it can zlib.
+  - `arrays.decodeWireWith` is `decodeWire` with a `zstd.Decoder` the caller reuses across arrays, `arrays.unshuffle` gathers byte planes back into 4-byte or 8-byte values, and `arrays.compressBound` gives the largest compressed stream a pipeline's compressor writes for a given size.
+  - `zig build vocabulary -- review` reports the five encodings as supported for reading and writing.
 - `zig build bench` encodes with Zstandard and with the shuffle (`encode_zstd`, `encode_shuffle`).
 - `check-mzml` also opens a file's embedded index the way `IndexedReader` does by default, checks it entry by entry against the index rebuilt from the records, and compares the first, middle, and last records looked up through both; its first line ends with `embedded_index=matches`, `none`, or `refused` (with the reason on standard error; the records are still checked). An accepted index that disagrees with the records stops the file.
 
@@ -23,11 +27,22 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
   - `arrays.Pipeline` has five new members, so an exhaustive `switch` over it needs new prongs.
   - `arrays.encode` and `arrays.encodeWire` take `?arrays.Compressor`, which names the compressor's kind: pass `.{ .zlib = &compressor }` where `&compressor` was passed.
   - `model.encodingTerm` returns `.compression` for the five Zstandard terms, which it returned as `.unsupported`. Code that treats every `.compression` pipeline it does not name as uncompressed must handle `hasZstd()`.
+  - The `arena` field of `owned.Record`, `owned.Header`, and `owned.Item` is zmz's own arena, with `deinit`, `reset(limit)`, and `allocator()`, where it was a `std.heap.ArenaAllocator`. Their own `deinit` releases it as before; code that called other `ArenaAllocator` methods on the field must change.
+  - Input and calls that 0.2.0 accepted and this version refuses, each described under Fixed:
+    - mzML 1.0 polarity or centroid and profile flags that disagree between the places the schema allows (`ConflictingParameter`);
+    - a file whose tail is built to make the search for its embedded index run long (`MissingIndex`);
+    - an `indexListOffset` that does not lead to the index list, which is `InvalidIndex` where it was `InvalidXml` or `InvalidStructure`;
+    - an element whose `schemaLocation` makes the writer declare `xsi` after an earlier attribute of the tag used that prefix under another binding (`InvalidNamespace`);
+    - `finishWriter` on a zlib stream begun by `start` (`InvalidState`);
+    - an MGF `line_bytes` above 1 GiB (`InvalidOptions`);
+    - an MGF index near its `index_bytes`, which each title now charges more;
+    - an OBO file past the new bounds of `parseObo` (`TooLarge`, `InvalidObo`).
 - `Pipeline.hasZstd`, `isShuffled`, and `compression` describe a pipeline's steps; `Encoder.zstdCompressor` and `compressorFor` return its compressors.
 - Dictionary-encoded Zstandard (`MS:1003782`) is still refused with `UnsupportedEncoding`: writers disagree on its index width.
+- `Diagnostic.Id.missing_attribute` describes itself as "a required attribute is absent"; it said "operation needs an absent attribute".
 - `check-mgf` reads a `CHARGE` list of any length (one of more than 64 items was counted as invalid), names the first malformed value in file order (it named the first in the order it read each kind of value), and reports the third peak column: `fragment_charges` counts the peaks that carry a charge, and `unread_third_columns` the blocks whose third column is not one. Its second line ends with these two counts.
 - `check-mzml` names the record a failure stops in, on standard error, as `record: spectrum 12 'scan=13'` (kind, position within the kind from zero, and ID), and prints both counts when the records it read differ from the rebuilt index. It no longer compares a quantity's value with a second parse of the same text, which could not differ; `quantities` counts the quantities resolved.
-- **Speed:** reading records allocates from a single-threaded arena, without the atomic operations `std.heap.ArenaAllocator` performs on every allocation, and parameter attributes are matched without a call per attribute. Start tags compare attribute names by length and first byte before their bytes when checking for duplicates, element names find their kind in a table built at compile time, and the writer copies short names and values without calling `memcpy`. `owned.Record`, `owned.Header`, and `owned.Item` keep their copies in that arena, so their `arena` field has its type; `deinit` releases it as before.
+- **Speed:** reading records allocates from a single-threaded arena, without the atomic operations `std.heap.ArenaAllocator` performs on every allocation, and parameter attributes are matched without a call per attribute. Start tags compare attribute names by length and first byte before their bytes when checking for duplicates, element names find their kind in a table built at compile time, and the writer copies short names and values without calling `memcpy`. `owned.Record`, `owned.Header`, and `owned.Item` keep their copies in that arena (see Breaking).
 
 ### Fixed
 
@@ -36,16 +51,14 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 - **Embedded index search:** looking for `indexListOffset` in the last `tail_bytes` of a file takes a bounded number of steps, eight for each byte searched, shared by every candidate it checks or parses. A tail built of candidates that each made the reader scan the rest of it cost the square of its size; such a tail ends the search with `MissingIndex`, and `.rebuild` still reads the file. Names that only resemble the tag are each passed once.
 - **Retained array text:** when an array's Base64 text outgrows the room reserved for it (its declared `encodedLength`, at most 2 MiB), its buffer grows without leaving a copy behind where the allocator can extend or move the record's memory, as Zig's page-based allocators do on Linux. It was copied to a larger buffer each time, and every outgrown copy stayed in the record's memory until the next record, up to twice the final buffer in all.
 - **MGF limit reports:** a `header_bytes` or `block_bytes` failure names the line that passed the limit, by its own number and offset, whatever the input reader's buffer size. A line that arrived across buffer refills was reported as the line after it.
-- **Compressors:** `zlib.Compressor.finishWriter` and `zstd.Compressor.finishWriter` return `InvalidState` for a stream begun by `start`, which stays open for `finish`. They ended it instead: the zlib one reported success and left `finish` to fail, and the Zstandard one failed with `WriteFailed` when a content size had been given.
-- **Vocabulary review:** `zig build vocabulary -- review` reports the five Zstandard encodings (`MS:1003780`, `MS:1003781`, `MS:1003783` to `MS:1003785`) as supported for reading and writing; it reported them as blocked, as before the library read them.
+- **Compressors:** `zlib.Compressor.finishWriter` returns `InvalidState` for a stream begun by `start`, which stays open for `finish`, as `zstd.Compressor.finishWriter` does. It ended the stream instead and reported success, which left `finish` to fail.
 - **Writing:** a `schemaLocation` attribute given by its local name and the XML Schema instance namespace makes the writer declare `xsi` on its tag. When an earlier attribute of that tag had already used `xsi` under an inherited binding to another namespace, the declaration silently moved that attribute into the XML Schema instance namespace; the write now fails with `InvalidNamespace`.
 - **mzML 1.0 metadata:** `Record.polarity` and `Record.representation` read their flags from the spectrum, its `spectrumDescription`, or the description's `scan`, each of which the 1.0 schema allows; declarations in more than one of them must agree (`ConflictingParameter`). Polarity was read only from the scan and the centroid or profile flag only from the description, so a file that placed either elsewhere returned null.
-- **MGF diagnostics:** a cancelled read reports `canceled` (ZMZ0028) and `FailedState` reports `invalid_state` (ZMZ0014), as in mzML; both reported `io_failed`.
+- **MGF diagnostics:** a file read of `mgf.IndexedReader` that is cancelled reports `canceled` (ZMZ0028), and `FailedState` reports `invalid_state` (ZMZ0014), as in mzML; both reported `io_failed`.
 - **MGF limits:** `Reader.init` refuses a `line_bytes` above 1 GiB with `InvalidOptions`; a longer line could overflow the number parser's exponent count.
 - **MGF index:** `index_bytes` charges each distinct title its stored bytes, 16 bytes for its hash and share of the map, and 4 for its block, as mzML's index charges an ID; it charged the title's length and 4, so an index of many titles could pass its budget by about a fifth.
-- **Vocabulary:** `Vocabulary.parseObo` bounds the ancestor sets it builds (16,777,216 entries in all; `TooLarge` past that) and the relation kinds it keeps (255, as for subsets; `InvalidObo` past that). A small file with a deep `is_a` chain could make it build ancestor sets quadratic in the chain's length, and many distinct relation kinds made it scan quadratically. Real vocabularies are far below both bounds.
+- **Vocabulary:** `Vocabulary.parseObo` bounds the ancestor sets it builds (16,777,216 entries in all, and 67,108,864 entries copied while building them; `TooLarge` past either) and the relation kinds it keeps (255, as for subsets; `InvalidObo` past that). A small file with a deep `is_a` chain could make it build ancestor sets quadratic in the chain's length, and many distinct relation kinds made it scan quadratically. Real vocabularies are far below these bounds.
 - **Reading:** retained array text is still reserved from its declared `encodedLength` (up to 2 MiB an array), but what a record leaves unused of those reservations now counts against the room its later arrays may reserve, so arrays that declare far more text than they hold cannot make one record reserve past `record_bytes`. Which records pass the limit does not change.
-- **Zstandard arrays:** the buffer that gathers a payload, and the scratch for Numpress, grow no further than `array_bytes`; list growth could reserve half again a payload near the limit.
 - **Vocabulary history:** a term a release adds already obsolete is recorded as obsolete since that release, so `Term.obsoleteSince` answers for it. In the bundled PSI-MS this is `PEFF:0000014`, now obsolete since 4.0.19; terms obsolete before the first recorded release still return null.
 - **MGF:** `Writer.copy` leaves out the byte-order mark of a part that began its input when something was written before it, such as a filter's own header. Copied after other output, the mark sat mid-file, where readers take it as text, and the copied block no longer read back.
 
@@ -154,7 +167,7 @@ The first release of zmz, a Zig library for mass-spectrometry data, starting wit
   - Zig 0.16.0 with no libc dependency, tested on x86_64 and aarch64 Linux and on aarch64 macOS. Big-endian targets are refused at build time.
   - `zmz.version` reports the package version that `build.zig.zon` declares.
 
-[Unreleased]: https://github.com/eneskemalergin/zmz/compare/v0.2.0...HEAD
+[0.3.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.3.0
 [0.2.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.2.0
 [0.1.1]: https://github.com/eneskemalergin/zmz/releases/tag/v0.1.1
 [0.1.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.1.0

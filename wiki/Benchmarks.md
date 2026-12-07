@@ -19,7 +19,7 @@ flowchart LR
     damaged[(damaged copies and edge cases)] --> libs
 ```
 
-- **Libraries:** zmz (Zig), mzdata 0.67.4 (Rust), OpenMS 3.6.0 (C++, natively and through pyopenms), pyteomics 5.0.1, pymzML 2.7.0, and mzmlpy 0.10.1 (Python). zmz is the current development version, after 0.2.0.
+- **Libraries:** zmz (Zig), mzdata 0.67.4 (Rust), OpenMS 3.6.0 (C++, natively and through pyopenms), pyteomics 5.0.1, pymzML 2.7.0, and mzmlpy 0.10.1 (Python). zmz was a development build between 0.2.0 and 0.3.0.
 - **Machine:** AMD Ryzen 9 3950X, Linux 7.2 (7.3 for zmz's run), timed with zebrac on one pinned core, in rotating rounds: three runs after a warm-up for most libraries, five for pyteomics.
 - **Task:** full decode, reading every spectrum and chromatogram with every array decoded, counting records and values.
 - **When:** the other libraries in October 2026, all in one run; zmz in December 2026 on the same machine, as the reference. Runs on different days see different machine load, so speed ratios between zmz and the others are approximate; instruction counts and memory do not depend on load.
