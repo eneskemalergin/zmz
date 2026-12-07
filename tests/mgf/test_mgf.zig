@@ -556,6 +556,59 @@ test "[failure] - [MGF index]: holds exactly as many blocks as records allows, a
     try std.testing.expectEqual(mgf.Diagnostic.Id.source_changed, on_disk.diagnostic().?.id);
 }
 
+test "[failure] - [MGF index]: checks the source once before reading and once before returning" {
+    const Source = struct {
+        calls: usize = 0,
+        reads: usize = 0,
+        fail_at: ?usize = null,
+
+        fn stat(data: ?*anyopaque, file: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            self.calls += 1;
+            var result = try file.stat(std.testing.io);
+            if (self.fail_at == self.calls) result.size += 1;
+            return result;
+        }
+
+        fn read(data: ?*anyopaque, file: std.Io.File, slices: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            self.reads += 1;
+            return std.testing.io.vtable.fileReadPositional(std.testing.io.userdata, file, slices, offset);
+        }
+    };
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const file = try directory.dir.createFile(std.testing.io, "rewritten.mgf", .{ .read = true });
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, MATRIX);
+    var source: Source = .{};
+    var vtable = std.Io.failing.vtable.*;
+    vtable.fileStat = Source.stat;
+    vtable.fileReadPositional = Source.read;
+    const io: std.Io = .{ .userdata = &source, .vtable = &vtable };
+    var index = try mgf.IndexedReader.build(std.testing.allocator, .{ .file = .{ .handle = file, .io = io } }, .{});
+    defer index.deinit();
+
+    for ([_]bool{ false, true }) |by_title| {
+        source = .{};
+        var block = (if (by_title) try index.byTitle(std.testing.allocator, "Spectrum 2") else try index.at(std.testing.allocator, 1)).?;
+        block.deinit();
+        try std.testing.expectEqual(@as(usize, 2), source.calls);
+        try std.testing.expectEqual(@as(usize, 1), source.reads);
+
+        // A file that changes while its bytes are read gives bytes of both versions; the second
+        // check refuses them, and the first one saves the read.
+        for (1..3) |fail_at| {
+            source = .{ .fail_at = fail_at };
+            const result = if (by_title) index.byTitle(std.testing.allocator, "Spectrum 2") else index.at(std.testing.allocator, 1);
+            try std.testing.expectError(error.StaleSource, result);
+            try std.testing.expectEqual(mgf.Diagnostic.Id.source_changed, index.diagnostic().?.id);
+            try std.testing.expectEqual(fail_at, source.calls);
+            try std.testing.expectEqual(fail_at - 1, source.reads);
+        }
+    }
+}
+
 test "[unit] - [MGF diagnostics]: formats the shared ID, line, and detail" {
     const report: mgf.Diagnostic = .{ .id = .invalid_value, .code = error.InvalidValue, .operation = .interpret, .line = 12, .offset = 340, .detail = .{ .field = .charge } };
     var buffer: [160]u8 = undefined;

@@ -170,6 +170,8 @@ fn load(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry) Error!
     const bytes = try allocator.alloc(u8, entry.len);
     errdefer allocator.free(bytes);
     try seekable.readAt(self.source, self.size, bytes, entry.offset);
+    // A file rewritten while it was read gave bytes of both versions.
+    try seekable.check(self.source, self.stamp);
     // The span holds the lines before the block and the block, as the reader returned them; the
     // builder reads them as the reader did.
     var params: std.ArrayList(Block.Param) = .empty;
