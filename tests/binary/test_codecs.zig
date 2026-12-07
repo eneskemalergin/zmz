@@ -228,6 +228,38 @@ test "[property] - [base64]: pieces of pieceFor characters always fit a retarget
     }
 }
 
+test "[edge] - [base64]: a retarget drops the bytes not yet taken and keeps the counts and the open quartet" {
+    var first: [8]u8 = undefined;
+    var second: [8]u8 = undefined;
+    var decoder = base64.Decoder.init(&first);
+    // "Zm9v" is "foo"; "Ym" opens a quartet that the next piece closes as "bar".
+    try decoder.update("Zm9vYm");
+    try std.testing.expectEqualStrings("foo", first[0..3]);
+    // The three bytes were never taken: the new window starts empty and they are not handed out.
+    decoder.retarget(&second);
+    try std.testing.expectEqual(@as(usize, 0), decoder.take().len);
+    try decoder.update("Fy");
+    try std.testing.expectEqualStrings("bar", decoder.take());
+    try std.testing.expectEqualStrings("bar", second[0..3]);
+    // The first window is left alone once the decoder has moved off it.
+    try std.testing.expectEqualStrings("foo", first[0..3]);
+    // Taking first, then retargeting, loses nothing, and a window may be retargeted onto itself.
+    decoder.retarget(&second);
+    try decoder.update("YmF6");
+    try std.testing.expectEqualStrings("baz", decoder.take());
+    const counts = try decoder.finish();
+    // The counts are of the whole text, dropped bytes included.
+    try std.testing.expectEqual(@as(usize, 9), counts.decoded_bytes);
+    try std.testing.expectEqual(@as(usize, 12), counts.significant_bytes);
+
+    // A window too small for what an update decodes fails as any output does.
+    var small: [2]u8 = undefined;
+    var short = base64.Decoder.init(&first);
+    short.retarget(&small);
+    try std.testing.expectError(error.OutputTooSmall, short.update("Zm9v"));
+    try std.testing.expectError(error.FailedState, short.update(""));
+}
+
 fn checkWindowed(text: []const u8, window: []u8, expected: []const u8) !base64.Counts {
     var decoder = base64.Decoder.init(window);
     var compared: usize = 0;
