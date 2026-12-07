@@ -2182,6 +2182,8 @@ pub const Writer = struct {
 
     // Any prefix must have a declaration before the element's content is written.
     pub fn startElement(self: *Writer, name: []const u8) WriterError!void {
+        // A failed writer returns its failure whatever the name is.
+        try self.checkAny();
         try self.checkInput(name);
         validateQName(name) catch |err| return self.fail(err);
         return self.startElementTrusted(name);
@@ -3385,6 +3387,26 @@ test "[failure] - [mzML XML writer]: keeps duplicate-attribute failures sticky" 
     try writer.attribute("id", "one");
     try std.testing.expectError(error.DuplicateAttribute, writer.attribute("id", "two"));
     try std.testing.expectError(error.DuplicateAttribute, writer.text("later"));
+}
+
+test "[failure] - [mzML XML writer]: returns its stored failure before it judges a later call's arguments" {
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var writer = Writer.init(std.testing.allocator, &output.writer, .{});
+    defer writer.deinit();
+    try writer.startDocument();
+    try writer.startElement("root");
+    try writer.attribute("id", "a");
+    try std.testing.expectError(error.DuplicateAttribute, writer.attribute("id", "b"));
+    const written = output.written().len;
+    // Each of these would be refused for its own argument on a writer that had not failed.
+    try std.testing.expectError(error.DuplicateAttribute, writer.startElement("1bad"));
+    try std.testing.expectError(error.DuplicateAttribute, writer.startElement(""));
+    try std.testing.expectError(error.DuplicateAttribute, writer.startElement(output.written()[0..4]));
+    try std.testing.expectError(error.DuplicateAttribute, writer.attribute("1bad", "x"));
+    try std.testing.expectError(error.DuplicateAttribute, writer.namespace("1bad", "urn:x"));
+    try std.testing.expectError(error.DuplicateAttribute, writer.text(output.written()[0..4]));
+    try std.testing.expectEqual(written, output.written().len);
 }
 
 test "[failure] - [mzML XML writer]: has no byte offset after a sink failure" {
