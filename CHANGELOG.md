@@ -4,6 +4,16 @@
 
 All notable changes to zmz are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Each version starts with a short release summary, followed by user-visible changes grouped by area. Until 1.0, any version may change the API, and every breaking change is listed under its version.
 
+## [Unreleased]
+
+### Added
+
+- **imzML:** `zmz.imzml` reads the imaging parameters of an imzML document, the mzML document of a mass spectrometry imaging data set, from the nodes `zmz.mzml` reads.
+  - `imzml.uuid`, `imzml.mode`, and `imzml.checksums` give what `fileContent` says of the pair: the UUID (`imzml.Uuid`, parsed from 32 hexadecimal digits with or without hyphens and braces), the declared storage mode, and the checksums of the binary file as written.
+  - `imzml.image` and `imzml.imageOf` give the pixel counts, dimensions, and pixel sizes a `scanSettings` declares, sizes with their units. `imzml.position` gives a spectrum's x, y, and z as written, with no base assumed.
+  - `imzml.External.read` gives an array's place in the binary file: its offset, value count, encoded length, stored type (mzML's four, and the 8-bit and 16-bit integers of the imaging vocabulary), compression, and role. The place comes from the array's own imaging terms, never from the mzML length attributes, which an imzML document writes as zero.
+  - Every value looks through referenced parameter groups, is null when its term is absent, and is an error when the term repeats or its value cannot be read. `imzml.Terms` names the accessions.
+
 ## [0.3.0] - 2026-12-06
 
 A feature release: mzML arrays in the five PSI-MS Zstandard encodings, read and written; faster record reading; and fixes across reading, the embedded index, writing, MGF, and the vocabulary, many of them bounds on what damaged or hostile input can make the library do. The changes listed under Breaking can stop code from compiling or refuse input that 0.2.0 accepted; each says what changed.
@@ -167,6 +177,7 @@ The first release of zmz, a Zig library for mass-spectrometry data, starting wit
   - Zig 0.16.0 with no libc dependency, tested on x86_64 and aarch64 Linux and on aarch64 macOS. Big-endian targets are refused at build time.
   - `zmz.version` reports the package version that `build.zig.zon` declares.
 
+[Unreleased]: https://github.com/eneskemalergin/zmz/compare/v0.3.0...HEAD
 [0.3.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.3.0
 [0.2.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.2.0
 [0.1.1]: https://github.com/eneskemalergin/zmz/releases/tag/v0.1.1

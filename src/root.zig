@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 
 pub const mzml = @import("mzml/mzml.zig");
 pub const mgf = @import("mgf/mgf.zig");
+pub const imzml = @import("imzml/imzml.zig");
 
 // Shared by every format; `zmz.mzml` re-exports the same declarations, which its types use.
 pub const cv = @import("cv/cv.zig");

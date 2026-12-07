@@ -9,6 +9,7 @@ comptime {
     } else if (is("lookup")) {
         _ = @import("mzml/test_encoded_lookup.zig");
         _ = @import("mgf/test_mgf.zig");
+        _ = @import("imzml/test_imzml.zig");
     } else if (is("reading")) {
         _ = @import("mzml/test_reader.zig");
         _ = @import("mzml/test_events.zig");
