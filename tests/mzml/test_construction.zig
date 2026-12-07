@@ -782,3 +782,42 @@ test "[failure] - [group reencoding]: refuses a reencoding whose builder was res
     header_builder.reset();
     try std.testing.expectError(error.InvalidState, prepared.prepareArray(&builder, f32, &values, record.binaryArrays()[0], .{ .pipeline = .zlib }, &encoder));
 }
+
+test "[failure] - [mzML builder]: resolves an annotated group reference as parameter expansion does" {
+    const float32: mzml.cv.Entry = .{ .cv = .{ .accession = .{ .raw = "MS:1000521" } } };
+    const float64: mzml.cv.Entry = .{ .cv = .{ .accession = .{ .raw = "MS:1000523" } } };
+    const none: mzml.cv.Entry = .{ .cv = .{ .accession = .{ .raw = "MS:1000576" } } };
+    // The reader accepts a repeated group ID, which the schema forbids.
+    const groups = [_]mzml.cv.Group{
+        .{ .id = "g", .entries = &.{ float32, none } },
+        .{ .id = "g", .entries = &.{ float64, none } },
+        .{ .id = "other", .entries = &.{ float64, none } },
+    };
+    const annotation: mzml.cv.ParameterXml = .{ .attributes = &.{.{ .name = "note", .namespace_uri = "urn:extra", .value = "kept" }} };
+    const values = [_]f64{ 1, 2 };
+    var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
+    defer encoder.deinit();
+    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    defer builder.deinit();
+    const referring = struct {
+        fn array(ref: mzml.cv.GroupRef) mzml.model.Node {
+            const S = struct {
+                var params: [1]mzml.cv.Entry = undefined;
+            };
+            S.params[0] = .{ .group_ref = ref };
+            return .{ .kind = .binary_data_array, .params = &S.params, .children = &.{.{ .kind = .binary, .text = "" }} };
+        }
+    }.array;
+
+    // A reference that names its group's position means that group, the second "g" here, whose
+    // 64-bit type needs no rewrite; the first "g" would.
+    const hinted = try builder.prepareArrayFrom(f64, &values, referring(.{ .ref = "g", .xml = &annotation, .position = 1 }), &groups, .{}, &encoder);
+    try std.testing.expectEqualStrings("g", hinted.array.node.params[0].group_ref.ref.?);
+    try std.testing.expectError(error.GroupRewriteRequired, builder.prepareArrayFrom(f64, &values, referring(.{ .ref = "g", .xml = &annotation, .position = 0 }), &groups, .{}, &encoder));
+    // A position whose ID does not match is no hint, and the repeated ID is then ambiguous.
+    try std.testing.expectError(error.DuplicateGroup, builder.prepareArrayFrom(f64, &values, referring(.{ .ref = "g", .xml = &annotation, .position = 2 }), &groups, .{}, &encoder));
+    try std.testing.expectError(error.DuplicateGroup, builder.prepareArrayFrom(f64, &values, referring(.{ .ref = "g", .xml = &annotation }), &groups, .{}, &encoder));
+    try std.testing.expectError(error.MissingGroup, builder.prepareArrayFrom(f64, &values, referring(.{ .ref = "absent", .xml = &annotation }), &groups, .{}, &encoder));
+    const unique = try builder.prepareArrayFrom(f64, &values, referring(.{ .ref = " other ", .xml = &annotation }), &groups, .{}, &encoder);
+    try std.testing.expectEqualStrings(" other ", unique.array.node.params[0].group_ref.ref.?);
+}
