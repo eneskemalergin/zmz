@@ -491,7 +491,8 @@ pub fn arrayRole(node: Node, groups: []const cv.Group) cv.ExpansionError!ArrayRo
     return .other;
 }
 
-/// Classifies a binary array's primitive and compression terms; a missing term is an error.
+/// Classifies a binary array's primitive and compression terms; a missing term is an error. An
+/// array with an imzML external offset is `UnsupportedEncoding`: its values are in another file.
 pub fn arrayEncoding(node: Node, groups: []const cv.Group) EncodingError!Encoding {
     if (node.kind != .binary_data_array) return error.UnexpectedElement;
     return encoding.classify(node.params, groups);

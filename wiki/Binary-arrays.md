@@ -57,6 +57,8 @@ Compression:
 
 > [!WARNING]
 > Some encodings exist in the vocabulary that zmz does not implement: 16-bit floats, null-terminated text, dictionary-encoded Zstandard (`MS:1003782`), truncation, and coordinate grids. They fail with `UnsupportedEncoding` instead of being decoded as something they are not. Reading such an array's metadata, skipping it with a selector, or copying its text unchanged still works.
+>
+> The same holds for an array of an imzML document, whose values lie in a second file at the offset `IMS:1000102` gives: the document holds none of them, so decoding it is `UnsupportedEncoding`, not an empty array.
 
 ## MS-Numpress
 

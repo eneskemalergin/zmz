@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
+const encoding = @import("../binary/encoding.zig");
 const model = @import("../mzml/model.zig");
 const Uuid = @import("uuid.zig").Uuid;
 
@@ -27,7 +28,7 @@ pub const Terms = struct {
     /// Says an array's values are in the binary file. No read depends on it.
     pub const EXTERNAL_DATA: cv.Accession = .{ .raw = "IMS:1000101" };
     /// The byte offset of an array in the binary file.
-    pub const EXTERNAL_OFFSET: cv.Accession = .{ .raw = "IMS:1000102" };
+    pub const EXTERNAL_OFFSET: cv.Accession = .{ .raw = encoding.EXTERNAL_OFFSET };
     /// The number of values in an array.
     pub const EXTERNAL_ARRAY_LENGTH: cv.Accession = .{ .raw = "IMS:1000103" };
     /// The number of bytes an array takes in the binary file.

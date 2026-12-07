@@ -14,6 +14,14 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
   - `imzml.External.read` gives an array's place in the binary file: its offset, value count, encoded length, stored type (mzML's four, and the 8-bit and 16-bit integers of the imaging vocabulary), compression, and role. The place comes from the array's own imaging terms, never from the mzML length attributes, which an imzML document writes as zero.
   - Every value looks through referenced parameter groups, is null when its term is absent, and is an error when the term repeats or its value cannot be read. `imzml.Terms` names the accessions.
 
+### Changed
+
+- **Breaking:** input that 0.3.0 accepted and this version refuses, described under Fixed: decoding an array that carries the imzML external offset term (`UnsupportedEncoding`).
+
+### Fixed
+
+- **Arrays kept in another file:** an array that carries the imzML external offset term (`IMS:1000102`) has its values in the data set's binary file, and the document says its length is zero. `zmz.mzml` decoded such an array as no values, without an error. Classifying or decoding it is now `UnsupportedEncoding`, on every path: decoded reads, `DecodedArrays.decodeRecord` and `decodeArray`, `model.arrayEncoding`, `Record.arrays`, `model.decodeArray`, indexed lookups that decode, and the builder's re-encoding from a source array. Reading the record without decoding, selecting the array away, and writing it back are unchanged. A caller that classifies terms itself with `model.encodingTerm` for `decodeArrayText` is not covered: that function still says nothing of the term.
+
 ## [0.3.0] - 2026-12-06
 
 A feature release: mzML arrays in the five PSI-MS Zstandard encodings, read and written; faster record reading; and fixes across reading, the embedded index, writing, MGF, and the vocabulary, many of them bounds on what damaged or hostile input can make the library do. The changes listed under Breaking can stop code from compiling or refuse input that 0.2.0 accepted; each says what changed.

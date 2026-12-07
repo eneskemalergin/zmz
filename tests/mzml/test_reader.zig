@@ -3962,3 +3962,81 @@ test "[property] - [mzML reader]: holds no more memory for ten times the records
     // Longer IDs may round one buffer up; nothing grows with the record count.
     try std.testing.expect(peaks[1] <= peaks[0] + 256);
 }
+
+test "[failure] - [mzML arrays]: refuses to decode an array whose values are in another file" {
+    // An imzML document: the array's values are at an offset of a binary file, the mzML lengths
+    // say zero, and the binary element is empty.
+    const source = support.HEADER ++ "<spectrumList count='1' defaultDataProcessingRef='dp'>" ++
+        "<spectrum id='s' index='0' defaultArrayLength='0'><binaryDataArrayList count='1'>" ++
+        "<binaryDataArray encodedLength='0'><referenceableParamGroupRef ref='encoding'/>" ++
+        "<cvParam cvRef='IMS' accession='IMS:1000102' name='external offset' value='16'/>" ++
+        "<cvParam cvRef='IMS' accession='IMS:1000103' name='external array length' value='3'/>" ++
+        "<binary/></binaryDataArray></binaryDataArrayList></spectrum></spectrumList></run></mzML>";
+    const offset: mzml.cv.Accession = .{ .raw = "IMS:1000102" };
+
+    // Reading without decoding keeps the document as it is.
+    var input = std.Io.Reader.fixed(source);
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    const header = try reader.readHeader();
+    const record = (try reader.nextRecord()).?;
+    const array = record.binaryArrays()[0];
+    try std.testing.expectEqualStrings("16", (try array.parameter(header.groups, offset)).?.value.?);
+
+    // Every way to the values says the document does not hold them.
+    try std.testing.expectError(error.UnsupportedEncoding, mzml.model.arrayEncoding(array, header.groups));
+    var arrays = record.arrays(header.groups);
+    try std.testing.expectError(error.UnsupportedEncoding, arrays.next());
+    var buffer: [4]f64 = undefined;
+    var wire: [1]u8 = undefined;
+    var transformed: [1]u8 = undefined;
+    try std.testing.expectError(error.UnsupportedEncoding, mzml.model.decodeArray(f64, &buffer, array, record.default_array_length, header.groups, .{ .wire = &wire, .transformed = &transformed }));
+    var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
+    defer output.deinit();
+    try std.testing.expectError(error.UnsupportedEncoding, output.decodeRecord(record, header.groups));
+    try std.testing.expectEqual(.array_encoding_unavailable, output.diagnostic().?.id);
+    try std.testing.expectEqual(@as(usize, 0), output.len());
+
+    var decoded_input = std.Io.Reader.fixed(source);
+    var decoded_reader = try mzml.StreamReader.init(std.testing.allocator, &decoded_input, .{});
+    defer decoded_reader.deinit();
+    try std.testing.expectError(error.UnsupportedEncoding, decoded_reader.nextDecodedRecord(&output));
+    const report = decoded_reader.diagnostic().?;
+    try std.testing.expectEqual(.array_encoding_unavailable, report.id);
+    try std.testing.expectEqual(.array, report.stage);
+    try std.testing.expectEqual(@as(usize, 0), report.array_position.?);
+
+    // An array the selector skips is never classified, so the record still reads.
+    var skipping_input = std.Io.Reader.fixed(source);
+    var skipping_reader = try mzml.StreamReader.init(std.testing.allocator, &skipping_input, .{ .array_selector = .{ .select = selectSecond } });
+    defer skipping_reader.deinit();
+    try std.testing.expect(try skipping_reader.nextDecodedRecord(&output) != null);
+    try std.testing.expectEqual(@as(usize, 0), output.len());
+
+    // Re-encoding values under such an array's metadata would keep the offset beside Base64 text.
+    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    defer builder.deinit();
+    var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
+    defer encoder.deinit();
+    try std.testing.expectError(error.UnsupportedEncoding, builder.prepareArrayFrom(f64, &buffer, array, header.groups, .{}, &encoder));
+
+    var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .policy = .rebuild });
+    defer index.deinit();
+    try std.testing.expectError(error.UnsupportedEncoding, index.atDecoded(std.testing.allocator, .spectrum, 0, &output));
+    var kept = (try index.at(std.testing.allocator, .spectrum, 0)).?;
+    defer kept.deinit();
+
+    // The term counts wherever it sits: through a group, and after the type and compression.
+    const groups = [_]mzml.cv.Group{.{ .id = "placed", .entries = &.{.{ .cv = .{ .accession = offset, .value = "16" } }} }};
+    try std.testing.expectError(error.UnsupportedEncoding, mzml.model.arrayEncoding(.{ .kind = .binary_data_array, .params = &.{
+        .{ .cv = .{ .accession = .{ .raw = "MS:1000523" } } },
+        .{ .cv = .{ .accession = .{ .raw = "MS:1000576" } } },
+        .{ .group_ref = .{ .ref = "placed" } },
+    } }, &groups));
+    // Another imaging term alone changes nothing: only an offset moves the values.
+    try std.testing.expectEqual(mzml.model.Encoding{ .primitive = .float64, .pipeline = .none }, try mzml.model.arrayEncoding(.{ .kind = .binary_data_array, .params = &.{
+        .{ .cv = .{ .accession = .{ .raw = "MS:1000523" } } },
+        .{ .cv = .{ .accession = .{ .raw = "MS:1000576" } } },
+        .{ .cv = .{ .accession = .{ .raw = "IMS:1000101" }, .value = "true" } },
+    } }, &.{}));
+}

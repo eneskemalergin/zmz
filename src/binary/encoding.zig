@@ -114,6 +114,10 @@ pub const Encoding = struct {
     }
 };
 
+/// The imzML term that puts an array's values at an offset of a second, binary file. An array
+/// that carries it keeps no values in the document, so no encoding can decode it from there.
+pub const EXTERNAL_OFFSET = "IMS:1000102";
+
 /// Failures when selecting an encoding, distinct from malformed payload bytes.
 pub const Error = cv.ExpansionError || error{
     MissingPrimitive,
@@ -142,7 +146,10 @@ pub const Terms = struct {
         while (try iterator.next()) |entry| {
             if (entry != .cv) continue;
             const accession = entry.cv.accession orelse continue;
-            switch (encodingTerm(accession.raw) orelse continue) {
+            switch (encodingTerm(accession.raw) orelse {
+                if (std.mem.eql(u8, accession.raw, EXTERNAL_OFFSET)) return error.UnsupportedEncoding;
+                continue;
+            }) {
                 .primitive => |selected| {
                     if (self.primitive != null and self.primitive.? != selected) return error.ConflictingPrimitive;
                     self.primitive = selected;
@@ -218,7 +225,8 @@ pub fn encodingTerm(accession: []const u8) ?EncodingTerm {
     return null;
 }
 
-// A missing term is an error, and repeated terms must agree.
+// A missing term is an error, repeated terms must agree, and an array whose values lie in another
+// file (`EXTERNAL_OFFSET`) is `UnsupportedEncoding`.
 pub fn classify(params: []const cv.Entry, groups: []const cv.Group) Error!Encoding {
     var terms: Terms = .{};
     return terms.add(params, groups);
