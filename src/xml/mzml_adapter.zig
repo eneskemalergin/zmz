@@ -3526,10 +3526,31 @@ test "[failure] - [mzML XML writer]: refuses to rebind a prefix an attribute of 
     try writer.startElement("run");
     try writer.attribute("id", "r");
     try writer.attribute("p:note", "keep");
-    // A prefix no attribute of this tag used may still be declared after them.
+    // A prefix no attribute of this tag used may still be declared after them, and then used.
     try writer.namespace("q", "urn:q");
+    try writer.attribute("q:later", "1");
     try std.testing.expectError(error.InvalidNamespace, writer.namespace("p", "urn:inner"));
-    try std.testing.expectError(error.InvalidNamespace, writer.attribute("q:later", "1"));
+    // The refusal stops the writer: a call that would have passed returns it too.
+    try std.testing.expectError(error.InvalidNamespace, writer.attribute("q:more", "2"));
+}
+
+test "[integration] - [mzML XML writer]: a prefix declared after other attributes of its tag binds the ones that follow" {
+    var output: [256]u8 = undefined;
+    var sink = std.Io.Writer.fixed(&output);
+    var writer = Writer.init(std.testing.allocator, &sink, .{});
+    defer writer.deinit();
+
+    try writer.startDocument();
+    try writer.startElement("mzML");
+    try writer.namespace(null, NAMESPACE);
+    try writer.startElement("run");
+    try writer.attribute("id", "r");
+    try writer.namespace("q", "urn:q");
+    try writer.attribute("q:later", "1");
+    try writer.endElement();
+    try writer.endElement();
+    try writer.endDocument();
+    try std.testing.expect(std.mem.indexOf(u8, sink.buffered(), "<run id=\"r\" xmlns:q=\"urn:q\" q:later=\"1\"/>") != null);
 }
 
 test "[failure] - [mzML XML cursor]: rejects a lone UTF-16 surrogate after the root" {
