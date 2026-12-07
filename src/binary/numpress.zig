@@ -97,7 +97,9 @@ fn maxNibbleBytes(value_count: usize) error{LengthOverflow}!usize {
 /// Selects the largest finite linear fixed point for valid nonnegative data.
 ///
 /// This matches the reference selector for nondegenerate input. For an all-zero
-/// maximum it returns the largest signed 32-bit integer instead of infinity.
+/// maximum it returns the largest signed 32-bit integer instead of infinity. Values whose
+/// extrapolation, or whose distance from it, passes the largest `f64` are `ValueOutOfRange`, as
+/// they are for `encodeLinear`.
 pub fn optimalLinearFixedPoint(input: anytype) error{ InvalidFixedPoint, InvalidValue, ValueOutOfRange }!f64 {
     const values = slice(input);
     if (values.len == 0) return 0;
@@ -113,6 +115,9 @@ pub fn optimalLinearFixedPoint(input: anytype) error{ InvalidFixedPoint, Invalid
         residual = try linearMaximumVector(values, index, residual, &index);
     }
     residual = try linearMaximumScalar(values, index, residual);
+    // The values and their extrapolations are finite, so only a value too far from its
+    // extrapolation makes the largest residual infinite.
+    if (!std.math.isFinite(residual)) return error.ValueOutOfRange;
     return fixedPointForMaximum(@max(@max(valueAt(values, 0), valueAt(values, 1)), @ceil(residual)));
 }
 

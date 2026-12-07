@@ -21,6 +21,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 ### Fixed
 
 - **Arrays kept in another file:** an array that carries the imzML external offset term (`IMS:1000102`) has its values in the data set's binary file, and the document says its length is zero. `zmz.mzml` decoded such an array as no values, without an error. Classifying or decoding it is now `UnsupportedEncoding`, on every path: decoded reads, `DecodedArrays.decodeRecord` and `decodeArray`, `model.arrayEncoding`, `Record.arrays`, `model.decodeArray`, indexed lookups that decode, and the builder's re-encoding from a source array. Reading the record without decoding, selecting the array away, and writing it back are unchanged. A caller that classifies terms itself with `model.encodingTerm` for `decodeArrayText` is not covered: that function still says nothing of the term.
+- **Linear fixed point of values far apart:** `numpress.optimalLinearFixedPoint` and `linearFixedPointForAbsoluteError` return `ValueOutOfRange` for values whose distance from their extrapolation passes the largest `f64`, such as `1e308, 0, 1e308`, as `encodeLinear` does. They returned `InvalidValue`, which says a value is not a finite nonnegative number.
 - **MGF lookup in a file being rewritten:** `mgf.IndexedReader` checks a file source again after it reads a block's bytes, as the mzML lookup does. It checked only before the read, so a file rewritten during the read could return a block made of both versions without `StaleSource`.
 
 ## [0.3.0] - 2026-12-06

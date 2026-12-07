@@ -419,6 +419,15 @@ test "[edge] - [numpress selectors]: handles degenerate arrays and requested Lin
     try std.testing.expectEqual(@as(f64, 0), try numpress.optimalLinearFixedPoint(&.{}));
     try std.testing.expectEqual(maximum, try numpress.optimalLinearFixedPoint(&.{0}));
     try std.testing.expectEqual(maximum, try numpress.optimalLinearFixedPoint(&.{ 0, 0, 0 }));
+    // A residual past the largest f64 is out of range, as it is for the encoder, whether the
+    // scalar pass or the vector pass meets it. Every extrapolation here is finite.
+    try std.testing.expectError(error.ValueOutOfRange, numpress.optimalLinearFixedPoint(&.{ 1e308, 0, 1e308 }));
+    try std.testing.expectError(error.ValueOutOfRange, numpress.optimalLinearFixedPoint(&.{ 0.5e308, 1e308, 0, 1e308 }));
+    var long: [66]f64 = @splat(0);
+    long[62..66].* = .{ 0.5e308, 1e308, 0, 1e308 };
+    try std.testing.expectError(error.ValueOutOfRange, numpress.optimalLinearFixedPoint(&long));
+    var encoded_long: [1024]u8 = undefined;
+    try std.testing.expectError(error.ValueOutOfRange, numpress.encodeLinear(&long, 1, &encoded_long));
     try std.testing.expectEqual(@as(f64, 0), try numpress.optimalSlofFixedPoint(&.{}));
     try std.testing.expectEqual(@as(f64, 65_535), try numpress.optimalSlofFixedPoint(&.{ 0, 0, 0 }));
 
