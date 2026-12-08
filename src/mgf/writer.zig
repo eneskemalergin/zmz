@@ -27,6 +27,8 @@ state: State = .header,
 open_line: bool = false,
 /// Whether anything has been written: a byte-order mark is text anywhere but at the start.
 written: bool = false,
+/// Whether the last byte written is a CR, which an LF written next would join.
+after_cr: bool = false,
 failure: ?Diagnostic = null,
 
 pub fn init(sink: *std.Io.Writer) Writer {
@@ -203,7 +205,9 @@ pub fn peaks(self: *Writer, mz: []const f64, intensity: []const f64, charge: ?[]
 }
 
 /// Writes a block, header, or trailer a reader kept, unchanged; only outside a block. A part whose
-/// last line has no line break gets one before anything is written after it. A part without
+/// last line has no line break gets one before anything is written after it, and so does a part
+/// that ends in a lone CR before a part that starts with LF, which would otherwise read as one
+/// line ending. A part without
 /// `BEGIN IONS` copied after a block is read back as the next block's leading lines or the
 /// trailer, as the reader reads lines between blocks. A part that began its input keeps the input's
 /// byte-order mark only when nothing was written before it, since anywhere else it would be text.
@@ -217,6 +221,9 @@ pub fn copy(self: *Writer, block: *const Block) Error!void {
     if (self.written and block.offset == 0 and std.mem.startsWith(u8, bytes, Block.BOM)) bytes = bytes[Block.BOM.len..];
     if (bytes.len == 0) return;
     try self.startLine();
+    // After a lone CR, a part that starts with LF would read as the second half of one CR LF, and
+    // its blank first line would be gone.
+    if (self.after_cr and bytes[0] == '\n') try self.write("\n");
     try self.write(bytes);
     const last = bytes[bytes.len - 1];
     self.open_line = last != '\n' and last != '\r';
@@ -290,6 +297,7 @@ fn startLine(self: *Writer) Error!void {
 fn write(self: *Writer, bytes: []const u8) Error!void {
     self.sink.writeAll(bytes) catch return self.fail(error.WriteFailed);
     self.written = true;
+    if (bytes.len != 0) self.after_cr = bytes[bytes.len - 1] == '\r';
 }
 
 fn fail(self: *Writer, err: anytype) @TypeOf(err) {

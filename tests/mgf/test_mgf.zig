@@ -777,6 +777,46 @@ test "[edge] - [MGF reading]: reads LF, CR LF, and lone CR line endings, and a l
     try expectRoundTrip(LINE_ENDINGS);
 }
 
+test "[edge] - [MGF writing]: keeps the blank line of a part copied after a part that ends in CR" {
+    // Two files with different line endings: the first ends its last line with a lone CR, and
+    // the second block of the other begins with a blank line that ends in LF.
+    const cr = "BEGIN IONS\rTITLE=a\rEND IONS\rBEGIN IONS\rTITLE=cr\r1 2\rEND IONS\r";
+    const lf = "BEGIN IONS\nTITLE=first\nEND IONS\n\nBEGIN IONS\nTITLE=lf\n3 4\nEND IONS\n";
+    var cr_input = std.Io.Reader.fixed(cr);
+    var cr_reader = try mgf.Reader.init(std.testing.allocator, &cr_input, .{});
+    defer cr_reader.deinit();
+    var lf_input = std.Io.Reader.fixed(lf);
+    var lf_reader = try mgf.Reader.init(std.testing.allocator, &lf_input, .{});
+    defer lf_reader.deinit();
+    _ = (try lf_reader.next()).?;
+
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var writer = mgf.Writer.init(&output.writer);
+    // A part that starts with text needs nothing between it and the CR before it.
+    try writer.copy((try cr_reader.next()).?);
+    try writer.copy((try cr_reader.next()).?);
+    const second = (try lf_reader.next()).?;
+    try std.testing.expectEqual(@as(usize, 5), second.lineCount());
+    try writer.copy(second);
+    try writer.finish();
+    // Written as they are, the CR and the LF would read as one line ending and the blank line
+    // would be gone. An LF between them keeps both lines.
+    try std.testing.expectEqualStrings(cr ++ "\n" ++ "\nBEGIN IONS\nTITLE=lf\n3 4\nEND IONS\n", output.written());
+
+    var copied = std.Io.Reader.fixed(output.written());
+    var reader = try mgf.Reader.init(std.testing.allocator, &copied, .{});
+    defer reader.deinit();
+    try std.testing.expectEqualStrings("a", (try reader.next()).?.title().?);
+    const first = (try reader.next()).?;
+    try std.testing.expectEqualStrings("cr", first.title().?);
+    try std.testing.expectEqual(@as(usize, 4), first.lineCount());
+    const last = (try reader.next()).?;
+    try std.testing.expectEqualStrings("lf", last.title().?);
+    try std.testing.expectEqual(@as(usize, 5), last.lineCount());
+    try std.testing.expectEqual(mgf.Kind.blank, nthLine(last, 0).kind);
+}
+
 test "[failure] - [MGF reading]: refuses UTF-16 and UTF-32 input instead of reading it as text" {
     for ([_][]const u8{ "\xFF\xFEB\x00E\x00", "\xFE\xFF\x00B", "\x00\x00\xFE\xFF" }) |source| {
         var input = std.Io.Reader.fixed(source);
