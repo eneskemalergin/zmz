@@ -10,6 +10,7 @@ comptime {
         _ = @import("mzml/test_encoded_lookup.zig");
         _ = @import("mgf/test_mgf.zig");
         _ = @import("imzml/test_imzml.zig");
+        _ = @import("imzml/test_pair.zig");
     } else if (is("reading")) {
         _ = @import("mzml/test_reader.zig");
         _ = @import("mzml/test_events.zig");
@@ -61,6 +62,7 @@ const package = struct {
             .{ "duplicate_id", 22 },              .{ "ambiguous_id", 23 },            .{ "source_changed", 24 },
             .{ "unsupported_source", 25 },        .{ "truncated_source", 26 },        .{ "io_failed", 27 },
             .{ "canceled", 28 },                  .{ "count_mismatch", 29 },          .{ "source_failed", 31 },
+            .{ "pair_mismatch", 32 },             .{ "checksum_mismatch", 33 },
         };
         const Id = zmz.mzml.Diagnostic.Id;
         try std.testing.expectEqual(published.len, std.meta.fields(Id).len);
@@ -69,7 +71,8 @@ const package = struct {
             try std.testing.expectEqual(entry[1], @intFromEnum(id));
         }
         try std.testing.expectEqual(null, std.enums.fromInt(Id, 30));
-        // Both formats share the numbers.
+        // Every format shares the numbers.
         try std.testing.expect(zmz.mzml.Diagnostic.Id == zmz.mgf.Diagnostic.Id);
+        try std.testing.expect(zmz.mzml.Diagnostic.Id == zmz.imzml.Diagnostic.Id);
     }
 };

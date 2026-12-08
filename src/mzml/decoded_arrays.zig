@@ -21,8 +21,9 @@
 //! calls return `InvalidState` and `reset` does nothing.
 //!
 //! `beginArray`, `decodeText`, `complete`, and the `busy` and `failure` fields are internal: the
-//! reader engine and `IndexedReader` use them while they parse a record. Callers use the reads and
-//! the decode functions.
+//! reader engine and `IndexedReader` use them while they parse a record. So are `beginValues`,
+//! `payloadScratch`, `releaseScratch`, `decodeRetained`, and `snapshotRanges`, with which
+//! `zmz.imzml` fills arrays from a binary file. Callers use the reads and the decode functions.
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
@@ -238,6 +239,42 @@ pub fn complete(self: *DecodedArrays) void {
     self.ready = true;
 }
 
+/// Adds one array of `length` values whose bytes the caller fills, sized under both limits as an
+/// array read from text is, and returns those bytes: little-endian values of `encoding.primitive`,
+/// undefined until filled. `encoding` describes the array as `get` reports it; its text counts
+/// are zero.
+pub fn beginValues(
+    self: *DecodedArrays,
+    encoding: model.Encoding,
+    length: usize,
+    role: model.ArrayRole,
+    source_position: usize,
+) Error![]u8 {
+    self.position = source_position;
+    // Sized as an uncompressed array: bytes that arrive already decoded need no window.
+    try self.beginArrayWith(.{ .primitive = encoding.primitive, .pipeline = .none }, length, source_position);
+    const output = &self.outputs.items[self.count - 1];
+    output.encoding = encoding;
+    output.role = role;
+    output.text = .{};
+    return std.mem.sliceAsBytes(output.words.items)[0..output.bytes];
+}
+
+/// Scratch of exactly `bytes` bytes for one array's compressed payload, bounded by `array_bytes`
+/// (`LimitExceeded`) and valid until the next decode call or `releaseScratch`.
+pub fn payloadScratch(self: *DecodedArrays, bytes: usize) Error![]u8 {
+    if (bytes > self.options.array_bytes) return self.gatheredLimit(bytes);
+    self.gathered.clearRetainingCapacity();
+    try self.gathered.ensureTotalCapacityPrecise(self.allocator, bytes);
+    self.gathered.items.len = bytes;
+    return self.gathered.items;
+}
+
+/// Frees payload scratch that grew past what is kept between arrays.
+pub fn releaseScratch(self: *DecodedArrays) void {
+    if (self.gathered.capacity > RETAINED_BYTES) self.gathered.clearAndFree(self.allocator);
+}
+
 // The most a Zstandard payload buffer keeps between arrays; one that grew past it for an outlier
 // array is released after that array, as the reader releases its scratch lists.
 const RETAINED_BYTES = 1024 * 1024;
@@ -264,7 +301,7 @@ const Range = struct { start: usize, end: usize };
 // Records the owner's buffers before a decode call sizes any array. Text retained by the
 // caller was live when the call started, so it cannot lie in a buffer allocated during the call,
 // and checking it against this list finds every overlap.
-fn snapshotRanges(self: *DecodedArrays) std.mem.Allocator.Error!void {
+pub fn snapshotRanges(self: *DecodedArrays) std.mem.Allocator.Error!void {
     self.ranges.clearRetainingCapacity();
     try self.ranges.ensureTotalCapacity(self.allocator, self.outputs.items.len + 3);
     for ([_][]u8{ self.window.allocatedSlice(), self.gathered.allocatedSlice(), self.unpacked.allocatedSlice() }) |buffer| {
@@ -306,7 +343,7 @@ fn keepReport(self: *DecodedArrays, err: anyerror) void {
     self.report = report;
 }
 
-fn decodeRetained(
+pub fn decodeRetained(
     self: *DecodedArrays,
     node: model.Node,
     default_length: ?usize,

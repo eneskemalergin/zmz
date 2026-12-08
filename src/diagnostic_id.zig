@@ -34,6 +34,8 @@ pub const Id = enum(u16) {
     count_mismatch = 29,
     // 30 stays unused: IDs are stable.
     source_failed = 31,
+    pair_mismatch = 32,
+    checksum_mismatch = 33,
 
     pub fn description(self: Id) []const u8 {
         return switch (self) {
@@ -67,6 +69,8 @@ pub const Id = enum(u16) {
             .io_failed => "input or output operation failed",
             .canceled => "operation was canceled",
             .count_mismatch => "count differs from the expected count",
+            .pair_mismatch => "the two files of a data set do not belong together",
+            .checksum_mismatch => "file checksum differs from the declared one",
         };
     }
 };

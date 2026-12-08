@@ -112,6 +112,8 @@ The same IDs serve [MGF](MGF) as well, so a code means the same thing in either 
 | ZMZ0028 | `canceled` |
 | ZMZ0029 | `count_mismatch` |
 | ZMZ0031 | `source_failed` |
+| ZMZ0032 | `pair_mismatch` |
+| ZMZ0033 | `checksum_mismatch` |
 
 - `Diagnostic.Id.description()` gives each one's sentence, as the formatted report shows it.
 - ZMZ0030 is intentionally unused. New IDs are added at the end.
@@ -124,4 +126,6 @@ The same IDs serve [MGF](MGF) as well, so a code means the same thing in either 
 - **`CountMismatch` (ZMZ0029)**: a list's declared count disagrees with the records written, or a value stream gives more or fewer values than it declared. Readers never fail on this; writers do, because the count they wrote up front would be wrong.
 - **`SourceFailed` (ZMZ0031)**: a value stream's `next` reported a failure; the cause is the caller's, kept in its own state.
 - **`InvalidState` (ZMZ0014)**: a call out of order, such as `beginList` before `writeHeader`, or a call back into a reader from its own callback.
-- **`StaleSource` (ZMZ0024)**: the file under an `IndexedReader` changed.
+- **`PairMismatch` (ZMZ0032)**: the document and the binary file of an imzML pair carry different UUIDs, or the document carries none, so nothing says the two belong together.
+- **`ChecksumMismatch` (ZMZ0033)**: the binary file of an imzML pair does not hash to the checksum its document declares. From a decoder, the same error is a compressed array's own checksum and is reported as ZMZ0010.
+- **`StaleSource` (ZMZ0024)**: the file under an `IndexedReader`, or the binary file of an imzML pair, changed.
