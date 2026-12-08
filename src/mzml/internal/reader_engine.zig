@@ -618,7 +618,7 @@ pub fn parseFooter(
 }
 
 // Locates a chromatogram-list opening after the final indexed spectrum. The caller supplies
-// original ancestors and source bytes.
+// original ancestors and source bytes; the cursor is left on no input.
 pub fn resumeFollowingList(
     self: *Engine,
     input: *std.Io.Reader,
@@ -632,6 +632,8 @@ pub fn resumeFollowingList(
     const replacement = try xml.Cursor.init(self.allocator, input, self.options.limits.attributes, self.options.limits.attribute_bytes);
     self.cursor.deinit();
     self.cursor = replacement;
+    // The input is the caller's for this call only; the cursor must not keep it.
+    defer self.cursor.detachFragment();
     errdefer |err| self.fail(err, .open_index);
     try self.cursor.advance(false);
     for (0..ancestors) |_| {

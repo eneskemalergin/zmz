@@ -942,3 +942,38 @@ fn copy(self: *IndexedReader, bytes: []const u8) Error![]const u8 {
 fn kindIndex(kind: model.Kind) usize {
     return if (kind == .spectrum) 0 else 1;
 }
+
+test "[regression] - [mzML index]: leaves the build reader's cursor on no input once the chromatogram list is found" {
+    // An embedded index with a spectrum and a chromatogram: the chromatogram list is found by
+    // reading on from the last spectrum, through an input that lives only for that step.
+    const head = "<indexedmzML xmlns='http://psi.hupo.org/ms/mzml'><mzML xmlns='http://psi.hupo.org/ms/mzml'><run id='r'><spectrumList count='1'>";
+    const spectrum = "<spectrum id='s' index='0' defaultArrayLength='0'/>";
+    const between = "</spectrumList><chromatogramList count='1'>";
+    const chromatogram = "<chromatogram id='c' index='0' defaultArrayLength='0'/>";
+    const close = "</chromatogramList></run></mzML>";
+    const document = head ++ spectrum ++ between ++ chromatogram ++ close ++ std.fmt.comptimePrint(
+        "<indexList count='2'><index name='spectrum'><offset idRef='s'>{d}</offset></index>" ++
+            "<index name='chromatogram'><offset idRef='c'>{d}</offset></index></indexList>" ++
+            "<indexListOffset>{d}</indexListOffset><fileChecksum>0000000000000000000000000000000000000000</fileChecksum></indexedmzML>",
+        .{ head.len, head.len + spectrum.len + between.len, head.len + spectrum.len + between.len + chromatogram.len + close.len },
+    );
+    const allocator = std.testing.allocator;
+    var self: IndexedReader = .{
+        .allocator = allocator,
+        .arena = .init(allocator),
+        .source = .{ .bytes = document },
+        .options = .{},
+        .size = document.len,
+        .remaining = (Options{}).index_bytes,
+    };
+    defer self.deinit();
+    var input = std.Io.Reader.fixed(document);
+    var reader = try Engine.init(allocator, &input, .{ .payload = .skip });
+    defer reader.deinit();
+    _ = try reader.readHeader();
+    try self.openEmbedded(&reader);
+    try std.testing.expectEqual(@as(usize, 2), self.entryCount());
+    try std.testing.expectEqual(model.Kind.chromatogram, self.entryAt(1).?.kind);
+    // The step's input is gone; a cursor still pointing at it would read freed stack.
+    try std.testing.expect(reader.cursor.source.reader == null);
+}

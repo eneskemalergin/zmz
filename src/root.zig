@@ -37,6 +37,7 @@ test {
     _ = @import("mgf/decimal.zig");
     _ = @import("imzml/ibd.zig");
     _ = @import("mzml/internal/reader_engine.zig");
+    _ = @import("mzml/indexed_reader.zig");
     _ = @import("mzml/internal/arena.zig");
     _ = @import("xml/mzml_adapter.zig");
 }
