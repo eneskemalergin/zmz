@@ -11,6 +11,7 @@ All you need is Zig 0.16.0. zipir, the only dependency, is fetched by hash on th
 - `zig build bench`: the [benchmark](Performance#measuring).
 - `zig build check-mzml -- FILE.mzML ...`: reads real files end to end (see below).
 - `zig build check-mgf -- FILE.mgf ...`: the same for MGF: every value read, the copy's SHA-256 compared with the file's, and index lookups checked.
+- `zig build check-imzml -- FILE.imzML [FILE.ibd] ...`: the same for imzML pairs: every array read from the binary file, lookups by pixel checked, and the declared checksums verified.
 - `zig build vocabulary -- ...`: maintains the bundled vocabulary tables; see the [vocabulary README](https://github.com/eneskemalergin/zmz/blob/main/vocabularies/README.md#offline-updates).
 - `zig build libm-data -- MUSL_MATH_DIR OUTPUT.zig`: regenerates the `exp` and `log` tables SLOF uses, from a musl source tree.
 
@@ -68,6 +69,16 @@ zig build check-mgf -Doptimize=ReleaseFast -- peaks.mgf
 ```
 
 For each file it builds the index, reads every block and every value (precursors, charges, retention times, scans, peaks and their fragment charges), copies every part through the writer and checks the copy hashes like the file, and compares the first, middle, and last blocks with their lookups. A value that does not parse is counted, and the first one in the file is printed with its line. A peak's third column is read as a fragment charge: `fragment_charges` counts the peaks that have one, and `unread_third_columns` the blocks whose third column is something else, which may be an annotation or a malformed charge, since the two cannot be told apart. A structural failure (a nested or missing marker, a limit) stops the file with its diagnostic and exits with status 1.
+
+`check-imzml` checks imzML pairs:
+
+```sh
+zig build check-imzml -Doptimize=ReleaseFast -- image.imzML other.imzML elsewhere/other.ibd
+```
+
+Each argument is a document. Its binary file is the next argument when that ends in `.ibd`, and otherwise the document's path with its extension replaced by `.ibd`. For each pair it compares the two UUIDs, reads every record with its arrays, builds the index by pixel and compares the first, middle, and last spectrum read through it with the forward read, and verifies every checksum the document declares. The first line gives the counts, then `uuid=` (`matches`, `differs`, `guid_order` for a binary file that holds the UUID as a GUID's little-endian memory, or `absent`), `mode=` (the declared storage mode, `none`, or `both`), `mz_places=` (how many distinct m/z arrays the binary file holds: one in a continuous pair), and a field for each declared checksum (`matches`, `differs`, or `unreadable` for text that is not a digest).
+
+What a reader can get past is counted on the second line, and the pair is still checked: spectra without a position or outside the declared pixel counts, positions more than one spectrum has, arrays kept in the document, arrays without the external data term, uncompressed arrays whose encoded length is not their count times their size, arrays that overlap without being one array, and bytes of the binary file that no array covers. What the library refuses, such as an array that runs past the end of the binary file, stops that pair with its diagnostic and exits with status 1.
 
 > [!TIP]
 > Got a file that zmz reads wrong, or refuses? That is the most useful bug report there is. Run `check-mzml` on it and attach the output to an issue; even without the file, the diagnostic usually says enough to start.

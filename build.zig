@@ -1,6 +1,6 @@
 //! Defines the zmz module and its `-Dkernel-backend` option (`dispatch` also builds a separate
 //! x86-64-v3 zlib decoder object), the example programs, the `check-mzml`, `check-mgf`,
-//! `vocabulary`, and `libm-data` tool steps, the `bench` step, and the test steps.
+//! `check-imzml`, `vocabulary`, and `libm-data` tool steps, the `bench` step, and the test steps.
 //! `-Dtest-filter=TEXT` (repeatable) runs only the tests whose names contain one of the texts.
 
 const std = @import("std");
@@ -146,6 +146,32 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "check_test_options", .module = check_mgf_options.createModule() }},
     }) });
     if (tool_tests) test_step.dependOn(&b.addRunArtifact(check_mgf_tests).step);
+
+    const imzml_check = b.addExecutable(.{
+        .name = "check-imzml",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/check_imzml.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .imports = &.{.{ .name = "zmz", .module = zmz }},
+        }),
+    });
+    const check_imzml_file = b.addRunArtifact(imzml_check);
+    if (b.args) |args| check_imzml_file.addArgs(args);
+    const check_imzml_step = b.step("check-imzml", "Read every array, compare indexed lookups, and verify checksums in explicit imzML pairs");
+    check_imzml_step.dependOn(&check_imzml_file.step);
+    check_imzml_step.dependOn(&b.addInstallArtifact(imzml_check, .{}).step);
+    const check_imzml_options = b.addOptions();
+    check_imzml_options.addOptionPath("executable", imzml_check.getEmittedBin());
+    const check_imzml_tests = b.addTest(.{ .filters = test_filters, .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/cli/test_check_imzml.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{.{ .name = "check_test_options", .module = check_imzml_options.createModule() }},
+    }) });
+    if (tool_tests) test_step.dependOn(&b.addRunArtifact(check_imzml_tests).step);
 
     // Always ReleaseFast, the library and its dependency included: the numbers describe release
     // builds whatever -Doptimize says.
