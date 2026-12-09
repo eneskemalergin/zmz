@@ -154,6 +154,8 @@ fn number(text: []const u8, start: usize) ?[]const u8 {
     return text[start..i];
 }
 
+// --- Tests ---
+
 test "[unit] - [libm-data]: reads C hex numbers, table bodies, and writes Zig float literals" {
     try std.testing.expectEqualStrings("-0x1.62e42fefa0000p-8", number("-0x1.62e42fefa0000p-8,", 0).?);
     try std.testing.expectEqualStrings("0x3ff0000000000000", number("0x3ff0000000000000, ", 0).?);

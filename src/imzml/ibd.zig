@@ -242,6 +242,8 @@ fn widen(comptime Narrow: type, bytes: []u8, count: usize) void {
     }
 }
 
+// --- Tests ---
+
 test "[property] - [imzML binary file]: widens narrow integers in place without losing one" {
     var random = std.Random.DefaultPrng.init(std.testing.random_seed);
     inline for (.{ i8, i16 }) |Narrow| {

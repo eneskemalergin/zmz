@@ -196,6 +196,8 @@ fn freeChunk(self: *Arena, chunk: *Chunk) void {
     self.child.free(memory);
 }
 
+// --- Tests ---
+
 test "[unit] - [reader arena]: allocates aligned, grows the last allocation in place, and reuses a chunk after reset" {
     var arena = Arena.init(std.testing.allocator);
     defer arena.deinit();

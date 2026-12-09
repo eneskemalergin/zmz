@@ -943,6 +943,8 @@ fn kindIndex(kind: model.Kind) usize {
     return if (kind == .spectrum) 0 else 1;
 }
 
+// --- Tests ---
+
 test "[regression] - [mzML index]: leaves the build reader's cursor on no input once the chromatogram list is found" {
     // An embedded index with a spectrum and a chromatogram: the chromatogram list is found by
     // reading on from the last spectrum, through an input that lives only for that step.

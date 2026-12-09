@@ -957,6 +957,8 @@ fn measureWithClock(io: std.Io, commands: []const []const []const u8, measuremen
     }
 }
 
+// --- Tests ---
+
 test "[unit] - [zmz-bench]: generated inputs repeat, read back exactly, and open through their index" {
     const allocator = std.testing.allocator;
     for (std.enums.values(Shape)) |shape| {

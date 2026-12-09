@@ -191,6 +191,8 @@ fn render(buffer: *[MAX_BYTES]u8, negative: bool, digits: u64, fraction: usize) 
     return buffer[0 .. out + 2 + fraction];
 }
 
+// --- Tests ---
+
 fn expectSameAsStd(value: f64) !void {
     var buffer: [MAX_BYTES]u8 = undefined;
     var reference: [std.fmt.float.bufferSize(.decimal, f64)]u8 = undefined;
@@ -227,7 +229,7 @@ test "[edge] - [MGF decimal]: the fast path's edges read as std.fmt.parseFloat r
     }
 }
 
-test "formats every value as Ryu does and reads it back" {
+test "[property] - [MGF decimal]: formats every value as Ryu does and reads it back" {
     var prng = std.Random.DefaultPrng.init(0x6d67_6600);
     const random = prng.random();
     for ([_]f64{ 1, 0.1, 0.5, 120000, 1834.12, 445.12, 1234.5678901234567, 1e-5, 9.999999999999999e15, 1e16, 1e-7, 5e-324, 1.7976931348623157e308, 0.30000000000000004, 2.2250738585072014e-308, -0.0, 0.0, 123456789012345.6 }) |value| try expectSameAsStd(value);
@@ -244,7 +246,7 @@ test "formats every value as Ryu does and reads it back" {
     }
 }
 
-test "parses as std.fmt.parseFloat does, in one pass" {
+test "[property] - [MGF decimal]: parses as std.fmt.parseFloat does, in one pass" {
     var prng = std.Random.DefaultPrng.init(0x6d67_6601);
     const random = prng.random();
     var buffer: [64]u8 = undefined;
@@ -286,7 +288,7 @@ test "parses as std.fmt.parseFloat does, in one pass" {
     }
 }
 
-test "parses the special spellings and refuses others" {
+test "[unit] - [MGF decimal]: parses the special spellings and refuses others" {
     try std.testing.expect(std.math.isNan(try parse("nan")));
     try std.testing.expect(std.math.isNan(try parse("NaN")));
     try std.testing.expectEqual(-std.math.inf(f64), try parse("-Infinity"));

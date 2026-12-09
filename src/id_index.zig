@@ -397,6 +397,8 @@ fn readVarint(bytes: []const u8, offset: *usize) u64 {
     }
 }
 
+// --- Tests ---
+
 fn expectRoundTrip(ids: []const []const u8) !void {
     const allocator = std.testing.allocator;
     var index: IdIndex = .{};
@@ -427,7 +429,7 @@ fn expectRoundTrip(ids: []const []const u8) !void {
     try std.testing.expectEqual(ids.len, index.count());
 }
 
-test "[edge] - [mzML ID index]: gives back every ID exactly, whatever its digits" {
+test "[edge] - [ID index]: gives back every ID exactly, whatever its digits" {
     try expectRoundTrip(&.{});
     try expectRoundTrip(&.{ "", "0", "1", "a", "a0", "a1" });
     // Templates that change mid-block, digit runs that cannot change, and runs at either end.
@@ -486,7 +488,7 @@ test "[edge] - [mzML ID index]: gives back every ID exactly, whatever its digits
     });
 }
 
-test "[property] - [mzML ID index]: keeps sequential IDs across many blocks and in both directions" {
+test "[property] - [ID index]: keeps sequential IDs across many blocks and in both directions" {
     const allocator = std.testing.allocator;
     var ids: std.ArrayList([]const u8) = .empty;
     defer {
@@ -513,7 +515,7 @@ test "[property] - [mzML ID index]: keeps sequential IDs across many blocks and 
     try expectRoundTrip(sequential.items);
 }
 
-test "[property] - [mzML ID index]: gives back equally long neighbours whose digit runs change in several bytes" {
+test "[property] - [ID index]: gives back equally long neighbours whose digit runs change in several bytes" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x1d1d_0001);
     const random = prng.random();
@@ -541,7 +543,7 @@ test "[property] - [mzML ID index]: gives back equally long neighbours whose dig
     }
 }
 
-test "[edge] - [mzML ID index]: tells IDs apart when their stored hashes collide" {
+test "[edge] - [ID index]: tells IDs apart when their stored hashes collide" {
     const allocator = std.testing.allocator;
     // Among this many IDs some 32-bit hashes collide; each must still be its own entry.
     const count = 200_000;
@@ -627,7 +629,7 @@ fn idsAgainstReference(random: std.Random) !void {
     }
 }
 
-test "[fuzz] - [mzML ID index]: stores any IDs exactly and finds each, rejecting exactly the repeats" {
+test "[fuzz] - [ID index]: stores any IDs exactly and finds each, rejecting exactly the repeats" {
     // Under the fuzzer, its input seeds the generator the IDs are drawn from.
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
@@ -640,7 +642,7 @@ test "[fuzz] - [mzML ID index]: stores any IDs exactly and finds each, rejecting
     for (0..300) |_| try idsAgainstReference(prng.random());
 }
 
-test "[failure] - [mzML ID index]: leaves the index unchanged when adding fails" {
+test "[failure] - [ID index]: leaves the index unchanged when adding fails" {
     const Check = struct {
         fn run(allocator: std.mem.Allocator) !void {
             var index: IdIndex = .{};
