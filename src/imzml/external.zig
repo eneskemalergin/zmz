@@ -14,7 +14,7 @@ const External = @This();
 
 /// How the values lie in the binary file: little-endian, in mzML's four types or the two narrow
 /// signed integers of the imaging vocabulary.
-pub const Storage = enum {
+pub const Storage = enum(u3) {
     int8,
     int16,
     int32,

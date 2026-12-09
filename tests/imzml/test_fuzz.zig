@@ -47,6 +47,10 @@ const Modeled = struct {
     primitive: mzml.model.Primitive = .float32,
     values: []const u8 = &.{},
     end: u64 = 0,
+    /// The role the index knows the array by; null for another role and for an array kept in
+    /// the document, neither of which the index holds.
+    role: ?imzml.IndexedReader.Role = null,
+    external: bool = true,
 };
 
 const Storage = imzml.External.Storage;
@@ -80,7 +84,8 @@ const Generator = struct {
     fn array(self: Generator) !struct { support.Array, Modeled } {
         const draws = self.draws;
         const defect: Defect = if (draws.chance(1, 5)) @enumFromInt(draws.valueRangeAtMost(u8, 1, std.meta.fields(Defect).len - 1)) else .none;
-        const role: ?[]const u8 = switch (draws.index(3)) {
+        const role_drawn = draws.index(3);
+        const role: ?[]const u8 = switch (role_drawn) {
             0 => support.MZ,
             1 => support.INTENSITY,
             else => null,
@@ -92,7 +97,7 @@ const Generator = struct {
             _ = try zmz.base64.encode(text, raw);
             return .{
                 .{ .external = false, .text = text, .array_length = raw.len / 8, .type_term = support.FLOAT64, .role = role },
-                .{ .primitive = .float64, .values = raw },
+                .{ .primitive = .float64, .values = raw, .external = false },
             };
         }
         const kind = draws.index(STORAGES.len);
@@ -155,6 +160,11 @@ const Generator = struct {
             .primitive = storage.primitive(),
             .values = if (defect == .none) try self.decoded(storage, raw) else &.{},
             .end = end,
+            .role = switch (role_drawn) {
+                0 => .mz,
+                1 => .intensity,
+                else => null,
+            },
         } };
     }
 };
@@ -274,6 +284,8 @@ fn readGeneratedPair(context: Context, draws: Draws) anyerror!void {
         try std.testing.expectEqual(position, decoded.len());
     } else try std.testing.expectEqual(null, try reader.next(&decoded));
 
+    try expectIndexed(&pair, ibd, ignore, model[0..spectra], lengths[0..spectra]);
+
     // The same pair with bytes of its document changed, or its end cut off: any outcome is a
     // record or an error with a report, and reading it again gives the same.
     const document = try arena.dupe(u8, pair.document.items);
@@ -295,7 +307,86 @@ fn readGeneratedPair(context: Context, draws: Draws) anyerror!void {
     try std.testing.expectEqual(outcomes[0], outcomes[1]);
 }
 
-test "[fuzz] - [imzML reading]: generated pairs read as a model says, array by array, and changed ones fail with a report" {
+// Builds the index over a generated pair and requires what the model says: the first spectrum
+// the build cannot place and its error, or every spectrum found by its pixel and its two arrays
+// read alike.
+fn expectIndexed(pair: *const support.Pair, ibd: []const u8, ignore: bool, model: []const [MAX_ARRAYS]Modeled, lengths: []const usize) !void {
+    const refusal: ?struct { anyerror, usize, usize } = refused: for (model, lengths, 0..) |arrays, length, s| {
+        var seen: [2]bool = .{ false, false };
+        for (arrays[0..length], 0..) |array, a| {
+            if (!array.external) continue;
+            switch (array.defect) {
+                .no_count, .no_type, .no_compression, .bad_type, .bad_compression, .both_sources => break :refused .{ array.defect.outcome(), s, a },
+                else => {},
+            }
+            const role = array.role orelse continue;
+            if (seen[@intFromEnum(role)]) break :refused .{ error.RepeatedArray, s, a };
+            seen[@intFromEnum(role)] = true;
+        }
+    } else null;
+    var report: ?imzml.Diagnostic = null;
+    var index = imzml.IndexedReader.buildWithDiagnostic(
+        std.testing.allocator,
+        .{ .bytes = pair.document.items },
+        .{ .bytes = ibd },
+        .{ .uuid = if (ignore) .ignore else .check },
+        &report,
+    ) catch |err| {
+        const expected = refusal orelse return err;
+        try std.testing.expectEqual(expected[0], err);
+        try std.testing.expectEqual(expected[0], report.?.code);
+        try std.testing.expectEqual(expected[1], report.?.record.?.ordinal);
+        try std.testing.expectEqual(expected[2], report.?.array_position.?);
+        return;
+    };
+    defer index.deinit();
+    try std.testing.expectEqual(null, refusal);
+    try std.testing.expectEqual(model.len, index.len());
+    var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
+    defer decoded.deinit();
+    for (model, lengths, 0..) |arrays, length, s| {
+        try std.testing.expectEqual(@as(?usize, s), index.find(.{ .x = @intCast(s + 1), .y = 1 }));
+        // The m/z array first, then the intensity array, whatever order the document has them in.
+        var held: [2]?Modeled = .{ null, null };
+        for (arrays[0..length]) |array| {
+            if (array.external) if (array.role) |role| {
+                held[@intFromEnum(role)] = array;
+            };
+        }
+        const failure: ?struct { anyerror, usize } = for (held, 0..) |entry, position| {
+            const array = entry orelse continue;
+            switch (array.defect) {
+                .none => if (array.end > ibd.len) break .{ error.TruncatedSource, position },
+                .zlib_wrong_count => break .{ if (array.end > ibd.len) error.TruncatedSource else error.DecodedSizeMismatch, position },
+                else => break .{ array.defect.outcome(), position },
+            }
+        } else null;
+        if (failure) |expected| {
+            try std.testing.expectError(expected[0], index.read(s, &decoded));
+            try std.testing.expectEqual(@as(usize, 0), decoded.len());
+            const found = index.diagnostic().?;
+            try std.testing.expectEqual(expected[0], found.code);
+            try std.testing.expectEqual(s, found.record.?.ordinal);
+            try std.testing.expectEqual(expected[1], found.array_position.?);
+            continue;
+        }
+        try index.read(s, &decoded);
+        var position: usize = 0;
+        for (held, 0..) |entry, role| {
+            const array = entry orelse continue;
+            const got = decoded.get(position).?;
+            position += 1;
+            try std.testing.expectEqual(role, got.source_position);
+            try std.testing.expectEqual(array.primitive, std.meta.activeTag(got.values));
+            switch (got.values) {
+                inline else => |values| try std.testing.expectEqualSlices(u8, array.values, std.mem.sliceAsBytes(values)),
+            }
+        }
+        try std.testing.expectEqual(position, decoded.len());
+    }
+}
+
+test "[fuzz] - [imzML reading]: generated pairs read as a model says, forward and by pixel, and changed ones fail with a report" {
     var compressor = try zmz.zlib.Compressor.init(std.testing.allocator, .fast);
     defer compressor.deinit();
     const context: Context = .{ .compressor = &compressor };

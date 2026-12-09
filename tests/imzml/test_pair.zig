@@ -626,25 +626,6 @@ test "[failure] - [imzML binary file]: refuses a file that changed since it was 
 }
 
 test "[failure] - [imzML reading]: checks the binary file once before a record's arrays and once after" {
-    const Source = struct {
-        calls: usize = 0,
-        reads: usize = 0,
-        fail_at: ?usize = null,
-
-        fn stat(data: ?*anyopaque, file: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
-            const self: *@This() = @ptrCast(@alignCast(data.?));
-            self.calls += 1;
-            var result = try file.stat(std.testing.io);
-            if (self.fail_at == self.calls) result.size += 1;
-            return result;
-        }
-
-        fn read(data: ?*anyopaque, file: std.Io.File, slices: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
-            const self: *@This() = @ptrCast(@alignCast(data.?));
-            self.reads += 1;
-            return std.testing.io.vtable.fileReadPositional(std.testing.io.userdata, file, slices, offset);
-        }
-    };
     var pair = try processedPair(std.testing.allocator);
     defer pair.deinit();
     var directory = std.testing.tmpDir(.{});
@@ -652,11 +633,8 @@ test "[failure] - [imzML reading]: checks the binary file once before a record's
     const file = try directory.dir.createFile(std.testing.io, "pair.ibd", .{ .read = true });
     defer file.close(std.testing.io);
     try file.writeStreamingAll(std.testing.io, pair.ibd.items);
-    var source: Source = .{};
-    var vtable = std.Io.failing.vtable.*;
-    vtable.fileStat = Source.stat;
-    vtable.fileReadPositional = Source.read;
-    const io: std.Io = .{ .userdata = &source, .vtable = &vtable };
+    var source: support.CountingIo = .{};
+    const io = source.io();
     var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
     defer decoded.deinit();
 
@@ -667,10 +645,10 @@ test "[failure] - [imzML reading]: checks the binary file once before a record's
         defer reader.deinit();
         _ = try reader.readHeader();
         try std.testing.expectEqual(@as(usize, 1), source.calls);
-        source = .{};
+        source.restart(null);
         _ = (try reader.next(null)).?;
         try std.testing.expectEqual(@as(usize, 0), source.calls + source.reads);
-        source = .{ .fail_at = fail_at };
+        source.restart(fail_at);
         const result = reader.next(&decoded);
         if (fail_at) |at| {
             // A file that changed is refused before anything is read from it, and one that
@@ -686,7 +664,7 @@ test "[failure] - [imzML reading]: checks the binary file once before a record's
             try std.testing.expectEqual(@as(usize, 2), source.reads);
             try std.testing.expectEqualSlices(f64, &MZ_B, decoded.get(0).?.values.float64);
         }
-        source = .{};
+        source.restart(null);
     }
 }
 

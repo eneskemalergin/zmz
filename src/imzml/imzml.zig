@@ -1,7 +1,7 @@
 //! Exposes the public imzML library API. An imzML data set is two files: an mzML document, which
 //! `zmz.mzml` reads and writes, and a binary file that holds the arrays. This namespace reads the
 //! imaging parameters of the document's nodes as typed values, reads arrays from the binary file
-//! (`Ibd`), and reads a pair forward (`Reader`).
+//! (`Ibd`), reads a pair forward (`Reader`), and finds spectra by pixel (`IndexedReader`).
 
 const parameters = @import("parameters.zig");
 
@@ -14,6 +14,7 @@ pub const Position = parameters.Position;
 pub const External = @import("external.zig");
 pub const Ibd = @import("ibd.zig");
 pub const Reader = @import("reader.zig");
+pub const IndexedReader = @import("indexed_reader.zig");
 pub const Diagnostic = @import("diagnostic.zig");
 pub const Error = parameters.Error;
 

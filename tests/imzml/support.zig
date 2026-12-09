@@ -177,3 +177,40 @@ pub const Opened = struct {
         self.reader = try imzml.Reader.init(allocator, &self.input, .{ .bytes = pair.ibd.items }, options);
     }
 };
+
+/// An `std.Io` that counts the stats and positional reads of the files read through it, and
+/// makes one chosen stat report a larger file, as if the file had changed just then.
+pub const CountingIo = struct {
+    calls: usize = 0,
+    reads: usize = 0,
+    fail_at: ?usize = null,
+    vtable: std.Io.VTable = undefined,
+
+    pub fn io(self: *CountingIo) std.Io {
+        self.vtable = std.Io.failing.vtable.*;
+        self.vtable.fileStat = stat;
+        self.vtable.fileReadPositional = read;
+        return .{ .userdata = self, .vtable = &self.vtable };
+    }
+
+    /// Starts counting again; the stat numbered `fail_at`, from 1, reports the change.
+    pub fn restart(self: *CountingIo, fail_at: ?usize) void {
+        self.calls = 0;
+        self.reads = 0;
+        self.fail_at = fail_at;
+    }
+
+    fn stat(data: ?*anyopaque, file: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+        const self: *CountingIo = @ptrCast(@alignCast(data.?));
+        self.calls += 1;
+        var result = try file.stat(std.testing.io);
+        if (self.fail_at == self.calls) result.size += 1;
+        return result;
+    }
+
+    fn read(data: ?*anyopaque, file: std.Io.File, slices: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
+        const self: *CountingIo = @ptrCast(@alignCast(data.?));
+        self.reads += 1;
+        return std.testing.io.vtable.fileReadPositional(std.testing.io.userdata, file, slices, offset);
+    }
+};

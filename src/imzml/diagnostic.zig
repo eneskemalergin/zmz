@@ -10,7 +10,7 @@ const Diagnostic = @This();
 pub const Id = @import("../diagnostic_id.zig").Id;
 
 /// What was being done when it failed.
-pub const Operation = enum { open, read_header, read_record, read_array, verify };
+pub const Operation = enum { open, read_header, read_record, read_array, verify, build_index, lookup };
 
 /// Which of the pair's two files the failure is about.
 pub const File = enum { document, binary };
