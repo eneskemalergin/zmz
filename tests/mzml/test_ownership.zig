@@ -202,3 +202,27 @@ test "[failure] - [mzML ownership]: a header whose parameter group has no ID is 
     const header: mzml.model.Header = .{ .document = .{ .kind = .mzml, .children = &lists }, .run = .{ .kind = .run } };
     try std.testing.expectError(error.MissingAttribute, mzml.owned.Header.init(std.testing.allocator, header, .{}));
 }
+
+test "[unit] - [mzML ownership]: a record or item copy lists the errors it can return, a header copy its own" {
+    const names = struct {
+        fn of(comptime Owner: type) []const []const u8 {
+            const set = @typeInfo(@typeInfo(@typeInfo(@TypeOf(Owner.init)).@"fn".return_type.?).error_union.error_set).error_set.?;
+            comptime var result: [set.len][]const u8 = undefined;
+            inline for (set, 0..) |member, i| result[i] = member.name;
+            const final = result;
+            return &final;
+        }
+        fn has(comptime Owner: type, name: []const u8) bool {
+            for (comptime of(Owner)) |member| if (std.mem.eql(u8, member, name)) return true;
+            return false;
+        }
+    };
+    // Only a header is checked for the attributes its lists need.
+    try std.testing.expect(names.has(mzml.owned.Header, "MissingAttribute"));
+    inline for (.{ mzml.owned.Record, mzml.owned.Item }) |Owner| {
+        try std.testing.expect(!names.has(Owner, "MissingAttribute"));
+        try std.testing.expect(names.has(Owner, "OutOfMemory"));
+        try std.testing.expect(names.has(Owner, "LimitExceeded"));
+        try std.testing.expectEqual(@as(usize, 2), comptime names.of(Owner).len);
+    }
+}

@@ -15,26 +15,29 @@ pub const Limits = struct {
     bytes: usize = 256 * 1024 * 1024,
 };
 
+/// What copying a header can fail with: a list it must count may lack its attribute.
 pub const Error = copy.HeaderError;
+/// What copying a record or an item can fail with.
+pub const RecordError = copy.Error;
 
 /// Independently owned forward item, including XML or list attributes.
-pub const Item = Owned(model.Item, copyItem);
+pub const Item = Owned(model.Item, RecordError, copyItem);
 
 /// Independently owned record. Group references remain references to header metadata.
-pub const Record = Owned(model.Record, copyRecord);
+pub const Record = Owned(model.Record, RecordError, copyRecord);
 
 /// Independently owned metadata, including parameter groups and observed list descriptors.
 /// Copies the current header state, not future counts or offsets from its reader.
-pub const Header = Owned(model.Header, copy.Copier.header);
+pub const Header = Owned(model.Header, Error, copy.Copier.header);
 
-fn Owned(comptime T: type, comptime copyValue: fn (*copy.Copier, T) Error!T) type {
+fn Owned(comptime T: type, comptime Failure: type, comptime copyValue: fn (*copy.Copier, T) Failure!T) type {
     return struct {
         /// The copied slices' storage: a single-threaded arena, released by deinit.
         arena: Arena,
         value: T,
 
         /// Deep-copies every source slice; the caller releases the result with deinit.
-        pub fn init(allocator: std.mem.Allocator, source: T, limits: Limits) Error!@This() {
+        pub fn init(allocator: std.mem.Allocator, source: T, limits: Limits) Failure!@This() {
             var arena: Arena = .init(allocator);
             errdefer arena.deinit();
             var copier: copy.Copier = .{ .allocator = arena.allocator(), .remaining = limits.bytes };
@@ -50,7 +53,7 @@ fn Owned(comptime T: type, comptime copyValue: fn (*copy.Copier, T) Error!T) typ
     };
 }
 
-fn copyItem(copier: *copy.Copier, source: model.Item) Error!model.Item {
+fn copyItem(copier: *copy.Copier, source: model.Item) RecordError!model.Item {
     return switch (source) {
         .xml => |bytes| .{ .xml = try copier.text(bytes) },
         .list_start => |start| .{ .list_start = .{ .kind = start.kind, .list = (try copier.list(start.list)).? } },
@@ -59,7 +62,7 @@ fn copyItem(copier: *copy.Copier, source: model.Item) Error!model.Item {
     };
 }
 
-fn copyRecord(copier: *copy.Copier, source: model.Record) Error!model.Record {
+fn copyRecord(copier: *copy.Copier, source: model.Record) RecordError!model.Record {
     var value = source;
     value.node = try copier.node(source.node, schema.MAX_DEPTH);
     value.id = try copier.text(source.id);
