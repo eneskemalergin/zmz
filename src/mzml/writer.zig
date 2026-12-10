@@ -116,6 +116,9 @@ plans: std.ArrayList(Plan) = .empty,
 source_text_length: usize = 0,
 // A call is in progress; the sink's drain runs inside it and must not call the writer.
 active: bool = false,
+// Internal, for `zmz.imzml`: one parameter whose value is known only later. The output offset of
+// the first value written for a `cvParam` of this accession is kept, for `patchMarked`.
+value_mark: ?struct { accession: []const u8, offset: ?u64 = null, width: usize = 0 } = null,
 // The XML writer's binding count inside mzML when its default namespace is ours: at that count
 // only mzML's own bindings are in scope, so an element needs no default declaration.
 root_bindings: ?usize = null,
@@ -712,6 +715,35 @@ fn patchDigits(self: *Writer, offset: u64, value: usize, width: usize) Error!voi
     var padded = PLACEHOLDER.*;
     const digits = padded[0..width];
     @memcpy(digits[width - text.len ..], text);
+    return self.patchBytes(offset, digits);
+}
+
+// Records where a marked parameter's value starts in the output: after the attribute's opening.
+fn markValue(self: *Writer, mark: anytype, param: cv.Param) Error!void {
+    if (mark.offset != null) return;
+    const value = param.value orelse return;
+    const accession = param.accession orelse return;
+    if (!std.mem.eql(u8, accession.raw, mark.accession)) return;
+    mark.offset = (self.engine.byteOffset() orelse return error.LimitExceeded) + " value=\"".len;
+    mark.width = value.len;
+}
+
+/// Internal, for `zmz.imzml`: writes `text` over the marked parameter's value, which must have
+/// been written with a placeholder of the same length that needs no XML escaping, as `text` must
+/// not; `InvalidState` when no such value was written or the lengths differ. File output only.
+pub fn patchMarked(self: *Writer, text: []const u8) Error!void {
+    try self.enter();
+    defer self.active = false;
+    if (self.failure != null) return error.FailedState;
+    errdefer |err| self.fail(err, .finish);
+    const mark = self.value_mark orelse return error.InvalidState;
+    const offset = mark.offset orelse return error.InvalidState;
+    if (self.file_sink == null or text.len != mark.width) return error.InvalidState;
+    try self.patchBytes(offset, text);
+}
+
+// Writes bytes over the same number of bytes already written at offset.
+fn patchBytes(self: *Writer, offset: u64, digits: []const u8) Error!void {
     const file = self.file_sink.?;
     const sink = &file.interface;
     const end = self.engine.byteOffset() orelse return error.LimitExceeded;
@@ -997,6 +1029,7 @@ fn writeParams(self: *Writer, params: []const cv.Entry, budget: *usize) Error!vo
                 try self.optionalAttribute("cvRef", param.cv_ref, record);
                 try self.optionalAttribute("accession", if (param.accession) |accession| accession.raw else null, record);
                 try self.optionalAttribute("name", param.name, record);
+                if (self.value_mark) |*mark| try self.markValue(mark, param);
                 try self.optionalAttribute("value", param.value, record);
                 try self.writeUnit(param.unit, record);
             },

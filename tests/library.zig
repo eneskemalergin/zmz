@@ -13,6 +13,7 @@ comptime {
         _ = @import("imzml/test_pair.zig");
         _ = @import("imzml/test_fuzz.zig");
         _ = @import("imzml/test_index.zig");
+        _ = @import("imzml/test_writer.zig");
     } else if (is("reading")) {
         _ = @import("mzml/test_reader.zig");
         _ = @import("mzml/test_events.zig");

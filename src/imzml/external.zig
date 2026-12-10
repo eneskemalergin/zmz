@@ -71,55 +71,72 @@ role: model.ArrayRole,
 /// `ConflictingCompression`; and a type or compression that cannot be read from a binary file
 /// (16-bit floats, strings, Numpress, Zstandard) is `UnsupportedEncoding`.
 pub fn read(array: model.Node, groups: []const cv.Group) Error!?External {
+    const found = try declared(array, groups);
+    const place = found.offset orelse return null;
+    if (found.failure) |err| return err;
+    return .{
+        .offset = try cv.parseInteger(u64, place.value),
+        .count = try cv.parseInteger(u64, (found.count orelse return error.MissingValue).value),
+        .encoded_length = if (found.encoded_length) |param| try cv.parseInteger(u64, param.value) else null,
+        .storage = found.storage orelse return error.MissingPrimitive,
+        .compression = found.compression orelse return error.MissingCompression,
+        .role = found.role,
+    };
+}
+
+/// What a `binaryDataArray` declares, each term found or not, for the reader and the writer of
+/// this namespace. `failure` is the first type or compression term that disagrees with another or
+/// that no binary file read supports.
+pub const Declared = struct {
+    offset: ?cv.Param = null,
+    count: ?cv.Param = null,
+    encoded_length: ?cv.Param = null,
+    /// Whether `Terms.EXTERNAL_DATA` is present, whatever its value.
+    external_data: bool = false,
+    storage: ?Storage = null,
+    compression: ?Compression = null,
+    role: model.ArrayRole = .other,
+    failure: ?Error = null,
+};
+
+/// Collects an array's terms in one pass over its effective parameters. A repeated offset, array
+/// length, or encoded length is `RepeatedParameter`.
+pub fn declared(array: model.Node, groups: []const cv.Group) Error!Declared {
     if (array.kind != .binary_data_array) return error.UnexpectedElement;
-    var offset: ?cv.Param = null;
-    var count: ?cv.Param = null;
-    var encoded_length: ?cv.Param = null;
-    var storage: ?Storage = null;
-    var compression: ?Compression = null;
+    var result: Declared = .{};
     var roles: [3]bool = @splat(false);
-    // The first failure of the type and compression terms, reported only for an array that has
-    // an offset.
-    var failure: ?Error = null;
     var iterator: cv.EffectiveIterator = .{ .entries = array.params, .groups = groups };
     while (try iterator.next()) |entry| {
         if (entry != .cv) continue;
         const accession = entry.cv.accession orelse continue;
         inline for (.{
-            .{ Terms.EXTERNAL_OFFSET, &offset },
-            .{ Terms.EXTERNAL_ARRAY_LENGTH, &count },
-            .{ Terms.EXTERNAL_ENCODED_LENGTH, &encoded_length },
+            .{ Terms.EXTERNAL_OFFSET, "offset" },
+            .{ Terms.EXTERNAL_ARRAY_LENGTH, "count" },
+            .{ Terms.EXTERNAL_ENCODED_LENGTH, "encoded_length" },
         }) |term| if (accession.eql(term[0])) {
-            if (term[1].* != null) return error.RepeatedParameter;
-            term[1].* = entry.cv;
+            if (@field(result, term[1]) != null) return error.RepeatedParameter;
+            @field(result, term[1]) = entry.cv;
         };
+        if (accession.eql(Terms.EXTERNAL_DATA)) result.external_data = true;
         inline for (.{ model.Terms.MZ_ARRAY, model.Terms.INTENSITY_ARRAY, model.Terms.TIME_ARRAY }, 0..) |term, i| {
             if (accession.eql(term)) roles[i] = true;
         }
-        if (failure != null) continue;
+        if (result.failure != null) continue;
         switch (termOf(accession)) {
             .other => {},
-            .unsupported => failure = error.UnsupportedEncoding,
+            .unsupported => result.failure = error.UnsupportedEncoding,
             .storage => |selected| {
-                if (storage != null and storage.? != selected) failure = error.ConflictingPrimitive;
-                storage = selected;
+                if (result.storage != null and result.storage.? != selected) result.failure = error.ConflictingPrimitive;
+                result.storage = selected;
             },
             .compression => |selected| {
-                if (compression != null and compression.? != selected) failure = error.ConflictingCompression;
-                compression = selected;
+                if (result.compression != null and result.compression.? != selected) result.failure = error.ConflictingCompression;
+                result.compression = selected;
             },
         }
     }
-    const place = offset orelse return null;
-    if (failure) |err| return err;
-    return .{
-        .offset = try cv.parseInteger(u64, place.value),
-        .count = try cv.parseInteger(u64, (count orelse return error.MissingValue).value),
-        .encoded_length = if (encoded_length) |param| try cv.parseInteger(u64, param.value) else null,
-        .storage = storage orelse return error.MissingPrimitive,
-        .compression = compression orelse return error.MissingCompression,
-        .role = if (roles[0]) .mz else if (roles[1]) .intensity else if (roles[2]) .time else .other,
-    };
+    result.role = if (roles[0]) .mz else if (roles[1]) .intensity else if (roles[2]) .time else .other;
+    return result;
 }
 
 /// The bytes the array takes in the binary file: the encoded length for a zlib array
