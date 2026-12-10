@@ -54,10 +54,10 @@ Most of the speed is in the library, but a few choices in your loop matter:
 zig build bench
 ```
 
-The benchmark needs nothing from outside the repository. It writes mzML of five shapes and an MGF peak list at two sizes through zmz itself, and times these operations on them:
+The benchmark needs nothing from outside the repository. It writes mzML of five shapes, an MGF peak list, and an imzML pair in each storage mode, at two sizes, through zmz itself, and times these operations on them:
 
 - **Shapes:** metadata-heavy, centroid, profile, zlib, and MS-Numpress.
-- **Operations:** metadata-only reading, full decoding, raw XML events, indexed lookup of every tenth spectrum, rebuilding the index by scanning, copying to plain and to indexed mzML, writing, and re-encoding every array with zlib or with MS-Numpress (Linear for m/z, SLOF for the others); for MGF, scanning blocks, reading every value, copying, writing, and looking every tenth block up by position and title.
+- **Operations:** metadata-only reading, full decoding, raw XML events, indexed lookup of every tenth spectrum, rebuilding the index by scanning, copying to plain and to indexed mzML, writing, and re-encoding every array with zlib or with MS-Numpress (Linear for m/z, SLOF for the others); for MGF, scanning blocks, reading every value, copying, writing, and looking every tenth block up by position and title; for imzML, reading every spectrum forward with its arrays from the binary file, and building the index by pixel and reading every tenth pixel through it.
 
 Every case runs in its own process, so peak memory is per case, and always in ReleaseFast whatever you pass. Each prints a checksum of what it read; when you compare two versions, the checksums must match, or the faster one is reading something different. With `zebrac` on the `PATH` it also counts instructions, which are steadier than wall time on a busy machine.
 

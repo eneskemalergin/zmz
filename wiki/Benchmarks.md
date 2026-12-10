@@ -133,6 +133,6 @@ zmz is held to the same rules: it reads a file declared `us-ascii`, keeps a sele
 
 ## Run it yourself
 
-`zig build bench` measures zmz alone on generated files, with nothing to download: forward reading, full decoding, XML events, indexed lookup, copying, and writing of mzML, and scanning, reading every value, copying, writing, and lookup of an MGF peak list, each in its own process. It prints wall time, throughput, peak memory, and a checksum of what each case read. See [Performance](Performance#measuring).
+`zig build bench` measures zmz alone on generated files, with nothing to download: forward reading, full decoding, XML events, indexed lookup, copying, and writing of mzML, scanning, reading every value, copying, writing, and lookup of an MGF peak list, and reading imzML pairs forward and by pixel, each in its own process. It prints wall time, throughput, peak memory, and a checksum of what each case read. See [Performance](Performance#measuring).
 
 The comparison above needs the other libraries and the real files, so it runs outside this repository.

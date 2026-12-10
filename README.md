@@ -124,7 +124,7 @@ Six mzML libraries read the same real files through their own public APIs. Every
 - Hard cases are damaged files (cut, stale or missing index) and unusual but valid mzML (encodings, CDATA, comments, number spellings).
 - [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) in the wiki has the method, machine, versions, per-file numbers, and what each library got wrong.
 
-`zig build bench` measures zmz on its own, with nothing to download: forward reading, full decoding, XML events, indexed lookup, copying, and writing with zlib, Zstandard, and MS-Numpress on generated mzML files, and reading, copying, writing, and lookup on a generated MGF peak list.
+`zig build bench` measures zmz on its own, with nothing to download: forward reading, full decoding, XML events, indexed lookup, copying, and writing with zlib, Zstandard, and MS-Numpress on generated mzML files, reading, copying, writing, and lookup on a generated MGF peak list, and reading forward and by pixel on generated imzML pairs.
 
 ## Built with zmz
 
