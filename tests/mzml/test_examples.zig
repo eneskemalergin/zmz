@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const mzml = @import("zmz").mzml;
+const imzml = @import("zmz").imzml;
 const options = @import("example_test_options");
 const support = @import("support.zig");
 
@@ -633,4 +634,68 @@ test "[cli] - [mzml-rewrite]: filtering assigns missing indexes and retains attr
         const actual = @field(index.header().*, field).?;
         try std.testing.expectEqualDeep(expected.attributes[1..], actual.attributes[1..]);
     }
+}
+
+// Writes a continuous pair of three pixels into dir as NAME.imzML and NAME.ibd, the last pixel
+// with other intensities, and returns the pair's UUID.
+fn writeImage(dir: std.Io.Dir, comptime name: []const u8) !imzml.Uuid {
+    const document = try dir.createFile(std.testing.io, name ++ ".imzML", .{ .read = true });
+    defer document.close(std.testing.io);
+    const binary = try dir.createFile(std.testing.io, name ++ ".ibd", .{});
+    defer binary.close(std.testing.io);
+    var document_buffer: [4096]u8 = undefined;
+    var document_sink = document.writer(std.testing.io, &document_buffer);
+    var binary_buffer: [4096]u8 = undefined;
+    var binary_sink = binary.writerStreaming(std.testing.io, &binary_buffer);
+
+    var input = std.Io.Reader.fixed(support.HEADER ++ "</run></mzML>");
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    const header = try reader.readHeader();
+    var writer = try imzml.Writer.init(std.testing.allocator, &document_sink, &binary_sink.interface, .{ .mode = .continuous });
+    defer writer.deinit();
+    try writer.writeHeader(header.*);
+    try writer.beginSpectra(3, "dp");
+    const node: mzml.model.Node = comptime .{ .kind = .spectrum, .attributes = &.{.{ .name = "id", .value = "pixel" }}, .children = &.{.{
+        .kind = .binary_data_array_list,
+        .attributes = &.{.{ .name = "count", .value = "2" }},
+        .children = &.{
+            .{ .kind = .binary_data_array, .params = &.{.{ .cv = .{ .cv_ref = "MS", .accession = mzml.model.Terms.MZ_ARRAY, .name = "m/z array" } }}, .children = &.{.{ .kind = .binary, .text = "" }} },
+            .{ .kind = .binary_data_array, .params = &.{.{ .cv = .{ .cv_ref = "MS", .accession = mzml.model.Terms.INTENSITY_ARRAY, .name = "intensity array" } }}, .children = &.{.{ .kind = .binary, .text = "" }} },
+        },
+    }} };
+    const mz = [_]f64{ 100.5, 200.25, 300.125 };
+    for ([_][3]f32{ .{ 1, 2, 3 }, .{ 4, 5, 6 }, .{ 7, 8.5, 9 } }, 1..) |intensity, x| {
+        try writer.writeSpectrum(node, header.groups, .{ .x = @intCast(x), .y = 1 }, &.{ .{ .float64 = &mz }, .{ .float32 = &intensity } });
+    }
+    try writer.finish();
+    try document_sink.interface.flush();
+    try binary_sink.interface.flush();
+    return writer.uuid();
+}
+
+test "[cli] - [imzml-image]: prints each pixel's intensity at the nearest m/z and stops at a pair that does not belong together" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    _ = try writeImage(dir.dir, "image");
+    const output = try run(dir.dir, options.image, &.{ "image.imzML", "210" });
+    defer std.testing.allocator.free(output);
+    try std.testing.expectEqualStrings("# x 1..3, y 1..1, 3 spectra\n" ++
+        "# x y m/z intensity\n" ++
+        "1 1 200.25 2\n" ++
+        "2 1 200.25 5\n" ++
+        "3 1 200.25 8.5\n", output);
+    const edge = try run(dir.dir, options.image, &.{ "image.imzML", "1e9" });
+    defer std.testing.allocator.free(edge);
+    try std.testing.expect(std.mem.endsWith(u8, edge, "3 1 300.125 9\n"));
+
+    // The binary file of another image, under this document's name: the UUIDs differ.
+    _ = try writeImage(dir.dir, "other");
+    try dir.dir.rename("other.ibd", dir.dir, "image.ibd", std.testing.io);
+    try runFailing(dir.dir, options.image, &.{ "image.imzML", "210" }, error.PairMismatch, "image.imzML");
+    // A document without its binary file beside it, and a call without an m/z.
+    try dir.dir.deleteFile(std.testing.io, "image.ibd");
+    try runFailing(dir.dir, options.image, &.{ "image.imzML", "210" }, error.FileNotFound, null);
+    try runFailing(dir.dir, options.image, &.{"image.imzML"}, error.InvalidArguments, null);
+    try runFailing(dir.dir, options.image, &.{ "image.imzML", "heavy" }, error.InvalidArguments, null);
 }

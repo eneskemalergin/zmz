@@ -66,11 +66,12 @@ pub fn build(b: *std.Build) void {
     const package_tests = b.addTest(.{ .filters = test_filters, .root_module = package_tests_module });
     test_step.dependOn(&b.addRunArtifact(package_tests).step);
 
-    const examples_step = b.step("examples", "Build and install the mzML usage examples");
+    const examples_step = b.step("examples", "Build and install the usage examples");
     const example_test_options = b.addOptions();
-    for ([_][]const u8{ "stream", "select", "indexed", "write", "rewrite" }) |name| {
+    for ([_][]const u8{ "stream", "select", "indexed", "write", "rewrite", "image" }) |name| {
         const executable = b.addExecutable(.{
-            .name = b.fmt("mzml-{s}", .{name}),
+            // Every example reads or writes mzML but the last, which reads an imzML pair.
+            .name = b.fmt("{s}-{s}", .{ if (std.mem.eql(u8, name, "image")) "imzml" else "mzml", name }),
             .root_module = b.createModule(.{
                 .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
                 .target = target,
@@ -93,7 +94,7 @@ pub fn build(b: *std.Build) void {
     const example_tests = b.addTest(.{ .filters = test_filters, .root_module = example_tests_module });
     const example_test_run = b.addRunArtifact(example_tests);
     if (tool_tests) test_step.dependOn(&example_test_run.step);
-    b.step("test-examples", "Run the compiled mzML examples on small fixtures").dependOn(&example_test_run.step);
+    b.step("test-examples", "Run the compiled examples on small fixtures").dependOn(&example_test_run.step);
 
     const file_check = b.addExecutable(.{
         .name = "check-mzml",

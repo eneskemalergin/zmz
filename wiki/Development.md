@@ -7,7 +7,7 @@ The repository builds with Zig alone: the library, its tests, the example progra
 All you need is Zig 0.16.0. zipir, the only dependency, is fetched by hash on the first build.
 
 - `zig build test --summary all`: every test in Debug: library, examples, tools, and benchmark. With `-Doptimize=ReleaseFast` it runs the library tests in a release build; the other tests check logic the build mode does not change. `-Dtest-filter=TEXT` (repeatable) runs only the tests whose names contain `TEXT`, for a quick check while editing.
-- `zig build examples`: builds the five [example programs](https://github.com/eneskemalergin/zmz/blob/main/examples/README.md) into `zig-out/bin/`. `zig build test-examples` runs them on small fixtures.
+- `zig build examples`: builds the six [example programs](https://github.com/eneskemalergin/zmz/blob/main/examples/README.md) into `zig-out/bin/`. `zig build test-examples` runs them on small fixtures.
 - `zig build bench`: the [benchmark](Performance#measuring).
 - `zig build check-mzml -- FILE.mzML ...`: reads real files end to end (see below).
 - `zig build check-mgf -- FILE.mgf ...`: the same for MGF: every value read, the copy's SHA-256 compared with the file's, and index lookups checked.

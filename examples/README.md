@@ -1,6 +1,6 @@
-# mzML examples
+# Examples
 
-These complete Zig 0.16.0 programs use only `@import("zmz").mzml`. Build them from the repository root:
+These complete Zig 0.16.0 programs use only `@import("zmz")`: five work on mzML through `zmz.mzml`, and one reads an imzML pair through `zmz.imzml`. Build them from the repository root:
 
 ```sh
 zig build examples -Doptimize=ReleaseFast
@@ -15,8 +15,9 @@ Each example has one job:
 - **[indexed.zig](indexed.zig)** (`mzml-indexed`): fetch one record by ID through the embedded index or an explicitly rebuilt one.
 - **[write.zig](write.zig)** (`mzml-write`): build a spectrum from numbers and write plain or indexed mzML.
 - **[rewrite.zig](rewrite.zig)** (`mzml-rewrite`): rewrite a file record by record, keeping all surrounding XML, while copying, filtering MS1 spectra, editing user parameters, or reencoding arrays.
+- **[image.zig](image.zig)** (`imzml-image`): for every pixel of an imzML image, print the intensity at the m/z nearest a requested one, read through the index by pixel.
 
-Every program prints saved `mzml.Diagnostic` reports on failure. These include the native error, operation, and available location or size details. Indexed opening uses `buildWithDiagnostic` so its report survives cleanup; lookup, forward-reader, writer, and `DecodedArrays` reports come from `diagnostic()`.
+Every program prints saved `mzml.Diagnostic` reports on failure (`imzml-image` prints `imzml.Diagnostic`). These include the native error, operation, and available location or size details. Indexed opening uses `buildWithDiagnostic` so its report survives cleanup; lookup, forward-reader, writer, and `DecodedArrays` reports come from `diagnostic()`.
 
 ## Read, select, and retain
 
@@ -103,6 +104,20 @@ For metadata edits, copy the affected slices into caller-owned storage and give 
 For numeric edits, supply your changed values to `prepareArrayFrom`. It copies the source array's metadata without its old payload, replaces primitive/codec declarations, and updates lengths. Bare group references become local parameters; annotated references remain intact when their group's encoding stays unchanged. Changing an annotated group's encoding returns `GroupRewriteRequired` without a prepared replacement. Use `header_builder.reencoding(header, targets)` before writing the header, then `prepared.prepareArray(&record_builder, ...)` as the example does. Write `prepared.header` and keep its builder alive while preparing arrays; reset only the separate record builder between records. Targets are the primitive/compression combinations you intend to write.
 
 If a default array omits `arrayLength`, update the record's `defaultArrayLength` when resizing it. Update any scientific summary parameters affected by your edit yourself; reencoding alone does not change those values. Keep cached fields consistent too if you use the edited `Record` for reading.
+
+## Read an imzML image
+
+```sh
+zig-out/bin/imzml-image image.imzML 328.2
+```
+
+[image.zig](image.zig) reads the two files of an imzML data set: the document it is given, and the binary file beside it under the same name with the extension `.ibd`, which is where writers put it. `imzml.IndexedReader.buildWithDiagnostic` reads the document once, opens the binary file, and compares the two UUIDs, so a binary file of another data set stops the program with `PairMismatch` and a report that holds both.
+
+The index keeps each spectrum's position and the places of its m/z and intensity arrays, and nothing of the arrays themselves. The program walks the spectra by ordinal, takes each one's `position`, and reads its arrays with `readArray`, one positional read each. It prints one line for each pixel: x, y, the m/z nearest the requested one, and the intensity there.
+
+In a continuous pair every spectrum has the same m/z array at the same place. The example compares each spectrum's `place(at, .mz)` with the last one it searched and looks for the nearest m/z only when the place changes, so a continuous image costs one m/z read and a processed one costs one for each pixel, with no need to trust the mode the document declares.
+
+Values keep the type the file stores, so `numberAt` matches on the returned union. Two `DecodedArrays` are used because each read replaces its owner's earlier results, and the m/z values must stay valid while intensities are read.
 
 ## Use from a separate package
 
