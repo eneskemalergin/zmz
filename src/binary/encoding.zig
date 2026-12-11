@@ -212,7 +212,10 @@ pub fn codecFromAccession(accession: []const u8) ?Pipeline {
 /// Returns the encoding meaning of one accession, or null when it says nothing about encoding.
 /// Recognized but unsupported encodings (16-bit floats, ASCII strings, dictionary-encoded zstd,
 /// truncation, coordinate grids) are `unsupported`.
-pub fn encodingTerm(accession: []const u8) ?EncodingTerm {
+///
+/// Inline, so that classifying an array's parameters makes no call for each one, however many
+/// other callers a program has.
+pub inline fn encodingTerm(accession: []const u8) ?EncodingTerm {
     if (primitiveFromAccession(accession)) |primitive| return .{ .primitive = primitive };
     if (codecFromAccession(accession)) |pipeline| return .{ .compression = pipeline };
     if (std.mem.eql(u8, accession, "MS:1000520") or std.mem.eql(u8, accession, "MS:1001479"))
