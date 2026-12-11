@@ -4040,3 +4040,48 @@ test "[failure] - [mzML arrays]: refuses to decode an array whose values are in 
         .{ .cv = .{ .accession = .{ .raw = "IMS:1000101" }, .value = "true" } },
     } }, &.{}));
 }
+
+test "[regression] - [mzML decoded arrays]: gives an array its role from parameters after the binary element too" {
+    // The schema puts an array's parameters before its binary element; a file that puts the
+    // array type after it is read the same by every route.
+    const source = support.HEADER ++ "<spectrumList count='1'><spectrum id='s' index='0' defaultArrayLength='1'>" ++
+        "<binaryDataArrayList>" ++
+        "<binaryDataArray><referenceableParamGroupRef ref='encoding'/><binary>AAAAAAAA8D8=</binary>" ++
+        "<cvParam cvRef='MS' accession='MS:1000514' name='m/z array'/></binaryDataArray>" ++
+        "<binaryDataArray><referenceableParamGroupRef ref='encoding'/><binary>AAAAAAAAAEA=</binary>" ++
+        "<userParam name='note'/><cvParam cvRef='MS' accession='MS:1000515' name='intensity array'/></binaryDataArray>" ++
+        "<binaryDataArray><referenceableParamGroupRef ref='encoding'/><cvParam cvRef='MS' accession='MS:1000595' name='time array'/>" ++
+        "<binary>AAAAAAAACEA=</binary><userParam name='late'/></binaryDataArray>" ++
+        "</binaryDataArrayList></spectrum></spectrumList></run></mzML>";
+    const expected = [_]mzml.model.ArrayRole{ .mz, .intensity, .time };
+
+    var retained_input = std.Io.Reader.fixed(source);
+    var retained_reader = try mzml.StreamReader.init(std.testing.allocator, &retained_input, .{});
+    defer retained_reader.deinit();
+    const groups = (try retained_reader.readHeader()).groups;
+    const record = (try retained_reader.nextRecord()).?;
+    var retained = mzml.DecodedArrays.init(std.testing.allocator, .{});
+    defer retained.deinit();
+    try retained.decodeRecord(record, groups);
+
+    var input = std.Io.Reader.fixed(source);
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    var streamed = mzml.DecodedArrays.init(std.testing.allocator, .{});
+    defer streamed.deinit();
+    _ = (try reader.nextDecodedRecord(&streamed)).?;
+
+    var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .policy = .rebuild });
+    defer index.deinit();
+    var looked_up = mzml.DecodedArrays.init(std.testing.allocator, .{});
+    defer looked_up.deinit();
+    var owned = (try index.atDecoded(std.testing.allocator, .spectrum, 0, &looked_up)).?;
+    defer owned.deinit();
+
+    for (expected, 0..) |role, position| {
+        try std.testing.expectEqual(role, retained.get(position).?.role.?);
+        try std.testing.expectEqual(role, streamed.get(position).?.role.?);
+        try std.testing.expectEqual(role, looked_up.get(position).?.role.?);
+        try std.testing.expectEqual(@as(f64, @floatFromInt(position + 1)), streamed.get(position).?.values.float64[0]);
+    }
+}

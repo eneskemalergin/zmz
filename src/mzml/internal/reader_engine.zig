@@ -917,6 +917,13 @@ fn parseNodeFor(
                         self.failure.?.element = .binary_data_array;
                         return @as(Error!model.Node, err);
                     };
+                    // The array's role is read from all of its parameters, as it is for a record
+                    // read first and decoded after.
+                    self.decoded_arrays.?.setRole(model.arrayRole(node, self.header.groups) catch |err| {
+                        self.capture(err, .array, .none);
+                        self.failure.?.element = .binary_data_array;
+                        return @as(Error!model.Node, err);
+                    });
                 }
                 continue;
             }

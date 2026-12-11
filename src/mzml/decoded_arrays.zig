@@ -21,7 +21,7 @@
 //! calls return `InvalidState` and `reset` does nothing.
 //!
 //! `beginArray`, `decodeText`, `complete`, and the `busy` and `failure` fields are internal: the
-//! reader engine and `IndexedReader` use them while they parse a record. So are `beginValues`,
+//! reader engine and `IndexedReader` use them while they parse a record, and `setRole`. So are `beginValues`,
 //! `payloadScratch`, `releaseScratch`, `decodeRetained`, and `snapshotRanges`, with which
 //! `zmz.imzml` fills arrays from a binary file. Callers use the reads and the decode functions.
 
@@ -237,6 +237,12 @@ pub fn decodeText(self: *DecodedArrays, source: anytype) !void {
 
 pub fn complete(self: *DecodedArrays) void {
     self.ready = true;
+}
+
+/// Sets the role of the array being decoded, for a reader that meets the array's type term only
+/// after its binary element.
+pub fn setRole(self: *DecodedArrays, role: model.ArrayRole) void {
+    self.outputs.items[self.count - 1].role = role;
 }
 
 /// Adds one array of `length` values whose bytes the caller fills, sized under both limits as an
