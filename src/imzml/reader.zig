@@ -86,8 +86,8 @@ pub fn ibd(self: *Reader) ?*Ibd {
 }
 
 /// Returns the next spectrum or chromatogram with its selected arrays decoded into `output`, or
-/// null after the last one. A null `output` reads metadata only and touches the binary file for
-/// nothing. `output` holds the record's arrays in document order, each with its position among
+/// null after the last one. A null `output` reads metadata only: no array is read from the
+/// binary file, which the header read has opened. `output` holds the record's arrays in document order, each with its position among
 /// them, and lasts until it is reused; the end and a failure leave it empty.
 pub fn next(self: *Reader, output: ?*DecodedArrays) Error!?model.Record {
     while (try self.nextItem(output)) |item| {

@@ -37,16 +37,16 @@
   </picture>
 </p>
 
-zmz reads and writes mass-spectrometry data in Zig, starting with mzML. It streams files of any size in flat memory, looks records up through their index, decodes and encodes binary arrays, and writes plain or indexed mzML. It also reads and writes MGF peak lists, keeping every line as written. I built it as the mzML layer for my own Zig tools; it takes its model ideas from [mzdata](https://github.com/mobiusklein/mzdata), a Rust library for the same formats.
+zmz reads and writes mass-spectrometry data in Zig, starting with mzML. It streams files of any size in flat memory, looks records up through their index, decodes and encodes binary arrays, and writes plain or indexed mzML. It also reads and writes MGF peak lists, keeping every line as written, and imzML imaging pairs, forward or by pixel. I built it as the mzML layer for my own Zig tools; it takes its model ideas from [mzdata](https://github.com/mobiusklein/mzdata), a Rust library for the same formats.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/capabilities-dark.svg">
-    <img src="assets/capabilities-light.svg" alt="What zmz reads and writes: mzML 1.1, mzML 1.0, and MGF read, written, and indexed; imzML, mzPeak, SDRF, and ProForma planned; every PSI-MS array encoding of zlib, Zstandard, byte shuffle, and MS-Numpress decoded and encoded" width="100%">
+    <img src="assets/capabilities-light.svg" alt="What zmz reads and writes: mzML 1.1, mzML 1.0, MGF, and imzML read, written, and indexed; mzPeak, SDRF, and ProForma planned; every PSI-MS array encoding of zlib, Zstandard, byte shuffle, and MS-Numpress decoded and encoded" width="100%">
   </picture>
 </p>
 
-The wiki covers each part: [reading](https://github.com/eneskemalergin/zmz/wiki/Reading), [writing](https://github.com/eneskemalergin/zmz/wiki/Writing), [indexed access](https://github.com/eneskemalergin/zmz/wiki/Indexed-access), [binary arrays](https://github.com/eneskemalergin/zmz/wiki/Binary-arrays), [metadata](https://github.com/eneskemalergin/zmz/wiki/Metadata-and-parameters), and [MGF](https://github.com/eneskemalergin/zmz/wiki/MGF).
+The wiki covers each part: [reading](https://github.com/eneskemalergin/zmz/wiki/Reading), [writing](https://github.com/eneskemalergin/zmz/wiki/Writing), [indexed access](https://github.com/eneskemalergin/zmz/wiki/Indexed-access), [binary arrays](https://github.com/eneskemalergin/zmz/wiki/Binary-arrays), [metadata](https://github.com/eneskemalergin/zmz/wiki/Metadata-and-parameters), [MGF](https://github.com/eneskemalergin/zmz/wiki/MGF), and [imzML](https://github.com/eneskemalergin/zmz/wiki/imzML).
 
 ## Install
 
@@ -156,8 +156,9 @@ zmz is in early development. Until 1.0 the API can change between versions. The 
 
 Not supported yet:
 
-- formats other than mzML and MGF (imzML, mzPeak, SDRF, and ProForma are planned);
+- formats other than mzML, MGF, and imzML (mzPeak, SDRF, and ProForma are planned);
 - whole-file gzip, for mzML and MGF (planned);
+- in imzML, writing compressed arrays, the 8-bit and 16-bit integer types, or chromatograms, all of which are read;
 - the PSI-MS array encodings beyond zlib, Zstandard, and MS-Numpress (16-bit floats, null-terminated text, dictionary-encoded Zstandard, truncation): such a record still reads with its metadata, and decoding the array returns `UnsupportedEncoding`;
 - MGF lookup by `SCANS`;
 - pre-release mzML drafts (0.93 and 0.99), which use their own namespaces.

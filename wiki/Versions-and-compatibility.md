@@ -9,6 +9,7 @@ mzML has used several namespaces over its history:
 - **mzML 1.1** (1.1.0 and the 1.1.1 revision), namespace `http://psi.hupo.org/ms/mzml`: read and written.
 - **mzML 1.0.0**, namespace `http://psi.hupo.org/schema_revision/mzML_1.0.0`: read and written.
 - **Pre-release drafts** (0.93 and 0.99), each with its own namespace: not supported.
+- **imzML 1.1** (1.1.0 and 1.1.1), an mzML 1.1 document beside a binary file: read and written ([imzML](imzML)).
 
 The namespace decides how zmz reads a file; the `version` attribute does not. zmz keeps that attribute as written, absent or empty included, and never rejects a file over its value: plenty of converters write `version="1.1.0"` on files that use newer terms, and some write nothing at all. A document in any other namespace fails with `WrongNamespace`.
 

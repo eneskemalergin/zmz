@@ -34,7 +34,8 @@ pub const Uuid = struct {
         return result;
     }
 
-    /// The text in lower case with hyphens and without braces, the form imzML 1.1.1 asks for.
+    /// The text with hyphens and without braces, as imzML 1.1.1 asks, in lower case; 1.1.1 leaves
+    /// the case free.
     pub fn text(self: Uuid) [36]u8 {
         var result: [36]u8 = undefined;
         var position: usize = 0;

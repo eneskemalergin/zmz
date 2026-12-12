@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 372" width="1200" height="372" role="img" aria-labelledby="title desc">
 <title id="title">What zmz reads and writes</title>
-<desc id="desc">Formats: mzML 1.1: Read yes, Write yes, Index yes; mzML 1.0: Read yes, Write yes, Index yes; MGF: Read yes, Write yes, Index yes; imzML: Read planned, Write planned, Index planned; mzPeak: Read planned, Write planned, Index planned; SDRF: Read planned, Write planned, Index does not apply; ProForma: Read planned, Write planned, Index does not apply. Binary arrays: No transform: None yes, zlib yes, Zstandard yes; Byte shuffle: None does not apply, zlib does not apply, Zstandard yes; Numpress Linear: None yes, zlib yes, Zstandard yes; Numpress PIC: None yes, zlib yes, Zstandard yes; Numpress SLOF: None yes, zlib yes, Zstandard yes. Value types: f32, f64, i32, i64. Files and metadata: UTF-8, UTF-16, ISO-8859-1, US-ASCII; gzip files, read and written (planned); Every parameter kept as written; PSI-MS and UO bundled; newer OBO at run time; XML events with their source offsets; MGF copied back byte for byte. Not yet: 16-bit float and text arrays, dictionary Zstandard.</desc>
+<desc id="desc">Formats: mzML 1.1: Read yes, Write yes, Index yes; mzML 1.0: Read yes, Write yes, Index yes; MGF: Read yes, Write yes, Index yes; imzML: Read yes, Write yes, Index yes; mzPeak: Read planned, Write planned, Index planned; SDRF: Read planned, Write planned, Index does not apply; ProForma: Read planned, Write planned, Index does not apply. Binary arrays: No transform: None yes, zlib yes, Zstandard yes; Byte shuffle: None does not apply, zlib does not apply, Zstandard yes; Numpress Linear: None yes, zlib yes, Zstandard yes; Numpress PIC: None yes, zlib yes, Zstandard yes; Numpress SLOF: None yes, zlib yes, Zstandard yes. Value types: f32, f64, i32, i64. Files and metadata: UTF-8, UTF-16, ISO-8859-1, US-ASCII; gzip files, read and written (planned); Every parameter kept as written; PSI-MS and UO bundled; newer OBO at run time; XML events with their source offsets; MGF copied back byte for byte. Not yet: 16-bit float and text arrays, dictionary Zstandard.</desc>
 <style>.t{font:600 20px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;fill:#1f2328}.h{font:600 15px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;fill:#1f2328}.n{font:400 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;fill:#59636e}.l{font:400 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;fill:#1f2328}.c{font:600 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;fill:#59636e}.p{font:600 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;fill:#1f2328}.f{font:400 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;fill:#59636e}</style>
 <rect width="1200" height="372" fill="#ffffff"/>
 <text x="24" y="30" class="t">What zmz reads and writes</text>
 <text x="24" y="64" class="h">Formats</text>
-<text x="24" y="84" class="n">streamed in flat memory; index by ID, position, or title</text>
+<text x="24" y="84" class="n">streamed in flat memory; index by ID, position, title, or pixel</text>
 <text x="188.0" y="106" class="c" text-anchor="middle">Read</text>
 <text x="260.0" y="106" class="c" text-anchor="middle">Write</text>
 <text x="332.0" y="106" class="c" text-anchor="middle">Index</text>
@@ -25,9 +25,9 @@
 <circle cx="332.0" cy="180" r="7" fill="#e8930c"/>
 <line x1="24" y1="195.0" x2="368" y2="195.0" stroke="#e3e6ea"/>
 <text x="24" y="214.5" class="l">imzML</text>
-<circle cx="188.0" cy="210" r="6.25" fill="none" stroke="#e8930c" stroke-width="1.5" stroke-dasharray="2.6 2.1"/>
-<circle cx="260.0" cy="210" r="6.25" fill="none" stroke="#e8930c" stroke-width="1.5" stroke-dasharray="2.6 2.1"/>
-<circle cx="332.0" cy="210" r="6.25" fill="none" stroke="#e8930c" stroke-width="1.5" stroke-dasharray="2.6 2.1"/>
+<circle cx="188.0" cy="210" r="7" fill="#e8930c"/>
+<circle cx="260.0" cy="210" r="7" fill="#e8930c"/>
+<circle cx="332.0" cy="210" r="7" fill="#e8930c"/>
 <line x1="24" y1="225.0" x2="368" y2="225.0" stroke="#e3e6ea"/>
 <text x="24" y="244.5" class="l">mzPeak</text>
 <circle cx="188.0" cy="240" r="6.25" fill="none" stroke="#e8930c" stroke-width="1.5" stroke-dasharray="2.6 2.1"/>

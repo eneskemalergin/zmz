@@ -46,6 +46,7 @@ Fixed bounds, not configurable:
 - A longer text run is not refused: `Events` delivers it in pieces of at most 64 KiB.
 - `parseObo` keeps every term's ancestors, which grow with the square of an `is_a` chain's depth; past the bound it returns `TooLarge`. The full PSI-MS file has about 24,000 such entries. More than 255 subsets or relation kinds is `InvalidObo`.
 - MGF has its own limits, on lines, blocks, the header, and its index ([MGF](MGF#limits-and-errors)).
+- An imzML pair is read under the limits above for its document and its arrays, and its index by pixel has its own `records` and `index_bytes`; every array is checked against the binary file's size before memory is sized for it ([imzML](imzML#limits)).
 
 What the configurable limits count:
 

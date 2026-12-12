@@ -80,4 +80,5 @@ What happens here, in order:
 - Look up a spectrum by its ID: [Indexed access](Indexed-access).
 - Write mzML: [Writing](Writing).
 - Read or write MGF peak lists: [MGF](MGF).
+- Read an imaging data set by pixel, or write one: [imzML](imzML).
 - The repository has [complete example programs](https://github.com/eneskemalergin/zmz/blob/main/examples/README.md) for streaming, selecting arrays, indexed lookup, writing, and rewriting, built and tested with the library.
