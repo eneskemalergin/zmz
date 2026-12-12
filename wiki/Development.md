@@ -24,8 +24,10 @@ Build options:
 
 ```mermaid
 flowchart TD
-    root["src/root.zig<br/>exports mzml, mgf,<br/>and the shared modules"] --> mzml
+    root["src/root.zig<br/>exports mzml, mgf, imzml,<br/>and the shared modules"] --> mzml
     root --> mgf["src/mgf: the MGF layer<br/>reader, writer, indexed_reader"]
+    root --> imzml["src/imzml: the imzML layer<br/>ibd, reader, indexed_reader, writer"]
+    imzml --> mzml
     subgraph mzml ["src/mzml: the mzML layer"]
         direction LR
         readers["stream_reader, events,<br/>indexed_reader"]
@@ -39,6 +41,7 @@ flowchart TD
     mzml --> cv["src/cv<br/>parameters, vocabulary,<br/>resolver, OBO parser"]
     mzml --> shared["src/number, id_index,<br/>input, diagnostic_id"]
     mgf --> shared
+    imzml --> shared
     binary --> zipir[(zipir)]
 ```
 
@@ -47,8 +50,9 @@ flowchart TD
 - **`src/cv`** has parameters as written (`source.zig`), the vocabulary tables and their generated data, the OBO parser, and the resolver.
 - **`src/mzml`** builds the format on top: the model, the readers sharing one engine, the writer, and the builder.
 - **`src/mgf`** is the MGF format: blocks kept as written, the reader, the writer, and the index.
+- **`src/imzml`** is imzML, built on `src/mzml`: imaging values read from the document's nodes, the binary file, a reader over both files, the index by pixel, and the writer, which writes the document through the mzML writer.
 - **The shared files at the top of `src/`** serve every format: `number.zig` (the strict decimal grammar), `id_index.zig` (the compact ID index), `input.zig` (bytes or a file to read spans from), and `diagnostic_id.zig` (the numbered causes every format reports). `root.zig` exports `cv` and the codecs at the top as well, so `zmz.cv` and `zmz.mzml.cv` are the same module.
-- **`tests/`** holds tests of public behavior, one suite per area, with small fixtures under `tests/mzml/data`; MGF's are written inline in `tests/mgf`. Tests never read files outside the repository.
+- **`tests/`** holds tests of public behavior, one suite per area, with small fixtures under `tests/mzml/data`; MGF's are written inline in `tests/mgf`, and imzML pairs are built in memory by `tests/imzml/support.zig`. Tests never read files outside the repository.
 - **`examples/`**, **`tools/`**, and **`bench/`** are programs built with the library and tested with it.
 - **`vocabularies/`** records where the bundled tables came from: manifest, release history, and the update procedure.
 
