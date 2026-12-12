@@ -4,7 +4,8 @@
 //! The reader borrows the document's input and the binary file's source until deinit; neither
 //! reader may be copied or moved. Header metadata lasts until deinit, and each read invalidates
 //! the record before it. The first failure sets `diagnostic()` and later reads return
-//! `FailedState`.
+//! `FailedState`. A call made while another runs, as from a selection callback, returns
+//! `InvalidState` and leaves the running call unharmed.
 //!
 //! A record is the mzML record, unchanged; `position` reads its place in the image. The document
 //! is read with its array text kept, which is empty in an imzML file, so an array's parameters
@@ -43,6 +44,9 @@ binary: ?Ibd = null,
 // Spectra and chromatograms returned so far, for the report of a failure.
 counts: [2]usize = .{ 0, 0 },
 failure: ?Diagnostic = null,
+// A call is in progress. A selection callback runs inside one, and a call from it would parse
+// the next record into the storage the running call still reads.
+active: bool = false,
 
 /// Checks the options without consuming input; nothing is read from either file until the first
 /// read.
@@ -63,6 +67,18 @@ pub fn deinit(self: *Reader) void {
 /// without reading. Under `Options.uuid = .check` the two UUIDs must be equal: a document without
 /// one, or with another, is `PairMismatch`.
 pub fn readHeader(self: *Reader) Error!*const model.Header {
+    try self.enter();
+    defer self.active = false;
+    return self.openHeader();
+}
+
+fn enter(self: *Reader) error{InvalidState}!void {
+    if (self.active) return error.InvalidState;
+    self.active = true;
+}
+
+// The header read once, and the binary file opened and checked against it.
+fn openHeader(self: *Reader) Error!*const model.Header {
     if (self.failure != null) return error.FailedState;
     const header = self.inner.readHeader() catch |err| return self.failDocument(err, .read_header);
     if (self.binary != null) return header;
@@ -99,8 +115,10 @@ pub fn next(self: *Reader, output: ?*DecodedArrays) Error!?model.Record {
 /// Like `next`, returning list transitions and XML between records as well, as
 /// `StreamReader.nextDecodedItem` does. Only a record fills `output`.
 pub fn nextItem(self: *Reader, output: ?*DecodedArrays) Error!?model.Item {
+    try self.enter();
+    defer self.active = false;
     if (self.failure != null) return error.FailedState;
-    const header = try self.readHeader();
+    const header = try self.openHeader();
     if (output) |arrays| {
         if (arrays.busy) return error.InvalidState;
         arrays.reset();

@@ -535,6 +535,46 @@ test "[integration] - [imzML reading]: reads from neither file what the selector
     try std.testing.expectEqual(@as(usize, 0), again.reader.diagnostic().?.array_position.?);
 }
 
+const Reentering = struct {
+    reader: *imzml.Reader = undefined,
+    calls: usize = 0,
+    refused: usize = 0,
+
+    // Calls the reader back from inside a read, as a careless callback might.
+    fn select(data: ?*anyopaque, _: mzml.StreamReader.Selection) mzml.model.MetadataError!mzml.StreamReader.Payload {
+        const self: *Reentering = @ptrCast(@alignCast(data.?));
+        self.calls += 1;
+        if (self.reader.next(null)) |_| {} else |err| self.refused += @intFromBool(err == error.InvalidState);
+        if (self.reader.readHeader()) |_| {} else |err| self.refused += @intFromBool(err == error.InvalidState);
+        return .retain;
+    }
+};
+
+test "[failure] - [imzML reading]: refuses a call from a selection callback and finishes the read it interrupted" {
+    var pair = try processedPair(std.testing.allocator);
+    defer pair.deinit();
+    var state: Reentering = .{};
+    var opened: support.Opened = undefined;
+    try opened.init(std.testing.allocator, &pair, .{ .reader = .{ .array_selector = .{ .user_data = &state, .select = Reentering.select } } });
+    defer opened.reader.deinit();
+    state.reader = &opened.reader;
+    var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
+    defer decoded.deinit();
+    // Both spectra come back whole and in order: the calls from the callback parsed nothing.
+    const first = (try opened.reader.next(&decoded)).?;
+    try std.testing.expectEqualStrings("Scan=1", first.id);
+    try std.testing.expectEqualSlices(f64, &MZ_A, decoded.get(0).?.values.float64);
+    try std.testing.expectEqualSlices(f32, &INTENSITY_A, decoded.get(1).?.values.float32);
+    const second = (try opened.reader.next(&decoded)).?;
+    try std.testing.expectEqualStrings("Scan=2", second.id);
+    try std.testing.expectEqualSlices(f64, &MZ_B, decoded.get(0).?.values.float64);
+    try std.testing.expectEqual(null, try opened.reader.next(&decoded));
+    try std.testing.expectEqual(@as(usize, 4), state.calls);
+    try std.testing.expectEqual(@as(usize, 8), state.refused);
+    // A refused call is not a failure of the reader.
+    try std.testing.expectEqual(null, opened.reader.diagnostic());
+}
+
 test "[unit] - [imzML binary file]: reads one array by its place and verifies each kind of checksum" {
     const bytes = support.UUID.bytes ++ "abc".*;
     var ibd = try imzml.Ibd.open(.{ .bytes = &bytes });
