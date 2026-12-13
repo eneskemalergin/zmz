@@ -423,21 +423,24 @@ fn rowOf(spectrum: model.Record, groups: []const cv.Group, failure: *?Diagnostic
         };
         if (found.role != .mz and found.role != .intensity) continue;
         const values = std.math.cast(u32, found.count) orelse return error.LimitExceeded;
-        const encoded = std.math.cast(u32, found.encoded_length orelse 0) orelse return error.LimitExceeded;
-        const kind: Kind = .{ .storage = found.storage, .zlib = found.compression == .zlib, .has_encoded = found.encoded_length != null };
+        // A zlib array's encoded length is the bytes to read. An uncompressed array's decides
+        // nothing, so one that does not fit is not kept.
+        const encoded: ?u32 = if (found.encoded_length) |length| std.math.cast(u32, length) else null;
+        if (found.compression == .zlib and found.encoded_length != null and encoded == null) return error.LimitExceeded;
+        const kind: Kind = .{ .storage = found.storage, .zlib = found.compression == .zlib, .has_encoded = encoded != null };
         if (found.role == .mz) {
             if (row.flags.mz) return error.RepeatedArray;
             row.flags.mz = true;
             row.mz_offset = found.offset;
             row.mz_count = values;
-            row.mz_encoded = encoded;
+            row.mz_encoded = encoded orelse 0;
             row.mz_kind = kind;
         } else {
             if (row.flags.intensity) return error.RepeatedArray;
             row.flags.intensity = true;
             row.intensity_offset = found.offset;
             row.intensity_count = values;
-            row.intensity_encoded = encoded;
+            row.intensity_encoded = encoded orelse 0;
             row.intensity_kind = kind;
         }
     }

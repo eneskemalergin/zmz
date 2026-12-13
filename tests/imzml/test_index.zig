@@ -160,9 +160,9 @@ test "[failure] - [imzML index]: refuses to build over a spectrum it cannot plac
         .{ .arrays = &.{ good, .{ .bytes = "1234", .count = null } }, .expected = error.MissingValue, .array = 1 },
         .{ .arrays = &.{ good, .{ .bytes = "1234", .count = 1, .type_term = null } }, .expected = error.MissingPrimitive, .array = 1 },
         .{ .arrays = &.{.{ .bytes = "1234", .count = 1, .text = "AAAA", .role = support.MZ }}, .expected = error.InvalidStructure, .array = 0 },
-        // Counts and encoded lengths are kept in 32 bits.
+        // Counts, and the encoded length that a zlib array is read by, are kept in 32 bits.
         .{ .arrays = &.{.{ .count = 1 << 32, .stored = false, .role = support.MZ }}, .expected = error.LimitExceeded, .array = 0 },
-        .{ .arrays = &.{.{ .count = 1, .encoded_length = 1 << 32, .stored = false, .role = support.MZ }}, .expected = error.LimitExceeded, .array = 0 },
+        .{ .arrays = &.{.{ .count = 1, .encoded_length = 1 << 32, .compression = support.ZLIB, .stored = false, .role = support.MZ }}, .expected = error.LimitExceeded, .array = 0 },
     }) |case| {
         var pair = try Pair.init(std.testing.allocator, .{});
         defer pair.deinit();
@@ -224,6 +224,25 @@ test "[failure] - [imzML index]: refuses to build over a spectrum it cannot plac
         &short_report,
     ));
     try std.testing.expectEqual(imzml.Diagnostic.File.binary, short_report.?.file);
+}
+
+test "[edge] - [imzML index]: indexes an uncompressed array whatever its encoded length says" {
+    // The encoded length of an uncompressed array decides nothing, so a value past 32 bits is
+    // not kept and costs the array nothing.
+    var pair = try Pair.init(std.testing.allocator, .{});
+    defer pair.deinit();
+    var wide: Array = .of(f64, &MZ, support.MZ);
+    wide.encoded_length = 1 << 32;
+    try pair.spectrum(.{ .x = 1, .y = 1 }, &.{ wide, .of(f32, &FIRST, support.INTENSITY) });
+    try pair.finish();
+    var index = try buildIndex(std.testing.allocator, &pair, .{});
+    defer index.deinit();
+    try std.testing.expectEqual(null, index.place(0, .mz).?.encoded_length);
+    try std.testing.expectEqual(@as(u64, 3), index.place(0, .mz).?.count);
+    var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
+    defer decoded.deinit();
+    try index.read(0, &decoded);
+    try std.testing.expectEqualSlices(f64, &MZ, decoded.get(0).?.values.float64);
 }
 
 test "[failure] - [imzML index]: checks each read against the binary file and reports the spectrum and array" {
