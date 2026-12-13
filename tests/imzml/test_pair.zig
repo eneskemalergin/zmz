@@ -736,6 +736,31 @@ test "[failure] - [imzML reading]: checks the binary file once before a record's
     }
 }
 
+test "[failure] - [imzML reading]: reports a read's own failure after a failed checksum verification" {
+    var pair = try processedPair(std.testing.allocator);
+    defer pair.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const file = try directory.dir.createFile(std.testing.io, "pair.ibd", .{ .read = true });
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, pair.ibd.items);
+    var input = std.Io.Reader.fixed(pair.document.items);
+    var reader = try imzml.Reader.init(std.testing.allocator, &input, .{ .file = .{ .handle = file, .io = std.testing.io } }, .{});
+    defer reader.deinit();
+    _ = try reader.readHeader();
+    // A digest of the right length that is not the file's.
+    try std.testing.expectError(error.ChecksumMismatch, reader.ibd().?.verify(std.testing.allocator, .sha1, "0" ** 40));
+    try file.writeStreamingAll(std.testing.io, "more");
+    var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
+    defer decoded.deinit();
+    try std.testing.expectError(error.StaleSource, reader.next(&decoded));
+    const report = reader.diagnostic().?;
+    try std.testing.expectEqual(error.StaleSource, report.code);
+    try std.testing.expectEqual(imzml.Diagnostic.Id.source_changed, report.id);
+    try std.testing.expectEqual(imzml.Diagnostic.Operation.read_array, report.operation);
+    try std.testing.expectEqual(@as(usize, 0), report.record.?.ordinal);
+}
+
 fn sha1Of(bytes: []const u8) [20]u8 {
     var state: zmz.sha1.Sha1 = .{};
     state.update(bytes);

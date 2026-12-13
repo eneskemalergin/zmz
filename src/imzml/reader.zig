@@ -151,6 +151,9 @@ fn decode(self: *Reader, record: model.Record, groups: []const cv.Group, output:
     defer output.busy = false;
     try output.snapshotRanges();
     const binary = &self.binary.?;
+    // A report the binary file kept from an earlier call, such as a failed `verify`, is not this
+    // record's.
+    binary.failure = null;
     const selector = self.options.reader.array_selector;
     const nodes = record.binaryArrays();
     const selected = nodes.len != 0 and selected: {
