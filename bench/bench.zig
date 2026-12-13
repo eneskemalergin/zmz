@@ -1020,25 +1020,31 @@ fn writeInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, shape:
         try generateMgf(&writer, mgfPlanOf(size), @intFromEnum(shape));
         try writer.finish();
     } else if (shape.isImage()) {
-        defer file.close(io);
-        // The binary file is complete before the document takes its name.
+        // The binary file takes its name before the document does, so a document under its name
+        // always has its complete binary file beside it.
         var binary_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const binary_path = try binaryPath(&binary_buffer, path);
-        const binary = try dir.createFile(io, binary_path, .{});
-        errdefer dir.deleteFile(io, binary_path) catch {};
-        defer binary.close(io);
-        var buffer: [64 * 1024]u8 = undefined;
-        var output = file.writer(io, &buffer);
-        var values_buffer: [64 * 1024]u8 = undefined;
-        var values = binary.writerStreaming(io, &values_buffer);
-        var writer = try imzml.Writer.init(allocator, &output, &values.interface, .{
-            .mode = if (shape == .image_continuous) .continuous else .processed,
-            .uuid = imageUuid(@intFromEnum(shape)),
-        });
-        defer writer.deinit();
-        try generateImage(allocator, &writer, imagePlanOf(shape, size), @intFromEnum(shape));
-        try output.interface.flush();
-        try values.interface.flush();
+        var binary_partial_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const binary_partial = try std.fmt.bufPrint(&binary_partial_buffer, "{s}.partial", .{binary_path});
+        const binary = try dir.createFile(io, binary_partial, .{});
+        errdefer dir.deleteFile(io, binary_partial) catch {};
+        {
+            defer file.close(io);
+            defer binary.close(io);
+            var buffer: [64 * 1024]u8 = undefined;
+            var output = file.writer(io, &buffer);
+            var values_buffer: [64 * 1024]u8 = undefined;
+            var values = binary.writerStreaming(io, &values_buffer);
+            var writer = try imzml.Writer.init(allocator, &output, &values.interface, .{
+                .mode = if (shape == .image_continuous) .continuous else .processed,
+                .uuid = imageUuid(@intFromEnum(shape)),
+            });
+            defer writer.deinit();
+            try generateImage(allocator, &writer, imagePlanOf(shape, size), @intFromEnum(shape));
+            try output.interface.flush();
+            try values.interface.flush();
+        }
+        try dir.rename(binary_partial, dir, binary_path, io);
     } else {
         defer file.close(io);
         var buffer: [64 * 1024]u8 = undefined;
@@ -1345,6 +1351,13 @@ test "[unit] - [zmz-bench]: the image inputs repeat, and read alike forward and 
             const path = try inputPath(path_buffer, dir, shape, .small);
             kept.* = path;
             try writeInput(allocator, io, path, shape, .small);
+            // The document and its binary file under their names, and nothing under a temporary one.
+            var names = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
+            defer names.close(io);
+            var entries = names.iterate();
+            var count: usize = 0;
+            while (try entries.next(io)) |entry| : (count += 1) try std.testing.expect(!std.mem.endsWith(u8, entry.name, ".partial"));
+            try std.testing.expectEqual(2, count);
             var binary_buffer: [std.fs.max_path_bytes]u8 = undefined;
             pair[0] = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 << 20));
             pair[1] = try std.Io.Dir.cwd().readFileAlloc(io, try binaryPath(&binary_buffer, path), allocator, .limited(64 << 20));
