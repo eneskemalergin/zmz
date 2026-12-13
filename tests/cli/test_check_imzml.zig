@@ -83,15 +83,14 @@ test "[cli] - [check-imzml]: reads a pair, compares lookups, and verifies each d
     var digest: [20]u8 = undefined;
     std.crypto.hash.Sha1.hash(&ibd, &digest, .{});
     const document = try std.fmt.allocPrint(std.testing.allocator, HEAD ++ term("IMS:1000080", "5233F9E609B94A00AB01AF5DF4BE3815") ++ term("IMS:1000030", null) ++
-        "<cvParam cvRef='IMS' accession='IMS:1000091' name='ibd SHA-1' value='{s}'/>" ++
-        term("IMS:1000090", "00000000000000000000000000000000") ++ GROUPS ++ GOOD_SPECTRA, .{std.fmt.bytesToHex(digest, .upper)});
+        "<cvParam cvRef='IMS' accession='IMS:1000091' name='ibd SHA-1' value='{s}'/>" ++ GROUPS ++ GOOD_SPECTRA, .{std.fmt.bytesToHex(digest, .upper)});
     defer std.testing.allocator.free(document);
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "good.imzML", .data = document });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "good.ibd", .data = &ibd });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "elsewhere.IBD", .data = &ibd });
     const executable = try executablePath();
     defer std.testing.allocator.free(executable);
-    const expected = "good.imzML: spectra=2 chromatograms=0 arrays=4 values=12 lookups=3 uuid=matches mode=continuous mz_places=1 md5=differs sha1=matches\n" ++
+    const expected = "good.imzML: spectra=2 chromatograms=0 arrays=4 values=12 lookups=3 uuid=matches mode=continuous mz_places=1 sha1=matches\n" ++
         "oddities: no_position=0 outside_declared_counts=0 repeated_positions=0 inline_arrays=0 no_external_data=0" ++
         " encoded_length_differs=0 overlapping_arrays=0 unused_bytes=0\n";
     // The binary file is the document's name with `.ibd`, or the argument after it.
@@ -115,8 +114,8 @@ test "[cli] - [check-imzml]: counts what a reader gets past and still checks the
     defer dir.cleanup();
     try dir.dir.writeFile(std.testing.io, .{
         .sub_path = "odd.imzML",
-        .data = comptime HEAD ++ term("IMS:1000080", "00000000-0000-4000-8000-000000000001") ++ term("IMS:1000030", null) ++ term("IMS:1000031", null) ++
-            term("IMS:1000092", "not a digest") ++ GROUPS ++ ODD_SPECTRA,
+        .data = comptime HEAD ++ term("IMS:1000080", "{5233f9e6-09b9-4a00-ab01-af5df4be3815}") ++ term("IMS:1000030", null) ++ term("IMS:1000031", null) ++
+            GROUPS ++ ODD_SPECTRA,
     });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "odd.ibd", .data = &binary(60) });
     const executable = try executablePath();
@@ -126,9 +125,53 @@ test "[cli] - [check-imzml]: counts what a reader gets past and still checks the
     defer std.testing.allocator.free(result.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
     try std.testing.expectEqualStrings("", result.stderr);
-    try std.testing.expectEqualStrings("odd.imzML: spectra=4 chromatograms=1 arrays=5 values=13 lookups=3 uuid=differs mode=both mz_places=0 sha256=unreadable\n" ++
+    try std.testing.expectEqualStrings("odd.imzML: spectra=4 chromatograms=1 arrays=5 values=13 lookups=3 uuid=matches mode=both mz_places=0\n" ++
         "oddities: no_position=1 outside_declared_counts=1 repeated_positions=1 inline_arrays=1 no_external_data=2" ++
         " encoded_length_differs=1 overlapping_arrays=1 unused_bytes=16\n", result.stdout);
+}
+
+test "[cli] - [check-imzml]: reads a pair that fails its own checks to the end, then exits with status 1" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const ibd = binary(52);
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "first.ibd", .data = &ibd });
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "second.ibd", .data = &ibd });
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "third.ibd", .data = &ibd });
+    // A checksum that is not the file's, another data set's UUID, and a checksum that is no digest.
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "first.imzML", .data = comptime HEAD ++ term("IMS:1000080", "5233f9e609b94a00ab01af5df4be3815") ++ term("IMS:1000090", "0" ** 32) ++ GROUPS ++ GOOD_SPECTRA });
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "second.imzML", .data = comptime HEAD ++ term("IMS:1000080", "00000000-0000-4000-8000-000000000001") ++ GROUPS ++ GOOD_SPECTRA });
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "third.imzML", .data = comptime HEAD ++ term("IMS:1000080", "5233f9e609b94a00ab01af5df4be3815") ++ term("IMS:1000092", "not a digest") ++ GROUPS ++ GOOD_SPECTRA });
+    const executable = try executablePath();
+    defer std.testing.allocator.free(executable);
+    const Case = struct { name: []const u8, fields: []const u8, failed: []const u8 };
+    for ([_]Case{
+        .{ .name = "first", .fields = "uuid=matches mode=none mz_places=1 md5=differs", .failed = "md5=differs" },
+        .{ .name = "second", .fields = "uuid=differs mode=none mz_places=1", .failed = "uuid=differs" },
+        .{ .name = "third", .fields = "uuid=matches mode=none mz_places=1 sha256=unreadable", .failed = "sha256=unreadable" },
+    }) |case| {
+        var path: [32]u8 = undefined;
+        const document = try std.fmt.bufPrint(&path, "{s}.imzML", .{case.name});
+        const result = try run(dir.dir, &.{ executable, document });
+        defer std.testing.allocator.free(result.stdout);
+        defer std.testing.allocator.free(result.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
+        // Every array is still read and counted; the status says the pair does not hold together.
+        const first_line = try std.fmt.allocPrint(std.testing.allocator, "{s}: spectra=2 chromatograms=0 arrays=4 values=12 lookups=3 {s}\n", .{ document, case.fields });
+        defer std.testing.allocator.free(first_line);
+        try std.testing.expect(std.mem.startsWith(u8, result.stdout, first_line));
+        const message = try std.fmt.allocPrint(std.testing.allocator, "{s}: the pair fails its own checks: {s}\n", .{ document, case.failed });
+        defer std.testing.allocator.free(message);
+        try std.testing.expectEqualStrings(message, result.stderr);
+    }
+    // The pair after a failing one is still checked.
+    const both = try run(dir.dir, &.{ executable, "second.imzML", "first.imzML" });
+    defer std.testing.allocator.free(both.stdout);
+    defer std.testing.allocator.free(both.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, both.term);
+    try std.testing.expectEqual(4, std.mem.count(u8, both.stdout, "\n"));
+    try std.testing.expect(std.mem.indexOf(u8, both.stdout, "first.imzML: spectra=2") != null);
+    try std.testing.expectEqualStrings("second.imzML: the pair fails its own checks: uuid=differs\n" ++
+        "first.imzML: the pair fails its own checks: md5=differs\n", both.stderr);
 }
 
 test "[cli] - [check-imzml]: stops at a pair the library refuses, with the report, and rejects a call without a document" {

@@ -210,7 +210,7 @@ Example_Continuous.imzML: spectra=9 chromatograms=0 arrays=18 values=151182 look
 oddities: no_position=0 outside_declared_counts=0 repeated_positions=0 inline_arrays=0 no_external_data=0 encoded_length_differs=0 overlapping_arrays=0 unused_bytes=0
 ```
 
-What a reader can get past it counts on the second line, and what the library refuses stops it; [Development](Development#checking-real-files) describes the fields.
+What a reader can get past it counts on the second line. A pair whose UUIDs differ or whose declared checksum does not match is still read to the end, and the run exits with status 1; what the library refuses stops it at that pair. [Development](Development#checking-real-files) describes the fields.
 
 ## Speed
 

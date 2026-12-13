@@ -11,9 +11,13 @@
 //! outside the declared pixel counts, positions more than one spectrum has, arrays kept in the
 //! document, arrays without the external data term, uncompressed arrays whose encoded length is
 //! not their count times their size, arrays that overlap without being the same array, and the
-//! bytes of the binary file after its UUID that no array covers. Anything the library refuses
-//! stops at that pair, prints the pair, its error, and the saved diagnostic, and exits with
-//! status 1.
+//! bytes of the binary file after its UUID that no array covers.
+//!
+//! A pair fails its own checks when its UUIDs are not equal byte for byte, which includes a
+//! document without one, or when a checksum it declares does not match. Such a pair is still
+//! printed in full, a line on standard error names what failed, the next pair is checked, and
+//! the process exits with status 1 at the end. Anything the library refuses stops at that pair,
+//! prints the pair, its error, and the saved diagnostic, and exits with status 1.
 
 const std = @import("std");
 const zmz = @import("zmz");
@@ -28,6 +32,7 @@ pub fn main(init: std.process.Init) !void {
     }
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    var failed = false;
     var next: usize = 1;
     while (next < args.len) {
         const document = args[next];
@@ -65,7 +70,19 @@ pub fn main(init: std.process.Init) !void {
             },
         );
         try output.interface.flush();
+        if (totals.holds()) continue;
+        failed = true;
+        var error_buffer: [4096]u8 = undefined;
+        var diagnostic = std.Io.File.stderr().writerStreaming(init.io, &error_buffer);
+        try diagnostic.interface.print("{s}: the pair fails its own checks:", .{document});
+        if (totals.uuid != .matches) try diagnostic.interface.print(" uuid={t}", .{totals.uuid});
+        inline for (.{ "md5", "sha1", "sha256" }) |kind| {
+            if (@field(totals.checksums, kind)) |state| if (state != .matches) try diagnostic.interface.print(" {s}={t}", .{ kind, state });
+        }
+        try diagnostic.interface.writeAll("\n");
+        try diagnostic.interface.flush();
     }
+    if (failed) std.process.exit(1);
 }
 
 fn isBinary(path: []const u8) bool {
@@ -92,6 +109,15 @@ const Totals = struct {
     encoded_length_differs: usize = 0,
     overlapping_arrays: usize = 0,
     unused_bytes: u64 = 0,
+
+    /// Whether the UUIDs are equal and every declared checksum matches.
+    fn holds(self: Totals) bool {
+        if (self.uuid != .matches) return false;
+        inline for (.{ "md5", "sha1", "sha256" }) |kind| {
+            if (@field(self.checksums, kind)) |state| if (state != .matches) return false;
+        }
+        return true;
+    }
 };
 
 const Verified = enum { matches, differs, unreadable };
