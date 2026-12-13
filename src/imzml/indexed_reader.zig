@@ -7,7 +7,9 @@
 //! metadata, from which they can be read.
 //!
 //! The index borrows both sources until deinit. Do not copy it, and do not use one index from
-//! two threads at once: reads share its report and the binary file's.
+//! two threads at once: reads share its report and the binary file's. A read or `record` made
+//! while another runs, from the caller's allocator, returns `InvalidState` and changes nothing,
+//! the report included.
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
@@ -94,6 +96,8 @@ metadata: ?owned.Header = null,
 // The mzML index of the document, built by the first `record` call.
 records: ?MzmlIndex = null,
 failure: ?Diagnostic = null,
+/// Set while a read or `record` runs, so that one made from the allocator it calls is refused.
+active: bool = false,
 
 /// Reads the document once and opens the binary file. A spectrum whose position cannot be read,
 /// whose array terms cannot be read, or that has two m/z or two intensity arrays
@@ -283,6 +287,8 @@ pub fn readArray(self: *IndexedReader, at: usize, role: Role, output: *DecodedAr
 /// reads the document a second time to index its records, and keeps that index; a document that
 /// no longer holds the spectra the index was built from is `StaleSource`.
 pub fn record(self: *IndexedReader, allocator: std.mem.Allocator, at: usize) Error!?owned.Record {
+    try self.enter();
+    defer self.active = false;
     self.failure = null;
     if (at >= self.rows.len) return null;
     if (self.records == null) {
@@ -314,7 +320,14 @@ pub fn record(self: *IndexedReader, allocator: std.mem.Allocator, at: usize) Err
 
 const BUFFER_BYTES = 64 * 1024;
 
+fn enter(self: *IndexedReader) error{InvalidState}!void {
+    if (self.active) return error.InvalidState;
+    self.active = true;
+}
+
 fn readRoles(self: *IndexedReader, at: usize, roles: []const Role, output: *DecodedArrays) Error!void {
+    try self.enter();
+    defer self.active = false;
     self.failure = null;
     self.binary.failure = null;
     if (output.busy) return error.InvalidState;

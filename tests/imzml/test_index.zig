@@ -5,6 +5,7 @@ const zmz = @import("zmz");
 const imzml = zmz.imzml;
 const mzml = zmz.mzml;
 const support = @import("support.zig");
+const CallingAllocator = @import("../mzml/support.zig").CallingAllocator;
 
 const Array = support.Array;
 const Pair = support.Pair;
@@ -335,6 +336,52 @@ test "[integration] - [imzML index]: returns a spectrum's metadata and notices e
     try document.writeStreamingAll(std.testing.io, " ");
     try std.testing.expectError(error.StaleSource, index.record(std.testing.allocator, at));
     try std.testing.expectEqual(imzml.Diagnostic.File.document, index.diagnostic().?.file);
+}
+
+test "[failure] - [imzML index]: an allocator cannot call back into the index it allocates for" {
+    var pair = try imagePair(std.testing.allocator);
+    defer pair.deinit();
+    var index = try buildIndex(std.testing.allocator, &pair, .{});
+    defer index.deinit();
+    const Hook = struct {
+        index: *imzml.IndexedReader,
+        other: mzml.DecodedArrays,
+        refused: usize = 0,
+        accepted: usize = 0,
+
+        fn call(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.index.read(0, &self.other)) |_| {
+                self.accepted += 1;
+            } else |err| if (err == error.InvalidState) {
+                self.refused += 1;
+            } else self.accepted += 1;
+            if (self.index.record(std.testing.allocator, 0)) |found| {
+                self.accepted += 1;
+                if (found) |value| {
+                    var copy = value;
+                    copy.deinit();
+                }
+            } else |err| if (err == error.InvalidState) {
+                self.refused += 1;
+            } else self.accepted += 1;
+        }
+    };
+    var hook: Hook = .{ .index = &index, .other = mzml.DecodedArrays.init(std.testing.allocator, .{}) };
+    defer hook.other.deinit();
+    var calling: CallingAllocator = .{ .child = std.testing.allocator, .context = &hook, .hook = Hook.call };
+    var decoded = mzml.DecodedArrays.init(calling.allocator(), .{});
+    defer decoded.deinit();
+    const at = index.find(.{ .x = 1, .y = 2 }).?;
+    try index.read(at, &decoded);
+    try std.testing.expectEqualSlices(f32, &SECOND, decoded.get(1).?.values.float32);
+    var record = (try index.record(calling.allocator(), at)).?;
+    defer record.deinit();
+    try std.testing.expectEqualStrings("Scan=3", record.value.id);
+    // Each call from the allocator is refused, and leaves the report alone.
+    try std.testing.expectEqual(@as(usize, 0), hook.accepted);
+    try std.testing.expect(hook.refused != 0);
+    try std.testing.expectEqual(null, index.diagnostic());
 }
 
 test "[failure] - [imzML index]: checks the binary file once before a pixel's arrays and once after" {

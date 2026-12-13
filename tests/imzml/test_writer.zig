@@ -479,6 +479,75 @@ test "[failure] - [imzML writing]: stops for good when an output fails" {
     try std.testing.expectError(error.FailedState, other.finish());
 }
 
+test "[failure] - [imzML writing]: a binary sink cannot call back into the writer that drains into it" {
+    const Reentrant = struct {
+        interface: std.Io.Writer,
+        out: *std.Io.Writer,
+        target: ?*imzml.Writer = null,
+        groups: []const mzml.cv.Group = &.{},
+        refused: usize = 0,
+        accepted: usize = 0,
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", w));
+            if (self.target) |target| {
+                const values = [_]Values{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } };
+                if (target.writeSpectrum(spectrum("inner"), self.groups, null, &values)) |_| {
+                    self.accepted += 1;
+                } else |err| if (err == error.InvalidState) {
+                    self.refused += 1;
+                } else return error.WriteFailed;
+                if (target.finish()) |_| {
+                    self.accepted += 1;
+                } else |err| if (err == error.InvalidState) {
+                    self.refused += 1;
+                } else return error.WriteFailed;
+            }
+            try self.out.writeAll(w.buffered());
+            w.end = 0;
+            var written: usize = 0;
+            for (data[0 .. data.len - 1]) |bytes| {
+                try self.out.writeAll(bytes);
+                written += bytes.len;
+            }
+            for (0..splat) |_| try self.out.writeAll(data[data.len - 1]);
+            return written + data[data.len - 1].len * splat;
+        }
+    };
+    const id: imzml.Uuid = .{ .bytes = .{ 0x52, 0x33, 0xf9, 0xe6, 0x09, 0xb9, 0x4a, 0x00, 0xab, 0x01, 0xaf, 0x5d, 0xf4, 0xbe, 0x38, 0x15 } };
+    var outputs: [2]Out = undefined;
+    var documents: [2][]u8 = undefined;
+    var refused: usize = 0;
+    for (&outputs, &documents, [_]bool{ false, true }) |*out, *document, reenter| {
+        const header = try out.init();
+        var buffer: [8]u8 = undefined;
+        var sink: Reentrant = .{ .interface = .{ .vtable = &.{ .drain = Reentrant.drain }, .buffer = &buffer }, .out = &out.binary.writer, .groups = header.groups };
+        var writer = try imzml.Writer.init(std.testing.allocator, &out.sink, &sink.interface, .{ .uuid = id });
+        defer writer.deinit();
+        if (reenter) sink.target = &writer;
+        try writer.writeHeader(header.*);
+        try writer.beginSpectra(2, "dp");
+        try writer.writeSpectrum(spectrum("Scan=1"), header.groups, .{ .x = 1, .y = 1 }, &.{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } });
+        try writer.writeSpectrum(spectrum("Scan=2"), header.groups, .{ .x = 2, .y = 1 }, &.{ .{ .float64 = &MZ }, .{ .float32 = &SECOND } });
+        try writer.finish();
+        sink.target = null;
+        try sink.interface.flush();
+        // Each call from the sink is refused without a report, and the pair is the one written
+        // without them.
+        try std.testing.expectEqual(@as(usize, 0), sink.accepted);
+        try std.testing.expectEqual(null, writer.diagnostic());
+        refused += sink.refused;
+        document.* = try out.document();
+    }
+    defer for (&outputs, documents) |*out, document| {
+        std.testing.allocator.free(document);
+        out.deinit();
+    };
+    try std.testing.expect(refused != 0);
+    try std.testing.expectEqualStrings(documents[0], documents[1]);
+    try std.testing.expectEqualSlices(u8, outputs[0].binary.written(), outputs[1].binary.written());
+}
+
 test "[integration] - [imzML writing]: copies a pair spectrum by spectrum with every array where the copy puts it" {
     const mz_b = [_]f64{ 150.75, 250.5 };
     const big = [_]i64{ 1, -2 };

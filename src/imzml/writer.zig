@@ -17,6 +17,8 @@
 //! call it refuses leaves both files and the writer as they were, and `diagnostic()` reports it
 //! until the next call. A failure of the mzML writer or of an output stops the writer: later
 //! calls return `FailedState`, `diagnostic()` keeps the failure, and the pair is not complete.
+//! A call made while another runs, from the binary file's writer or the allocator, returns
+//! `InvalidState` and changes nothing, `diagnostic()` included.
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
@@ -75,6 +77,8 @@ phase: enum { initial, header, spectra, done } = .initial,
 // The failure that stopped the writer, and the last call this writer refused itself.
 failure: ?Diagnostic = null,
 refusal: ?Diagnostic = null,
+/// Set while a public call runs, so that a call made from the caller's code it runs is refused.
+active: bool = false,
 
 const Hasher = union(enum) {
     md5: std.crypto.hash.Md5,
@@ -151,6 +155,8 @@ pub fn diagnostic(self: *const Writer) ?Diagnostic {
 /// the three terms reaching `fileContent` through a parameter group is `ConflictingParameter`,
 /// since the group cannot be changed from here.
 pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
+    try self.enter();
+    defer self.active = false;
     if (self.failure != null) return error.FailedState;
     self.refusal = null;
     errdefer |err| self.refuse(err, .write_header, null);
@@ -202,6 +208,8 @@ pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
 
 /// Opens the spectrum list. A null count is filled in by `finish`.
 pub fn beginSpectra(self: *Writer, count: ?usize, processing_ref: []const u8) Error!void {
+    try self.enter();
+    defer self.active = false;
     if (self.failure != null) return error.FailedState;
     self.refusal = null;
     errdefer |err| self.refuse(err, .write_header, null);
@@ -234,6 +242,8 @@ pub fn writeSpectrum(
     position: ?parameters.Position,
     values: []const arrays.Values,
 ) Error!void {
+    try self.enter();
+    defer self.active = false;
     if (self.failure != null) return error.FailedState;
     self.refusal = null;
     var failing_array: ?usize = null;
@@ -423,6 +433,8 @@ pub fn writeSpectrum(
 /// Closes the spectrum list and the document, and writes the binary file's checksum over its
 /// placeholder. The caller then flushes both sinks. Can succeed only once.
 pub fn finish(self: *Writer) Error!void {
+    try self.enter();
+    defer self.active = false;
     if (self.failure != null) return error.FailedState;
     self.refusal = null;
     errdefer |err| self.refuse(err, .finish, null);
@@ -432,6 +444,11 @@ pub fn finish(self: *Writer) Error!void {
     self.inner.patchMarked(self.hasher.finalText(&text)) catch |err| return try self.failDocument(err, .finish);
     self.inner.finish() catch |err| return try self.failDocument(err, .finish);
     self.phase = .done;
+}
+
+fn enter(self: *Writer) error{InvalidState}!void {
+    if (self.active) return error.InvalidState;
+    self.active = true;
 }
 
 fn append(self: *Writer, bytes: []const u8) std.Io.Writer.Error!void {

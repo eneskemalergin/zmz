@@ -84,6 +84,34 @@ pub const PeakAllocator = struct {
     }
 };
 
+/// An allocator that runs a hook before each allocation, as an allocator that calls back into
+/// the code it allocates for would. It never grows a block in place, so every growth allocates.
+pub const CallingAllocator = struct {
+    child: std.mem.Allocator,
+    context: *anyopaque,
+    hook: *const fn (context: *anyopaque) void,
+
+    pub fn allocator(self: *CallingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CallingAllocator = @ptrCast(@alignCast(context));
+        self.hook(self.context);
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CallingAllocator = @ptrCast(@alignCast(context));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
 // A fuzz corpus entry for a document read with sliceWeightedBytes: its length, then its bytes.
 pub fn corpusDocument(comptime document: []const u8) []const u8 {
     return comptime std.mem.toBytes(@as(u32, document.len)) ++ document;
