@@ -195,7 +195,7 @@ In `.continuous` mode the first m/z array is written once. Every later spectrum 
 
 A pair is copied by passing each spectrum the reader returns, with its decoded arrays, to `writeSpectrum`. Copied this way, with the source's storage mode and UUID passed in `Options`, the two example pairs come out with binary files equal to the originals byte for byte.
 
-A call this writer refuses itself (a slice whose type contradicts the array's terms, a count of slices that differs from the arrays, a term it would have to change inside a parameter group) writes nothing to either file, and the writer goes on. An error from the mzML writer underneath, such as one spectrum more than the count the list was opened with, or a failure of either output, stops it: later calls return `FailedState`.
+A call this writer refuses itself (a slice whose type contradicts the array's terms, a count of slices that differs from the arrays, a second m/z or intensity array in one spectrum, which the index could not read by pixel, a term it would have to change inside a parameter group) writes nothing to either file, and the writer goes on. An error from the mzML writer underneath, such as one spectrum more than the count the list was opened with, or a failure of either output, stops it: later calls return `FailedState`.
 
 ## Checking real files
 

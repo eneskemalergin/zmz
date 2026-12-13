@@ -404,6 +404,43 @@ test "[edge] - [imzML writing]: says every array it stores is external data, wha
     try std.testing.expectEqual(@as(usize, 0), count(document, "value=\"yes\""));
 }
 
+/// A spectrum with two arrays described by one group.
+fn twin(comptime id: []const u8, comptime group: []const u8) Node {
+    return comptime .{
+        .kind = .spectrum,
+        .attributes = &.{.{ .name = "id", .value = id }},
+        .children = &.{.{ .kind = .binary_data_array_list, .children = &.{ array(&.{refTo(group)}), array(&.{refTo(group)}) } }},
+    };
+}
+
+test "[failure] - [imzML writing]: refuses a second m/z or intensity array in a spectrum, in either mode" {
+    for ([_]imzml.Mode{ .processed, .continuous }) |mode| {
+        var out: Out = undefined;
+        const header = try out.init();
+        defer out.deinit();
+        var writer = try imzml.Writer.init(std.testing.allocator, &out.sink, &out.binary.writer, .{ .mode = mode });
+        defer writer.deinit();
+        try writer.writeHeader(header.*);
+        try writer.beginSpectra(null, "dp");
+        try writer.writeSpectrum(spectrum("first"), header.groups, null, &.{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } });
+        const written = out.binary.written().len;
+        // A pixel is read by one array of each role; the index refuses a spectrum with two.
+        try std.testing.expectError(error.RepeatedArray, writer.writeSpectrum(twin("mz", "mz"), header.groups, null, &.{ .{ .float64 = &MZ }, .{ .float64 = &MZ } }));
+        try std.testing.expectEqual(@as(usize, 1), writer.diagnostic().?.array_position.?);
+        try std.testing.expectError(error.RepeatedArray, writer.writeSpectrum(twin("intensity", "intensity"), header.groups, null, &.{ .{ .float32 = &FIRST }, .{ .float32 = &SECOND } }));
+        try std.testing.expectEqual(written, out.binary.written().len);
+        // Arrays of other roles may repeat.
+        const plain = comptime Node{ .kind = .spectrum, .attributes = &.{.{ .name = "id", .value = "plain" }}, .children = &.{.{ .kind = .binary_data_array_list, .children = &.{ array(&.{}), array(&.{}) } }} };
+        try writer.writeSpectrum(plain, header.groups, null, &.{ .{ .int32 = &.{ 1, 2 } }, .{ .int32 = &.{3} } });
+        try writer.finish();
+        const document = try out.document();
+        defer std.testing.allocator.free(document);
+        var index = try imzml.IndexedReader.build(std.testing.allocator, .{ .bytes = document }, .{ .bytes = out.binary.written() }, .{});
+        defer index.deinit();
+        try std.testing.expectEqual(@as(usize, 2), index.len());
+    }
+}
+
 test "[failure] - [imzML writing]: stops for good when an output fails" {
     var out: Out = undefined;
     const header = try out.init();

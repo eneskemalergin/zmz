@@ -217,8 +217,9 @@ pub fn beginSpectra(self: *Writer, count: ?usize, processing_ref: []const u8) Er
 /// each array's terms are judged. An array's type term must be absent, in which case it is
 /// added, or name the slice's type (`TypeMismatch`; the two narrow integer types of the imaging
 /// vocabulary are not written); its compression term must be absent or say none
-/// (`UnsupportedEncoding`). Each array is written little-endian and uncompressed where the file
-/// ends, and gets its offset, array length, and encoded length.
+/// (`UnsupportedEncoding`). A second array with the m/z or the intensity role is
+/// `RepeatedArray`, since a pixel is read by one of each. Each array is written little-endian and
+/// uncompressed where the file ends, and gets its offset, array length, and encoded length.
 ///
 /// The spectrum's `index` is set to its ordinal in this document and its `defaultArrayLength` to
 /// zero.
@@ -311,6 +312,8 @@ pub fn writeSpectrum(
     const stored = try arena.alloc(bool, values.len);
     if (list) |found| {
         const placed = try arena.dupe(model.Node, found.children);
+        // A pixel is read by one m/z and one intensity array: the index refuses a second.
+        var roles: [2]bool = .{ false, false };
         for (placed, values, stored, 0..) |*array, slice, *goes, index| {
             failing_array = index;
             goes.* = true;
@@ -318,6 +321,11 @@ pub fn writeSpectrum(
             const primitive: model.Primitive = std.meta.activeTag(slice);
             const declared = try External.declared(array.*, groups);
             if (declared.failure) |err| return @as(Error!void, err);
+            if (declared.role == .mz or declared.role == .intensity) {
+                const role = &roles[@intFromBool(declared.role == .intensity)];
+                if (role.*) return error.RepeatedArray;
+                role.* = true;
+            }
             if (declared.storage) |storage| {
                 if (storage.size() < 4 or storage.primitive() != primitive) return error.TypeMismatch;
             }
@@ -338,7 +346,6 @@ pub fn writeSpectrum(
                     place = first;
                     goes.* = false;
                 } else {
-                    if (share != null) return error.RepeatedArray;
                     share = .{ .index = index, .place = place };
                 }
             }
