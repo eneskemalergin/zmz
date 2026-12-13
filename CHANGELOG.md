@@ -29,6 +29,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 - **Breaking:**
   - `Diagnostic.Id` has `pair_mismatch` (ZMZ0032) and `checksum_mismatch` (ZMZ0033), shared by every format; an exhaustive `switch` over it needs new prongs.
   - `owned.Record.init` and `owned.Item.init` return `owned.RecordError` (`OutOfMemory`, `LimitExceeded`). They listed `MissingAttribute` too, which only a header copy can return; a `switch` over their errors with that prong must drop it. `owned.Error` is the header copy's set, as before.
+  - `mgf.Reader.Error`, and with it `mgf.IndexedReader.Error`, has `InvalidState`, for a call made while another runs (under Fixed); an exhaustive `switch` over either needs a new prong.
   - Input that 0.3.0 accepted and this version refuses, described under Fixed: decoding an array that carries the imzML external offset term (`UnsupportedEncoding`).
 
 ### Fixed
@@ -38,6 +39,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 - **Builder and repeated group IDs:** `Builder.prepareArrayFrom` and `Reencoding.prepareArray` find the group an annotated reference names as parameter expansion does: the group at the reference's `position` when its ID matches, otherwise the one group with that ID, a repeated ID being `DuplicateGroup`. They took the first group with the ID, which could be another group than the one the array's encoding was read from.
 - **Linear fixed point of values far apart:** `numpress.optimalLinearFixedPoint` and `linearFixedPointForAbsoluteError` return `ValueOutOfRange` for values whose distance from their extrapolation passes the largest `f64`, such as `1e308, 0, 1e308`, as `encodeLinear` does. They returned `InvalidValue`, which says a value is not a finite nonnegative number.
 - **MGF parts copied from files with different line endings:** `mgf.Writer.copy` writes an LF between a part that ends in a lone CR and a part that starts with LF. Written one after the other they read back as a single CR LF, so the blank first line of the second part was gone. A file copied part by part is unchanged, as before: within one file a CR that an LF follows is one line ending and no part ends between them.
+- **Calls back into the MGF reader, writer, and index:** an input reader, sink, or allocator that calls back into the MGF reader, writer, or index running it gets `InvalidState`, and the running call goes on unharmed, as with the mzML reader and writer. The reader's `next`, called from its input reader while `header` ran, stopped a Debug build and was undefined behavior in a release build; a writer's sink could write lines into the middle of another.
 - **MGF lookup in a file being rewritten:** `mgf.IndexedReader` checks a file source again after it reads a block's bytes, as the mzML lookup does. It checked only before the read, so a file rewritten during the read could return a block made of both versions without `StaleSource`.
 
 ## [0.3.0] - 2026-12-06

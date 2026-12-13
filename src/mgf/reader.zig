@@ -6,7 +6,9 @@
 //!
 //! A `BEGIN IONS` inside a block or an `END IONS` outside one is InvalidStructure; the input ending
 //! inside a block is TruncatedSource; input that starts with a UTF-16 or UTF-32 byte-order mark is
-//! UnsupportedEncoding. Each saves a `Diagnostic`, and the first error sticks.
+//! UnsupportedEncoding. Each saves a `Diagnostic`, and the first error sticks. A call made while
+//! another runs, from the input reader or the allocator, returns InvalidState and changes nothing,
+//! the diagnostic included.
 
 const std = @import("std");
 const Block = @import("block.zig");
@@ -27,7 +29,7 @@ pub const Limits = struct {
 
 pub const Options = struct { limits: Limits = .{} };
 
-pub const Error = error{ OutOfMemory, ReadFailed, LimitExceeded, InvalidStructure, TruncatedSource, UnsupportedEncoding, FailedState };
+pub const Error = error{ OutOfMemory, ReadFailed, LimitExceeded, InvalidStructure, TruncatedSource, UnsupportedEncoding, FailedState, InvalidState };
 
 const Part = struct {
     bytes: std.ArrayList(u8) = .empty,
@@ -74,6 +76,8 @@ offset: u64 = 0,
 pending: ?usize = null,
 pending_cr: bool = false,
 failure: ?Diagnostic = null,
+/// Set while `header` or `next` runs, so that a call made from the caller's code it runs is refused.
+active: bool = false,
 
 // The largest `line_bytes` accepted: 1 GiB.
 const MAX_LINE_BYTES = 1 << 30;
@@ -98,6 +102,8 @@ pub fn deinit(self: *Reader) void {
 
 /// The lines before the first block, read on the first call.
 pub fn header(self: *Reader) Error!*Block {
+    try self.enter();
+    defer self.active = false;
     if (self.stage == .start) try self.readHeader();
     if (self.stage == .failed) return error.FailedState;
     return &self.head.block;
@@ -105,6 +111,8 @@ pub fn header(self: *Reader) Error!*Block {
 
 /// The next block, valid until the next call or deinit; null at the end of the input.
 pub fn next(self: *Reader) Error!?*Block {
+    try self.enter();
+    defer self.active = false;
     if (self.stage == .start) try self.readHeader();
     switch (self.stage) {
         .failed => return error.FailedState,
@@ -119,6 +127,11 @@ pub fn next(self: *Reader) Error!?*Block {
     _ = self.tail.finish();
     self.stage = .done;
     return null;
+}
+
+fn enter(self: *Reader) error{InvalidState}!void {
+    if (self.active) return error.InvalidState;
+    self.active = true;
 }
 
 /// The lines after the last block; empty until next() has returned null.

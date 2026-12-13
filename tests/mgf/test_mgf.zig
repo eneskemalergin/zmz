@@ -613,6 +613,166 @@ test "[failure] - [MGF index]: checks the source once before reading and once be
     }
 }
 
+test "[failure] - [MGF reading]: an input reader cannot call back into the reader it feeds" {
+    const Reentrant = struct {
+        interface: std.Io.Reader,
+        rest: []const u8,
+        target: ?*mgf.Reader = null,
+        inside: bool = false,
+        refused: usize = 0,
+        accepted: usize = 0,
+
+        fn tally(self: *@This(), result: anytype) void {
+            if (result) |_| {
+                self.accepted += 1;
+            } else |err| if (err == error.InvalidState) {
+                self.refused += 1;
+            } else self.accepted += 1;
+        }
+
+        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+            if (self.target) |target| if (!self.inside) {
+                self.inside = true;
+                defer self.inside = false;
+                self.tally(target.next());
+                self.tally(target.header());
+            };
+            if (self.rest.len == 0) return error.EndOfStream;
+            const length = limit.minInt(@min(self.rest.len, 7));
+            try w.writeAll(self.rest[0..length]);
+            self.rest = self.rest[length..];
+            return length;
+        }
+    };
+    var buffer: [64]u8 = undefined;
+    var input: Reentrant = .{ .interface = .{ .vtable = &.{ .stream = Reentrant.stream }, .buffer = &buffer, .seek = 0, .end = 0 }, .rest = MATRIX };
+    var reader = try mgf.Reader.init(std.testing.allocator, &input.interface, .{});
+    defer reader.deinit();
+    input.target = &reader;
+    var expected_input = std.Io.Reader.fixed(MATRIX);
+    var expected = try mgf.Reader.init(std.testing.allocator, &expected_input, .{});
+    defer expected.deinit();
+    try expectSameBlock(try expected.header(), try reader.header());
+    while (try expected.next()) |block| try expectSameBlock(block, (try reader.next()).?);
+    try std.testing.expectEqual(null, try reader.next());
+    try expectSameBlock(expected.trailer(), reader.trailer());
+    // Each call from the input is refused, and leaves the report alone.
+    try std.testing.expectEqual(@as(usize, 0), input.accepted);
+    try std.testing.expect(input.refused != 0);
+    try std.testing.expectEqual(null, reader.diagnostic());
+}
+
+test "[failure] - [MGF writing]: a sink cannot call back into the writer that drains into it" {
+    const Reentrant = struct {
+        interface: std.Io.Writer,
+        out: *std.Io.Writer,
+        target: ?*mgf.Writer = null,
+        inside: bool = false,
+        refused: usize = 0,
+        accepted: usize = 0,
+
+        fn tally(self: *@This(), result: anytype) void {
+            if (result) |_| {
+                self.accepted += 1;
+            } else |err| if (err == error.InvalidState) {
+                self.refused += 1;
+            } else self.accepted += 1;
+        }
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", w));
+            if (self.target) |target| if (!self.inside) {
+                self.inside = true;
+                defer self.inside = false;
+                self.tally(target.param("X", "y"));
+                self.tally(target.peaks(&.{1}, &.{2}, null));
+                self.tally(target.end());
+                self.tally(target.begin());
+                self.tally(target.finish());
+            };
+            try self.out.writeAll(w.buffered());
+            w.end = 0;
+            var written: usize = 0;
+            for (data[0 .. data.len - 1]) |bytes| {
+                try self.out.writeAll(bytes);
+                written += bytes.len;
+            }
+            for (0..splat) |_| try self.out.writeAll(data[data.len - 1]);
+            return written + data[data.len - 1].len * splat;
+        }
+    };
+    var outputs: [2]std.Io.Writer.Allocating = .{ .init(std.testing.allocator), .init(std.testing.allocator) };
+    defer for (&outputs) |*output| output.deinit();
+    var refused: usize = 0;
+    for (&outputs, [_]bool{ false, true }) |*output, reenter| {
+        var buffer: [8]u8 = undefined;
+        var sink: Reentrant = .{ .interface = .{ .vtable = &.{ .drain = Reentrant.drain }, .buffer = &buffer }, .out = &output.writer };
+        var writer = mgf.Writer.init(&sink.interface);
+        if (reenter) sink.target = &writer;
+        try writer.param("COM", "made by a test");
+        try writer.begin();
+        try writer.param("TITLE", "one");
+        try writer.precursor(.{ .mz = 445.12 });
+        try writer.charges(&.{2});
+        try writer.retentionTime(12.5);
+        try writer.scans(&.{.{ .start = 3, .end = 5 }});
+        try writer.peaks(&.{ 100.5, 200.25 }, &.{ 1, 2 }, null);
+        try writer.end();
+        var input = std.Io.Reader.fixed(MATRIX);
+        var reader = try mgf.Reader.init(std.testing.allocator, &input, .{});
+        defer reader.deinit();
+        while (try reader.next()) |block| try writer.copy(block);
+        try writer.finish();
+        // Each call from the sink is refused, and leaves the report alone.
+        try std.testing.expectEqual(@as(usize, 0), sink.accepted);
+        try std.testing.expectEqual(null, writer.diagnostic());
+        refused += sink.refused;
+    }
+    try std.testing.expect(refused != 0);
+    try std.testing.expectEqualStrings(outputs[0].written(), outputs[1].written());
+}
+
+test "[failure] - [MGF index]: an allocator cannot call back into the index it allocates for" {
+    var index = try mgf.IndexedReader.build(std.testing.allocator, .{ .bytes = MATRIX }, .{});
+    defer index.deinit();
+    const Hook = struct {
+        index: *mgf.IndexedReader,
+        refused: usize = 0,
+        accepted: usize = 0,
+
+        fn tally(self: *@This(), result: mgf.IndexedReader.Error!?mgf.IndexedReader.OwnedBlock) void {
+            if (result) |found| {
+                self.accepted += 1;
+                if (found) |block| {
+                    var copy = block;
+                    copy.deinit();
+                }
+            } else |err| if (err == error.InvalidState) {
+                self.refused += 1;
+            } else self.accepted += 1;
+        }
+
+        fn call(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.tally(self.index.at(std.testing.allocator, 0));
+            self.tally(self.index.byTitle(std.testing.allocator, "Spectrum 1"));
+        }
+    };
+    var hook: Hook = .{ .index = &index };
+    var calling: support.CallingAllocator = .{ .child = std.testing.allocator, .context = &hook, .hook = Hook.call };
+    var by_title = (try index.byTitle(calling.allocator(), "Spectrum 2")).?;
+    defer by_title.deinit();
+    var by_position = (try index.at(calling.allocator(), 1)).?;
+    defer by_position.deinit();
+    try std.testing.expectEqualStrings("Spectrum 2", by_title.block.title().?);
+    try std.testing.expectEqualStrings(by_title.block.bytes, by_position.block.bytes);
+    // Each call from the allocator is refused, and leaves the report alone.
+    try std.testing.expectEqual(@as(usize, 0), hook.accepted);
+    try std.testing.expect(hook.refused != 0);
+    try std.testing.expectEqual(null, index.diagnostic());
+}
+
 test "[unit] - [MGF diagnostics]: formats the shared ID, line, and detail" {
     const report: mgf.Diagnostic = .{ .id = .invalid_value, .code = error.InvalidValue, .operation = .interpret, .line = 12, .offset = 340, .detail = .{ .field = .charge } };
     var buffer: [160]u8 = undefined;

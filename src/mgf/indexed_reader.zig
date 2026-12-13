@@ -1,7 +1,9 @@
 //! Finds MGF blocks by position or title without reading the file again. `build` reads the source
 //! once with `Reader`, keeping each block's byte span and first line number, and its title in the
 //! shared compact ID index; a title seen again is kept in a list of repeated titles, so every block
-//! stays reachable by position and a lookup of a repeated title is AmbiguousId.
+//! stays reachable by position and a lookup of a repeated title is AmbiguousId. A lookup made
+//! while another runs, from the caller's allocator, returns InvalidState and changes nothing, the
+//! report included.
 
 const std = @import("std");
 const seekable = @import("../input.zig");
@@ -54,6 +56,8 @@ repeated: std.StringHashMapUnmanaged(void) = .empty,
 repeated_bytes: std.heap.ArenaAllocator,
 remaining: usize,
 failure: ?Diagnostic = null,
+/// Set while a lookup runs, so that one made from the allocator it calls is refused.
+active: bool = false,
 
 pub fn build(allocator: std.mem.Allocator, source: Source, options: Options) Error!IndexedReader {
     var report: ?Diagnostic = null;
@@ -128,6 +132,8 @@ pub fn diagnostic(self: *const IndexedReader) ?Diagnostic {
 
 /// The block at `position`, or null past the end. Each lookup's failure replaces the report.
 pub fn at(self: *IndexedReader, allocator: std.mem.Allocator, position: usize) Error!?OwnedBlock {
+    try self.enter();
+    defer self.active = false;
     self.failure = null;
     if (position >= self.entries.items.len) return null;
     return self.load(allocator, self.entries.items[position]) catch |err| self.fail(err, .none);
@@ -135,10 +141,17 @@ pub fn at(self: *IndexedReader, allocator: std.mem.Allocator, position: usize) E
 
 /// The block whose TITLE is `title`, or null when no block has it; AmbiguousId when several do.
 pub fn byTitle(self: *IndexedReader, allocator: std.mem.Allocator, title: []const u8) Error!?OwnedBlock {
+    try self.enter();
+    defer self.active = false;
     self.failure = null;
     if (self.repeated.contains(title)) return self.fail(error.AmbiguousId, .none);
     const found = self.titles.find(title) orelse return null;
     return self.load(allocator, self.entries.items[self.title_blocks.items[found]]) catch |err| self.fail(err, .none);
+}
+
+fn enter(self: *IndexedReader) error{InvalidState}!void {
+    if (self.active) return error.InvalidState;
+    self.active = true;
 }
 
 fn add(self: *IndexedReader, block: *const Block) Error!void {
