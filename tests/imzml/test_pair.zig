@@ -575,6 +575,34 @@ test "[failure] - [imzML reading]: refuses a call from a selection callback and 
     try std.testing.expectEqual(null, opened.reader.diagnostic());
 }
 
+test "[failure] - [imzML reading]: leaves the output empty after a failed read, whatever it held" {
+    var good = try processedPair(std.testing.allocator);
+    defer good.deinit();
+    var other = try Pair.init(std.testing.allocator, .{ .uuid_text = "00000000-0000-4000-8000-000000000001" });
+    defer other.deinit();
+    try other.spectrum(.{ .x = 1, .y = 1 }, &.{.of(f32, &INTENSITY_A, support.INTENSITY)});
+    try other.finish();
+    var reading: support.Opened = undefined;
+    try reading.init(std.testing.allocator, &good, .{});
+    defer reading.reader.deinit();
+    var failing: support.Opened = undefined;
+    try failing.init(std.testing.allocator, &other, .{});
+    defer failing.reader.deinit();
+    var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
+    defer decoded.deinit();
+
+    _ = (try reading.reader.next(&decoded)).?;
+    try std.testing.expectEqual(@as(usize, 2), decoded.len());
+    // The failing reader's first call fails on its header: nothing of the other read is left.
+    try std.testing.expectError(error.PairMismatch, failing.reader.next(&decoded));
+    try std.testing.expectEqual(@as(usize, 0), decoded.len());
+    _ = (try reading.reader.next(&decoded)).?;
+    try std.testing.expectEqual(@as(usize, 2), decoded.len());
+    // And so does every later call, which only reports the failure.
+    try std.testing.expectError(error.FailedState, failing.reader.next(&decoded));
+    try std.testing.expectEqual(@as(usize, 0), decoded.len());
+}
+
 test "[unit] - [imzML binary file]: reads one array by its place and verifies each kind of checksum" {
     const bytes = support.UUID.bytes ++ "abc".*;
     var ibd = try imzml.Ibd.open(.{ .bytes = &bytes });

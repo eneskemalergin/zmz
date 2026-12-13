@@ -103,8 +103,9 @@ pub fn ibd(self: *Reader) ?*Ibd {
 
 /// Returns the next spectrum or chromatogram with its selected arrays decoded into `output`, or
 /// null after the last one. A null `output` reads metadata only: no array is read from the
-/// binary file, which the header read has opened. `output` holds the record's arrays in document order, each with its position among
-/// them, and lasts until it is reused; the end and a failure leave it empty.
+/// binary file, which the header read has opened. `output` holds the record's arrays in document
+/// order, each with its position among them, and lasts until it is reused; the end and a failure
+/// leave it empty.
 pub fn next(self: *Reader, output: ?*DecodedArrays) Error!?model.Record {
     while (try self.nextItem(output)) |item| {
         if (item == .record) return item.record;
@@ -117,12 +118,13 @@ pub fn next(self: *Reader, output: ?*DecodedArrays) Error!?model.Record {
 pub fn nextItem(self: *Reader, output: ?*DecodedArrays) Error!?model.Item {
     try self.enter();
     defer self.active = false;
-    if (self.failure != null) return error.FailedState;
-    const header = try self.openHeader();
+    // Emptied first, so that no failure below leaves another read's arrays in it.
     if (output) |arrays| {
         if (arrays.busy) return error.InvalidState;
         arrays.reset();
     }
+    if (self.failure != null) return error.FailedState;
+    const header = try self.openHeader();
     const item = self.inner.nextItem() catch |err| return self.failDocument(err, .read_record);
     const record = switch (item orelse return null) {
         .record => |record| record,
