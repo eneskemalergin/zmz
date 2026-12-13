@@ -120,7 +120,8 @@ pub fn entryCount(self: *const IndexedReader) usize {
     return self.entries.items.len;
 }
 
-/// The first failure, if any.
+/// The last lookup's failure, if any. Each lookup clears it first, and a failure does not stop
+/// later lookups.
 pub fn diagnostic(self: *const IndexedReader) ?Diagnostic {
     return self.failure;
 }

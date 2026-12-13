@@ -543,6 +543,10 @@ test "[failure] - [MGF index]: holds exactly as many blocks as records allows, a
     defer index.deinit();
     try std.testing.expectError(error.AmbiguousId, index.byTitle(std.testing.allocator, "Spectrum 1"));
     try std.testing.expectEqual(mgf.Diagnostic.Id.ambiguous_id, index.diagnostic().?.id);
+    // The failure does not stop the index, and the next lookup clears its report.
+    var first = (try index.at(std.testing.allocator, 0)).?;
+    first.deinit();
+    try std.testing.expect(index.diagnostic() == null);
 
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
