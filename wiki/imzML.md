@@ -187,7 +187,7 @@ The writer takes the nodes you give it, as [Writing](Writing) describes them, an
 - In `fileContent`, the UUID, the storage mode, and the checksum replace any the header carries. The UUID is the one you pass or a random one, and the checksum is SHA-1 or MD5.
 - `cvList` gains an entry for the imaging vocabulary when it has none.
 - Each spectrum gets its `index` in this document and `defaultArrayLength="0"`; a position you pass replaces the one on its first scan, or adds a scan list with one scan to a spectrum that has no scan list.
-- Each array gets its offset, array length, and encoded length, `encodedLength="0"`, no `arrayLength`, and an empty `binary`. Its type, compression, and external data terms are added when missing and left alone when they are already in effect through a parameter group.
+- Each array gets its offset, array length, and encoded length, `encodedLength="0"`, no `arrayLength`, and an empty `binary`. Its type and compression terms are added when missing and left alone when they are already in effect through a parameter group. Its external data term says true: one that says so is left where it is, one that says anything else is replaced on the array, and a parameter group that says otherwise refuses the spectrum, since the writer cannot change a group.
 
 Arrays go into the binary file one after another, little-endian and uncompressed, in the type of the slice you pass. The checksum belongs near the top of the document and is known only at the end, so the document is written to a file and `finish` writes the digest over a placeholder.
 

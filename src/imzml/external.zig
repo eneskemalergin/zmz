@@ -91,8 +91,8 @@ pub const Declared = struct {
     offset: ?cv.Param = null,
     count: ?cv.Param = null,
     encoded_length: ?cv.Param = null,
-    /// Whether `Terms.EXTERNAL_DATA` is present, whatever its value.
-    external_data: bool = false,
+    /// The first `Terms.EXTERNAL_DATA` in effect, as written.
+    external_data: ?cv.Param = null,
     storage: ?Storage = null,
     compression: ?Compression = null,
     role: model.ArrayRole = .other,
@@ -117,7 +117,7 @@ pub fn declared(array: model.Node, groups: []const cv.Group) Error!Declared {
             if (@field(result, term[1]) != null) return error.RepeatedParameter;
             @field(result, term[1]) = entry.cv;
         };
-        if (accession.eql(Terms.EXTERNAL_DATA)) result.external_data = true;
+        if (accession.eql(Terms.EXTERNAL_DATA) and result.external_data == null) result.external_data = entry.cv;
         inline for (.{ model.Terms.MZ_ARRAY, model.Terms.INTENSITY_ARRAY, model.Terms.TIME_ARRAY }, 0..) |term, i| {
             if (accession.eql(term)) roles[i] = true;
         }

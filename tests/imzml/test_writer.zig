@@ -371,6 +371,39 @@ test "[failure] - [imzML writing]: refuses what would not read back, writes noth
     try index.ibd().verify(std.testing.allocator, .sha1, (try imzml.checksums(index.header())).sha1.?);
 }
 
+test "[edge] - [imzML writing]: says every array it stores is external data, whatever the source said" {
+    var out: Out = undefined;
+    const header = try out.init();
+    defer out.deinit();
+    var writer = try imzml.Writer.init(std.testing.allocator, &out.sink, &out.binary.writer, .{});
+    defer writer.deinit();
+    try writer.writeHeader(header.*);
+    try writer.beginSpectra(null, "dp");
+    const float64: Entry = .{ .cv = .{ .cv_ref = "MS", .accession = .{ .raw = "MS:1000523" }, .name = "64-bit float" } };
+    const none: Entry = .{ .cv = .{ .cv_ref = "MS", .accession = .{ .raw = "MS:1000576" }, .name = "no compression" } };
+    // The array's own term says the opposite of where the writer puts the values, or says nothing
+    // a reader can parse: both are replaced.
+    inline for (.{ "false", "yes" }, .{ "a", "b" }) |value, id| {
+        const node = comptime lone(id, &.{ float64, none, .{ .cv = .{ .cv_ref = "IMS", .accession = imzml.Terms.EXTERNAL_DATA, .name = "external data", .value = value } } });
+        try writer.writeSpectrum(node, header.groups, null, &.{.{ .float64 = &MZ }});
+    }
+    // A false through a group cannot be changed from here: the spectrum is refused, and nothing
+    // is written.
+    const groups = [_]mzml.cv.Group{.{ .id = "local", .entries = &.{.{ .cv = .{ .accession = imzml.Terms.EXTERNAL_DATA, .value = "false" } }} }};
+    const before = out.binary.written().len;
+    try std.testing.expectError(error.ConflictingParameter, writer.writeSpectrum(comptime lone("c", &.{ float64, none, refTo("local") }), &groups, null, &.{.{ .float64 = &MZ }}));
+    try std.testing.expectEqual(@as(usize, 0), writer.diagnostic().?.array_position.?);
+    try std.testing.expectEqual(before, out.binary.written().len);
+    try writer.finish();
+
+    const document = try out.document();
+    defer std.testing.allocator.free(document);
+    // Two in the header's groups, and one for each array written.
+    try std.testing.expectEqual(@as(usize, 4), count(document, "accession=\"IMS:1000101\" name=\"external data\" value=\"true\""));
+    try std.testing.expectEqual(@as(usize, 0), count(document, "value=\"false\""));
+    try std.testing.expectEqual(@as(usize, 0), count(document, "value=\"yes\""));
+}
+
 test "[failure] - [imzML writing]: stops for good when an output fails" {
     var out: Out = undefined;
     const header = try out.init();

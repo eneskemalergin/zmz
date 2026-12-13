@@ -360,7 +360,10 @@ pub fn writeSpectrum(
                 added[count] = .{ .cv = .{ .cv_ref = "MS", .accession = .{ .raw = none.accession }, .name = none.name } };
                 count += 1;
             }
-            if (!declared.external_data) {
+            // External data that says true is kept wherever it is; any other value is replaced on
+            // the array, or refused when it comes through a group.
+            const stated = if (declared.external_data) |param| cv.parseBoolean(param.value) catch false else false;
+            if (!stated) {
                 added[count] = term(Terms.EXTERNAL_DATA, "external data", "true");
                 count += 1;
             }
@@ -370,9 +373,8 @@ pub fn writeSpectrum(
                 term(Terms.EXTERNAL_ENCODED_LENGTH, "external encoded length", texts[2]),
             };
             count += 3;
-            var result = try replaceParams(arena, array.*, groups, &.{
-                Terms.EXTERNAL_OFFSET, Terms.EXTERNAL_ARRAY_LENGTH, Terms.EXTERNAL_ENCODED_LENGTH,
-            }, added[0..count]);
+            const replaced = [_]cv.Accession{ Terms.EXTERNAL_OFFSET, Terms.EXTERNAL_ARRAY_LENGTH, Terms.EXTERNAL_ENCODED_LENGTH, Terms.EXTERNAL_DATA };
+            var result = try replaceParams(arena, array.*, groups, replaced[0..if (stated) 3 else 4], added[0..count]);
             result.attributes = try withAttribute(arena, result.attributes, "encodedLength", "0", "arrayLength");
             // One empty binary element, whatever text the node carried.
             const kept = try arena.alloc(model.Node, result.children.len + 1);
