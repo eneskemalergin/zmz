@@ -40,7 +40,9 @@ operation: Operation,
 file: File,
 /// The record being read, counted from zero within its kind.
 record: ?RecordPosition = null,
-/// The array's position among the record's arrays.
+/// The array's position among the record's arrays, in document order. A read through
+/// `IndexedReader.read` or `readArray` gives 0 for the m/z array and 1 for the intensity array,
+/// as `read` returns them.
 array_position: ?usize = null,
 detail: Detail = .none,
 

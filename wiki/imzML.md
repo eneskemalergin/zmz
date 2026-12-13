@@ -89,7 +89,7 @@ The definition does not say what to do when the files disagree. zmz refuses what
 - `Options.uuid = .ignore` skips the UUID comparison, for a pair you know belongs together.
 - An array with both an external offset and Base64 text has two sources of values, and nothing says which is right.
 - An array of no values is not read, wherever it says it lies.
-- The count of values is the external array length. For an uncompressed array the external encoded length is kept as written and decides nothing; for a zlib array it is the number of bytes to read.
+- The count of values is the external array length. For an uncompressed array the external encoded length decides nothing, but it is still read as a number, like the offset and the array length: text that is not a whole number is `InvalidValue`, and one below zero or past 64 bits `Overflow`. For a zlib array it is the number of bytes to read.
 - A missing type or compression term, a type zmz cannot read, or two terms that disagree are the errors they are for mzML arrays ([Binary arrays](Binary-arrays)).
 
 After a failure `reader.diagnostic()` holds an `imzml.Diagnostic`: which file the failure is in, the record and array, and the place, limit, or UUIDs involved. A failure in the document carries the mzML report whole ([Errors and diagnostics](Errors-and-diagnostics)).
