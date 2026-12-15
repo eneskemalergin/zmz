@@ -53,7 +53,7 @@ The wiki covers each part: [reading](https://github.com/eneskemalergin/zmz/wiki/
 zmz needs Zig 0.16.0 and nothing else; zlib and Zstandard come from [zipir](https://github.com/eneskemalergin/zipir), fetched by hash.
 
 ```sh
-zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.3.0
+zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.4.0
 ```
 
 Then import the module in `build.zig`:

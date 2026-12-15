@@ -50,7 +50,7 @@ zmz follows [Semantic Versioning](https://semver.org/). Before 1.0, any version 
 What stays stable across versions:
 
 - **Diagnostic IDs.** `ZMZ0011` means the same thing in every version, and retired IDs are never reused.
-- **Decoded values.** The same file decodes to the same numbers, bit for bit, whatever platform or CPU path, and whatever version, except where a changelog entry says a version refuses input an earlier one decoded (0.1.1: a zlib stream declaring more than 30 distance codes; 0.2.0: a record whose decoded arrays come within a few bytes of `record_array_bytes`, now counted in whole words).
+- **Decoded values.** The same file decodes to the same numbers, bit for bit, whatever platform or CPU path, and whatever version, except where a changelog entry says a version refuses input an earlier one decoded (0.1.1: a zlib stream declaring more than 30 distance codes; 0.2.0: a record whose decoded arrays come within a few bytes of `record_array_bytes`, now counted in whole words; 0.4.0: an array that carries the imzML external offset, whose values are in another file).
 - **Output within a version.** For the same input and calls, the writer produces the same bytes. zlib- and Zstandard-compressed bytes may change between zipir versions; they always decode to the same values.
 
 ## Vocabulary versions

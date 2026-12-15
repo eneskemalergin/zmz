@@ -4,7 +4,9 @@
 
 All notable changes to zmz are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Each version starts with a short release summary, followed by user-visible changes grouped by area. Until 1.0, any version may change the API, and every breaking change is listed under its version.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-15
+
+A feature release: imzML, the mass spectrometry imaging format, read and written in a new `zmz.imzml` namespace, with lookup by pixel and a checker for real pairs; the bundled PSI-MS tables at 4.2.24; and fixes across mzML and MGF reading and writing, among them calls back from caller code, which the MGF reader, writer, and index now refuse. The changes listed under Breaking can stop code from compiling or refuse input that 0.3.0 accepted; each says what changed.
 
 ### Added
 
@@ -206,7 +208,8 @@ The first release of zmz, a Zig library for mass-spectrometry data, starting wit
   - Zig 0.16.0 with no libc dependency, tested on x86_64 and aarch64 Linux and on aarch64 macOS. Big-endian targets are refused at build time.
   - `zmz.version` reports the package version that `build.zig.zon` declares.
 
-[Unreleased]: https://github.com/eneskemalergin/zmz/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/eneskemalergin/zmz/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.4.0
 [0.3.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.3.0
 [0.2.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.2.0
 [0.1.1]: https://github.com/eneskemalergin/zmz/releases/tag/v0.1.1
