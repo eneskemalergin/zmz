@@ -31,6 +31,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
   - `owned.Record.init` and `owned.Item.init` return `owned.RecordError` (`OutOfMemory`, `LimitExceeded`). They listed `MissingAttribute` too, which only a header copy can return; a `switch` over their errors with that prong must drop it. `owned.Error` is the header copy's set, as before.
   - `mgf.Reader.Error`, and with it `mgf.IndexedReader.Error`, has `InvalidState`, for a call made while another runs (under Fixed); an exhaustive `switch` over either needs a new prong.
   - Input that 0.3.0 accepted and this version refuses, described under Fixed: decoding an array that carries the imzML external offset term (`UnsupportedEncoding`).
+- **Dependencies and data:** the bundled PSI-MS tables are 4.2.24 (were 4.2.18), which `cv.Resolver.BUNDLED` reports: 17 terms more, with the release history through 4.2.24. The Unit Ontology tables are unchanged.
 
 ### Fixed
 
