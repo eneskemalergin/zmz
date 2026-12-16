@@ -479,6 +479,20 @@ test "[failure] - [imzML writing]: stops for good when an output fails" {
     try std.testing.expectError(error.FailedState, other.finish());
 }
 
+test "[failure] - [imzML writing]: refuses a document file that already holds bytes, writing to neither file" {
+    var out: Out = undefined;
+    const header = try out.init();
+    defer out.deinit();
+    try out.file.writeStreamingAll(io, "earlier");
+    var writer = try imzml.Writer.init(std.testing.allocator, &out.sink, &out.binary.writer, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidOptions, writer.writeHeader(header.*));
+    const document = try out.document();
+    defer std.testing.allocator.free(document);
+    try std.testing.expectEqualStrings("earlier", document);
+    try std.testing.expectEqual(@as(usize, 0), out.binary.written().len);
+}
+
 test "[failure] - [imzML writing]: a binary sink cannot call back into the writer that drains into it" {
     const Reentrant = struct {
         interface: std.Io.Writer,

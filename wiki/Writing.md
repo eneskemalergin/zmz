@@ -26,7 +26,7 @@ stateDiagram-v2
 
 - **`Writer.init(allocator, sink, limits)`** writes plain mzML to any `std.Io.Writer`: a file, a socket, a buffer, a pipe.
 - **`Writer.initIndexed(allocator, sink, limits, index_options)`** writes indexedmzML: it remembers each record's ID and offset, appends the index, and computes the SHA-1 checksum while writing.
-- **`Writer.initFile(allocator, &file_writer, limits, index_options)`** writes to a positional file writer at offset zero, and can go back and patch what it did not know up front. Pass `null` index options for plain mzML.
+- **`Writer.initFile(allocator, &file_writer, limits, index_options)`** writes to a positional file writer at offset zero of an empty file, and can go back and patch what it did not know up front. `writeHeader` refuses a file that already holds bytes (`InvalidOptions`), which would stay behind the new document's end. Pass `null` index options for plain mzML.
 
 A forward-only sink cannot take anything back, so with `init` and `initIndexed` each list needs its exact record count when it opens, and a wrong count is `CountMismatch`. With `initFile`, the count may be `null`: the writer leaves a fixed-width placeholder and fills it in at `endList`. That is what makes one-pass filtering possible.
 

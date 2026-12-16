@@ -152,9 +152,10 @@ pub fn initIndexed(
     return .{ .engine = engine, .allocator = allocator, .limits = limits, .index = state };
 }
 
-/// Writes to a positional file writer at offset zero on an empty file; nothing else may write
-/// through it until finish. List counts may be null. Null `index_options` selects plain mzML;
-/// indexed output needs a readable file, whose prefix finish rereads for the checksum.
+/// Writes to a positional file writer at offset zero on an empty file; `writeHeader` returns
+/// `InvalidOptions` for a file that holds bytes. Nothing else may write through it until finish.
+/// List counts may be null. Null `index_options` selects plain mzML; indexed output needs a
+/// readable file, whose prefix finish rereads for the checksum.
 pub fn initFile(
     allocator: std.mem.Allocator,
     sink: *std.Io.File.Writer,
@@ -209,6 +210,14 @@ pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
         return error.InvalidNamespace;
     try self.checkNode(header.document);
     try self.checkNode(header.run);
+    // Bytes the file already holds would stay past the document's end.
+    if (self.file_sink) |sink| {
+        const length = sink.file.length(sink.io) catch |err| return switch (err) {
+            error.Streaming => try self.ioFailure(error.InvalidOptions),
+            else => |other| try self.ioFailure(other),
+        };
+        if (length != 0) return try self.ioFailure(error.InvalidOptions);
+    }
     try self.engine.startDocument();
     if (self.index) |state| {
         state.historical = std.mem.eql(u8, header.namespace_uri, xml.NAMESPACE_1_0);

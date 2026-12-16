@@ -1479,6 +1479,27 @@ test "[failure] - [mzML file writer]: unknown counts need a file and do not bypa
     try std.testing.expectError(error.InvalidOptions, mzml.Writer.initFile(std.testing.allocator, &streaming, .{}, null));
 }
 
+test "[failure] - [mzML writer]: refuses a file that already holds bytes and leaves them alone" {
+    var input = std.Io.Reader.fixed(support.DOCUMENT);
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const file = try dir.dir.createFile(std.testing.io, "out.mzML", .{ .read = true });
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, "earlier");
+    var buffer: [4096]u8 = undefined;
+    var sink = file.writer(std.testing.io, &buffer);
+    var writer = try mzml.Writer.initFile(std.testing.allocator, &sink, .{}, null);
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidOptions, writer.writeHeader((try reader.readHeader()).*));
+    try std.testing.expectEqual(.output, writer.diagnostic().?.stage);
+    try sink.interface.flush();
+    var kept: [16]u8 = undefined;
+    const length = try file.readPositionalAll(std.testing.io, &kept, 0);
+    try std.testing.expectEqualStrings("earlier", kept[0..length]);
+}
+
 test "[failure] - [mzML writer]: refuses a node limit of zero and index limits past 32 bits" {
     var discard: std.Io.Writer.Discarding = .init(&.{});
     try std.testing.expectError(error.InvalidOptions, mzml.Writer.init(std.testing.allocator, &discard.writer, .{ .nodes = 0 }));
@@ -1519,6 +1540,10 @@ test "[failure] - [mzML file writer]: flush, count patch, and checksum read fail
             }
             return file.readPositional(std.testing.io, &.{slices[0][0..@min(slices[0].len, 17)]}, offset);
         }
+
+        fn fileLength(_: ?*anyopaque, file: std.Io.File) std.Io.File.LengthError!u64 {
+            return file.length(std.testing.io);
+        }
     };
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
@@ -1529,6 +1554,7 @@ test "[failure] - [mzML file writer]: flush, count patch, and checksum read fail
         var vtable = std.Io.failing.vtable.*;
         vtable.fileWritePositional = Sink.write;
         vtable.fileReadPositional = Sink.read;
+        vtable.fileLength = Sink.fileLength;
         const io: std.Io = .{ .userdata = &injected, .vtable = &vtable };
         // A buffer smaller than a record, so the count has left it before endList patches it.
         var buffer: [64]u8 = undefined;
