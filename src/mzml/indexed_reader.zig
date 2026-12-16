@@ -744,9 +744,7 @@ fn lookup(self: *IndexedReader, allocator: std.mem.Allocator, target: Target, ou
         .id => |id| self.idPosition(id),
         .ordinal => |ordinal| self.ordinalPosition(ordinal.kind, ordinal.ordinal),
     } orelse return null;
-    var entry = self.spanAt(position);
-    entry.id = self.ids[kindIndex(entry.kind)].get(entry.ordinal);
-    const record = try self.readEntry(allocator, entry, output);
+    const record = try self.readEntry(allocator, position, output);
     if (output) |decoded| decoded.complete();
     return record;
 }
@@ -768,14 +766,21 @@ fn ordinalPosition(self: *IndexedReader, kind: model.Kind, ordinal: usize) Error
     return ordinal + if (kind == .spectrum) @as(usize, 0) else self.counts[0];
 }
 
-fn readEntry(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry, output: ?*DecodedArrays) Error!owned.Record {
+fn readEntry(self: *IndexedReader, allocator: std.mem.Allocator, position: usize, output: ?*DecodedArrays) Error!owned.Record {
+    var entry = self.spanAt(position);
+    entry.id = self.ids[kindIndex(entry.kind)].get(entry.ordinal);
     errdefer |err| {
         self.capture(err, .index, .none);
         self.failure.?.record = Diagnostic.RecordPosition.of(entry.kind, entry.ordinal);
     }
     const context = self.contexts[kindIndex(entry.kind)].?;
-    const length = std.math.cast(usize, entry.end - entry.start) orelse return error.LimitExceeded;
-    if (length > self.options.record_span_bytes) return try self.limitError(.record_span_bytes, self.options.record_span_bytes, length);
+    // An embedded index gives no end for the last record it lists: that span runs to the index,
+    // over whatever follows the record. It is read up to the limit; any other is refused unread.
+    const span = entry.end - entry.start;
+    const maximum = self.options.record_span_bytes;
+    const open_end = self.options.policy == .open_embedded and position + 1 == self.entry_list.items.len;
+    if (span > maximum and !open_end) return try self.limitError(.record_span_bytes, maximum, std.math.cast(usize, span));
+    const length: usize = @intCast(@min(span, maximum));
     const prefix_end = std.math.add(usize, context.prefix.len, length) catch return error.LimitExceeded;
     const total = std.math.add(usize, prefix_end, context.suffix.len) catch return error.LimitExceeded;
     const buffer = try self.fragmentBuffer(total);
@@ -789,6 +794,7 @@ fn readEntry(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry, o
         context.suffix,
         buffer,
     );
+    input.cut = length < span;
     if (self.lookup_reader == null) {
         var empty_input = std.Io.Reader.fixed(&.{});
         self.lookup_reader = try Engine.init(self.allocator, &empty_input, self.options.reader);
@@ -834,6 +840,8 @@ const FragmentInput = struct {
     offset: u64,
     remaining: usize,
     suffix: []const u8,
+    // `record_span_bytes` ends the span early: the source goes on past `remaining`.
+    cut: bool = false,
     failure: ?Error = null,
     interface: std.Io.Reader,
 
@@ -867,6 +875,10 @@ const FragmentInput = struct {
             self.remaining -= output.len;
             writer.advance(output.len);
             return output.len;
+        }
+        if (self.cut) {
+            self.failure = error.LimitExceeded;
+            return error.ReadFailed;
         }
         if (self.suffix.len != 0) {
             const n = try writer.write(limit.sliceConst(self.suffix));
@@ -909,7 +921,10 @@ fn headerCopyError(self: *IndexedReader, err: owned.Error) Error!noreturn {
 fn inputError(self: *IndexedReader, input: *const FragmentInput, err: Error) Error!noreturn {
     const original = input.originalError(err);
     if (input.failure != null and err == error.ReadFailed) {
-        self.failure = Diagnostic.init(original, .lookup_record, .index, .none);
+        // Reading a span fails with LimitExceeded only where the limit cut it.
+        self.failure = Diagnostic.init(original, .lookup_record, .index, if (original == error.LimitExceeded) .{
+            .limit = .{ .name = .record_span_bytes, .maximum = self.options.record_span_bytes },
+        } else .none);
     }
     return original;
 }

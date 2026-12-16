@@ -14,6 +14,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 ### Fixed
 
 - **Attributes with no space between them:** a tag such as `<run id="r"startTimeStamp="...">` is `InvalidXml`, with the rule `malformed_tag` at the second attribute's name, in every reader and index and in `Events`. XML 1.0 requires white space before each attribute; the tag was read as two attributes.
+- **Looking up the last record of an embedded index:** `record_span_bytes` bounds what the lookup reads, so the last record listed is found whenever it fits the limit itself. Its span runs to the index, over any XML after it, and was refused whole: in a file whose index lists spectra only and whose chromatogram list is larger than the limit, the last spectrum could not be read, whatever its size.
 
 ## [0.4.0] - 2026-12-15
 

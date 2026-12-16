@@ -2080,6 +2080,41 @@ test "[failure] - [mzML index]: bounds embedded offset text by binary_text_bytes
     try std.testing.expectEqual(@as(?u64, 104), limit.needed);
 }
 
+test "[regression] - [mzML indexed lookup]: the span limit bounds the last listed record, not the XML after it" {
+    const allocator = std.testing.allocator;
+    // An index of the spectra alone: the last one's span runs over the chromatogram list.
+    const whole = @embedFile("data/writer_indexed.mzML");
+    const from = std.mem.indexOf(u8, whole, "<index name=\"chromatogram\">").?;
+    const to = std.mem.indexOf(u8, whole, "</indexList>").?;
+    const source = try std.mem.concat(allocator, u8, &.{ whole[0..from], whole[to..] });
+    defer allocator.free(source);
+    var index = try mzml.IndexedReader.build(allocator, .{ .bytes = source }, .{ .policy = .open_embedded });
+    defer index.deinit();
+    const last = index.entryAt(index.entryCount() - 1).?;
+    const start: usize = @intCast(last.start);
+    const length = std.mem.indexOf(u8, whole[start..], "</spectrum>").? + "</spectrum>".len;
+    try std.testing.expect(last.end - last.start > 2 * length);
+    index.options.record_span_bytes = length;
+    for (0..2) |_| {
+        var record = (try index.at(allocator, .spectrum, last.ordinal)).?;
+        defer record.deinit();
+        try std.testing.expectEqualStrings("scan=slof_zlib", record.value.id);
+        try std.testing.expectEqual(last.start + length, record.value.node.end_offset);
+    }
+    index.options.record_span_bytes = length - 1;
+    try std.testing.expectError(error.LimitExceeded, index.at(allocator, .spectrum, last.ordinal));
+    try std.testing.expectEqualDeep(mzml.Diagnostic.Detail{ .limit = .{
+        .name = .record_span_bytes,
+        .maximum = length - 1,
+        .needed = null,
+    } }, index.diagnostic().?.detail);
+    // Every other record's span is known, so one over the limit is refused with its size.
+    const first = index.entryAt(0).?;
+    index.options.record_span_bytes = 1;
+    try std.testing.expectError(error.LimitExceeded, index.at(allocator, .spectrum, 0));
+    try std.testing.expectEqual(first.end - first.start, index.diagnostic().?.detail.limit.needed.?);
+}
+
 test "[failure] - [mzML index]: a failed lookup reports no element from the lookup before it" {
     // Same length, so every indexed offset stays valid; only scan=zlib's opening tag breaks.
     const source = try std.mem.replaceOwned(u8, std.testing.allocator, @embedFile("data/writer_indexed.mzML"), "<spectrum id=\"scan=zlib\" index=\"1\"", "<spectrum id=\"scan=zlib\" index=!1\"");
