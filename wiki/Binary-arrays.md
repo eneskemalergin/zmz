@@ -1,6 +1,6 @@
 # Binary arrays
 
-The numbers in an mzML file, the m/z and intensity values that are the whole point of the file, are stored as Base64 text inside `<binary>` elements, after up to two transformations that make them smaller. zmz undoes them while it reads, applies them while it writes, and lets you call each codec directly.
+The numbers in an mzML file, the m/z and intensity values that are the whole point of the file, are stored as Base64 text inside `<binary>` elements, after up to two transformations that make them smaller: one that rearranges or approximates the values, and one general-purpose compressor. zmz undoes them while it reads, applies them while it writes, and lets you call each codec directly.
 
 ## The pipeline
 
@@ -9,11 +9,14 @@ Every array goes through the same steps, some of them optional:
 ```mermaid
 flowchart LR
     values["typed values<br/>f32, f64, i32, i64"] --> np["MS-Numpress"]
-    values -.->|no Numpress| z
-    np --> z["zlib"]
-    np -.->|no zlib| b64
+    values --> sh["byte shuffle"]
+    values -.->|no transform| z
+    np --> z["zlib or Zstandard"]
+    sh --> zs["Zstandard"]
+    np -.->|no compression| b64
     values -.->|neither| b64
     z --> b64[Base64]
+    zs --> b64
     b64 --> text["text of the binary element"]
 ```
 
@@ -40,6 +43,11 @@ Compression:
 | `MS:1002746` | `.linear_zlib` | yes |
 | `MS:1002747` | `.pic_zlib` | yes |
 | `MS:1002748` | `.slof_zlib` | yes |
+| `MS:1003780` | `.zstd` | no |
+| `MS:1003781` | `.shuffle_zstd` | no |
+| `MS:1003783` | `.linear_zstd` | yes |
+| `MS:1003784` | `.pic_zstd` | yes |
+| `MS:1003785` | `.slof_zstd` | yes |
 
 - PIC keeps integer input exactly and rounds any other value to the nearest integer, so it is lossy only for non-integers.
 
@@ -48,7 +56,9 @@ Compression:
 - A term repeated through a parameter group must agree with the array's own, or the read fails with `ConflictingPrimitive` or `ConflictingCompression`. A missing one is `MissingPrimitive` or `MissingCompression`.
 
 > [!WARNING]
-> Some encodings exist in the vocabulary that zmz does not implement: 16-bit floats, null-terminated text, Zstandard, byte shuffling, truncation, and coordinate grids. They fail with `UnsupportedEncoding` instead of being decoded as something they are not. Reading such an array's metadata, skipping it with a selector, or copying its text unchanged still works.
+> Some encodings exist in the vocabulary that zmz does not implement: 16-bit floats, null-terminated text, dictionary-encoded Zstandard (`MS:1003782`), truncation, and coordinate grids. They fail with `UnsupportedEncoding` instead of being decoded as something they are not. Reading such an array's metadata, skipping it with a selector, or copying its text unchanged still works.
+>
+> The same holds for an array of an imzML document, whose values lie in a second file at the offset `IMS:1000102` gives: the document holds none of them, so decoding it is `UnsupportedEncoding`, not an empty array.
 
 ## MS-Numpress
 
@@ -101,9 +111,18 @@ Since $x_i$ is off by at most a half, the error is relative:
 > [!NOTE]
 > SLOF depends on `exp` and `log`, and different math libraries round them differently in the last bit, which changes a code now and then. zmz computes them exactly as glibc does, so its SLOF bytes and values match C++ ms-numpress and numpress-rs on Linux. glibc itself has two forms, with and without fused multiply-add, which disagree on a small fraction of inputs; zmz uses the fused form when the build target has FMA (x86-64-v3, aarch64) and the plain form otherwise, so a baseline x86-64 build matches glibc's plain form, and `-Dcpu=native` on an FMA machine matches the fused one.
 
+## Zstandard
+
+[Zstandard](https://datatracker.ietf.org/doc/html/rfc8878) compresses the same bytes zlib would. On its own it gains little on mass-spec arrays: rewriting seven real mzML files at the `fast` preset, Zstandard came out from 0.1% larger to 16% smaller than zlib. The byte shuffle in front of it (`.shuffle_zstd`) is what pays: it stores byte 0 of every value, then byte 1 of every value, and so on, in little-endian order, so the exponent bytes of neighbouring floats sit together and compress well. On the same files the shuffled arrays were 2% to 23% smaller than zlib, encoded 10% to 21% faster, and decoded 4% to 31% faster. The planes follow the declared type, four of them for 32-bit values and eight for 64-bit ones, as OpenMS writes them; the Numpress pipelines compress the Numpress bytes in one Zstandard frame.
+
+- **Reading** accepts what other writers produce: one or more frames, skippable frames, frames with or without a checksum or content size, windows up to a window log of 31. A checksum or content size that is present is checked. A frame that needs a dictionary is `UnsupportedDictionary`, bytes after the last frame are `TrailingInput`, and a cut frame is `TruncatedInput`, the same errors as for zlib.
+- **Memory.** zlib arrays decode as their text arrives, but a Zstandard array keeps its compressed bytes until its text ends and then decodes straight into the values. A shuffled array then unshuffles through the same buffer, so it needs the larger of its compressed and decoded sizes; a Numpress array needs scratch for its Numpress bytes. `DecodedArrays.Options.array_bytes` bounds the compressed bytes too, so a payload padded with skippable frames cannot grow without limit.
+- **Writing** gives one frame with a checksum, and with the content size when it is known before encoding (everything but Numpress). The encoder's Zstandard compressor is about 4.8 MiB and is allocated on the first Zstandard array, so programs that write only zlib never pay for it.
+- **Streams.** A value stream (`Builder.prepareStreamArray`) can use `.zstd` on file output, as it can zlib; the shuffle needs every value before its first byte, so a shuffled stream is `InvalidOptions`, as Numpress is.
+
 ## Using the codecs directly
 
-Readers decode for you, but the codecs are public too: `mzml.arrays` for whole pipelines, plus `numpress`, `base64`, `zlib`, and `sha1` on their own. This encodes four m/z values with Linear prediction and zlib, decodes them, and checks the bound above:
+Readers decode for you, but the codecs are public too: `mzml.arrays` for whole pipelines, plus `numpress`, `base64`, `zlib`, `zstd`, and `sha1` on their own. This encodes four m/z values with Linear prediction and zlib, decodes them, and checks the bound above:
 
 ```zig
 fn roundTrip(allocator: std.mem.Allocator) !void {
@@ -122,10 +141,10 @@ fn roundTrip(allocator: std.mem.Allocator) !void {
 ```
 
 - **"Wire" bytes** are everything before Base64. `arrays.encode` and `arrays.decode` include the Base64 step; `encodeWire` and `decodeWire` stop before it.
-- **Only `arrays.Encoder` and the zlib state allocate.** The encoder owns the zlib compressor and one output buffer per encoded array until its `reset`; `zlib.Compressor` and `zlib.Decompressor`, used directly, allocate their state at `init`. Every other function works in buffers you pass, and refuses overlapping ones with `OverlappingBuffers`.
-- **zlib presets** are `.fast`, `.even`, and `.dense`, from fastest to smallest. Compressed bytes can differ between zlib implementations and versions; they always decode to the same values.
+- **Only `arrays.Encoder` and the compressor state allocate.** The encoder owns the zlib and Zstandard compressors and one output buffer per encoded array until its `reset`; `zlib.Compressor`, `zlib.Decompressor`, `zstd.Compressor`, and `zstd.Decoder`, used directly, allocate their state at `init`. Every other function works in buffers you pass, and refuses overlapping ones with `OverlappingBuffers`; the one exception is `decodeWire` with `.none`, which converts in place when the source starts at the output's address. `arrays.encode` and `encodeWire` take the compressor that matches the pipeline, as `.{ .zlib = &compressor }` or `.{ .zstd = &compressor }`.
+- **Presets** are `.fast`, `.even`, and `.dense`, from fastest to smallest, for zlib and Zstandard alike. Compressed bytes can differ between implementations and versions; they always decode to the same values.
 - **Streaming.** `DecodedArrays` decodes text as it arrives, and `numpress.Decoder` takes a payload in fragments of any size, giving the same values and errors for every split.
 
 ## How fast
 
-Base64 decodes with AVX2, zlib inflates with a decoder built for x86-64-v3, and both are picked at run time on CPUs that have them, with portable code everywhere else. [Performance](Performance) explains how that works and how to turn it off.
+Base64 decodes with AVX2, zlib and Zstandard decode with decoders built for x86-64-v3, and both are picked at run time on CPUs that have them, with portable code everywhere else. [Performance](Performance) explains how that works and how to turn it off.

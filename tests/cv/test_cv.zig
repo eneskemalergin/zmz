@@ -144,6 +144,9 @@ test "[unit] - [CV vocabulary]: bundled resources carry subsets and release hist
     try std.testing.expectEqual(null, ms.lookup("MS:1000514").?.term.firstRelease());
     try std.testing.expectEqualStrings("3.84.0", ms.lookup("MS:1002631").?.term.firstRelease().?);
     try std.testing.expectEqualStrings("3.89.0", ms.lookup("MS:1002455").?.term.obsoleteSince().?);
+    // Added in 4.0.19 already obsolete: obsolete since the release that added it.
+    try std.testing.expectEqualStrings("4.0.19", ms.lookup("PEFF:0000014").?.term.obsoleteSince().?);
+    try std.testing.expectEqualStrings("4.0.19", ms.lookup("PEFF:0000014").?.term.firstRelease().?);
     var former = ms.lookup("MS:1000189").?.term.formerNames();
     try std.testing.expectEqualStrings("Q-Tof ultima", former.next().?.name);
     var fields = ms.lookup("MS:1000514").?.term.fields();
@@ -427,6 +430,93 @@ test "[edge] - [CV vocabulary graph]: answers ancestry at any depth and identifi
     try std.testing.expectError(error.UnknownTerm, chain.vocabulary.valueTypes("X:199", &destination, 10));
 }
 
+test "[failure] - [CV OBO]: refuses an is_a chain whose ancestor sets grow past the limit" {
+    var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer source.deinit();
+    try source.writer.writeAll("format-version: 1.2\ndata-version: current\n");
+    // About 200 KB of text whose ancestor sets would hold 18 million entries: each term has every
+    // later term as an ancestor.
+    for (0..6000) |index| {
+        try source.writer.print("[Term]\nid: X:{d:0>4}\nname: t\n", .{index});
+        if (index < 5999) try source.writer.print("is_a: X:{d:0>4}\n", .{index + 1});
+    }
+    try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY));
+}
+
+test "[failure] - [CV OBO]: refuses more than 255 relation kinds, as more than 255 subsets" {
+    for ([_]usize{ 255, 256 }) |kinds| {
+        var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer source.deinit();
+        try source.writer.writeAll("format-version: 1.2\ndata-version: current\n[Term]\nid: X:1\nname: t\n");
+        for (0..kinds) |kind| try source.writer.print("relationship: kind{d} X:1\n", .{kind});
+        if (kinds == 255) {
+            const parsed = try cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY);
+            parsed.deinit();
+        } else try std.testing.expectError(error.InvalidObo, cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY));
+    }
+}
+
+test "[failure] - [CV OBO]: names each way a file is refused" {
+    const header = "format-version: 1.2\ndata-version: current\n";
+    const cases = .{
+        .{ header ++ "[Term]\nid: X:1\nname: a \\", error.InvalidObo }, // continued at the end
+        .{ header ++ "[Instance]\nid: X:1\nname: a\n", error.UnsupportedStanza },
+        .{ "format-version: 2.0\ndata-version: current\n[Term]\nid: X:1\nname: a\n", error.UnsupportedOboVersion },
+        .{ header, error.MissingTerms },
+        .{ header ++ "[Term]\nid: X:1\nname: a\nname: b\n", error.DuplicateField },
+        .{ header ++ "[Term]\nid: X:1\n", error.MissingField },
+        .{ header ++ "[Term]\nid: X:1\nname: a\n[Term]\nid: X:2\nname: b\nalt_id: X:1\n", error.DuplicateId },
+        .{ header ++ "[Term]\nid: X:1\nna me: a\n", error.InvalidObo },
+        .{ header ++ "[Term]\nid: X:1\nname:\n", error.InvalidObo },
+    };
+    inline for (cases) |case| try std.testing.expectError(case[1], cv.Vocabulary.parseObo(std.testing.allocator, case[0], GRAPH_IDENTITY));
+    // A file past the size limit is refused before it is read.
+    const big = try std.testing.allocator.alloc(u8, 32 * 1024 * 1024 + 1);
+    defer std.testing.allocator.free(big);
+    @memset(big, '\n');
+    try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, big, GRAPH_IDENTITY));
+}
+
+test "[edge] - [CV OBO]: reads CR LF line ends as LF ones" {
+    const lf = try std.mem.replaceOwned(u8, std.testing.allocator, GRAPH_OBO, "\r\n", "\n");
+    defer std.testing.allocator.free(lf);
+    const crlf = try std.mem.replaceOwned(u8, std.testing.allocator, lf, "\n", "\r\n");
+    defer std.testing.allocator.free(crlf);
+    const a = try cv.Vocabulary.parseObo(std.testing.allocator, lf, GRAPH_IDENTITY);
+    defer a.deinit();
+    const b = try cv.Vocabulary.parseObo(std.testing.allocator, crlf, GRAPH_IDENTITY);
+    defer b.deinit();
+    try std.testing.expectEqual(a.vocabulary.count(), b.vocabulary.count());
+    for (0..a.vocabulary.count()) |index| {
+        try std.testing.expectEqualStrings(a.vocabulary.term(index).id(), b.vocabulary.term(index).id());
+        try std.testing.expectEqualStrings(a.vocabulary.term(index).name(), b.vocabulary.term(index).name());
+    }
+}
+
+test "[failure] - [CV vocabulary]: value types stop at 64 nested terms" {
+    // Terms whose value type is the next term, ending in an xsd type: 64 terms deep is the
+    // limit, whatever the work budget.
+    for ([_]usize{ 64, 65 }) |depth| {
+        var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer source.deinit();
+        try source.writer.writeAll("format-version: 1.2\ndata-version: current\n");
+        for (0..depth) |index| {
+            try source.writer.print("[Term]\nid: X:{d:0>3}\nname: t\n", .{index});
+            if (index + 1 < depth)
+                try source.writer.print("relationship: has_value_type X:{d:0>3}\n", .{index + 1})
+            else
+                try source.writer.writeAll("relationship: has_value_type xsd:string\n");
+        }
+        const chain = try cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY);
+        defer chain.deinit();
+        var destination: [1][]const u8 = undefined;
+        if (depth == 64) {
+            const found = try chain.vocabulary.valueTypes("X:000", &destination, 1000);
+            try std.testing.expectEqualStrings("xsd:string", found[0]);
+        } else try std.testing.expectError(error.TraversalLimit, chain.vocabulary.valueTypes("X:000", &destination, 1000));
+    }
+}
+
 test "[unit] - [CV identity]: keeps exact accessions and optional numeric local parts" {
     const accession: cv.Accession = .{ .raw = "MS:00123" };
     const curie = accession.curie().?;
@@ -546,9 +636,9 @@ const OBO_BYTES = [_]std.testing.Smith.Weight{
 
 // Parsed tables either fail with a parse error or keep their invariants: IDs sorted and unique,
 // every ID found as itself, ancestors sorted and exactly the terms a parent walk reaches.
-fn parseAnyObo(_: void, smith: *std.testing.Smith) !void {
+fn parseAnyObo(_: void, draws: support.Draws) !void {
     var source: [1024]u8 = undefined;
-    const bytes = source[0..smith.sliceWeightedBytes(&source, &OBO_BYTES)];
+    const bytes = source[0..draws.sliceWeightedBytes(&source, &OBO_BYTES)];
     const owned = cv.Vocabulary.parseObo(std.testing.allocator, bytes, .{ .key = "fuzz", .version = "", .namespace = "X" }) catch return;
     defer owned.deinit();
     const resource = &owned.vocabulary;
@@ -592,6 +682,6 @@ const OBO_CORPUS = [_][]const u8{
 };
 
 test "[fuzz] - [CV vocabulary]: any OBO bytes parse to consistent tables or a parse error" {
-    try std.testing.fuzz({}, parseAnyObo, .{ .corpus = &OBO_CORPUS });
+    try std.testing.fuzz({}, support.underSmith(void, parseAnyObo), .{ .corpus = &OBO_CORPUS });
     try support.fuzzSeeded({}, parseAnyObo, &OBO_CORPUS, 400);
 }

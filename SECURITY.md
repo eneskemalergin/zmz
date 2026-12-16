@@ -22,4 +22,4 @@ An input that triggers the problem is enough to start with; attach it to the rep
 
 In scope: anything in the library (`src/`) that untrusted input can drive into a crash, undefined behavior, out-of-bounds access, unbounded allocation or work beyond the configured limits, or silently wrong decoded values.
 
-The example programs, the `check-mzml`, `vocabulary`, `libm-data`, and benchmark tools, and the build scripts are not meant to face untrusted input; a problem in them is an ordinary bug, so please open an issue, unless the cause is library code they call. Resource use within the limits a caller configured is expected behavior.
+The example programs, the `check-mzml`, `check-mgf`, `check-imzml`, `vocabulary`, `libm-data`, and benchmark tools, and the build scripts are not meant to face untrusted input; a problem in them is an ordinary bug, so please open an issue, unless the cause is library code they call. Resource use within the limits a caller configured is expected behavior.

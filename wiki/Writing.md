@@ -4,7 +4,7 @@
 
 ## The order of calls
 
-The writer enforces the document's shape. Calls out of order return `InvalidState`; a record list out of order, or a second list of the same kind, is `InvalidStructure`.
+The writer enforces the document's shape. Calls out of order return `InvalidState`; a record list out of order, or a second list of the same kind, is `InvalidStructure`. Either stops the writer, as any failure does: later calls return `FailedState`, and `diagnostic()` keeps the first failure, including a second `finish` after a successful one.
 
 ```mermaid
 stateDiagram-v2
@@ -119,7 +119,7 @@ fn writeExample(allocator: std.mem.Allocator, sink: *std.Io.Writer) !void {
 A few things worth noticing:
 
 - `prepareArray` encodes nothing. It returns the array's metadata (`mz.array`: data type, compression, role, and `arrayLength` where needed) and a payload that borrows your values. The writer encodes each array while writing it.
-- An array you never hold whole, such as a chromatogram gathered over a whole run, goes through `prepareStreamArray`: you give the value count and a `next` callback, and the writer pulls the values in pieces of any size while it writes. Uncompressed arrays stream on any output, zlib arrays on file output (`Writer.initFile`); MS-Numpress needs the whole array and is refused.
+- An array you never hold whole, such as a chromatogram gathered over a whole run, goes through `prepareStreamArray`: you give the value count and a `next` callback, and the writer pulls the values in pieces of any size while it writes. Uncompressed arrays stream on any output, zlib and Zstandard arrays on file output (`Writer.initFile`); MS-Numpress and the byte shuffle need the whole array and are refused.
 - The role and its unit are yours to state. zmz does not guess that an `f64` array is m/z.
 - `builder.record` checks that every default array (m/z, intensity, time) has `defaultArrayLength` values, and sets `id`, `index`, and `defaultArrayLength` for you.
 - `encodedLength` is computed from the text actually written, whatever the metadata says.

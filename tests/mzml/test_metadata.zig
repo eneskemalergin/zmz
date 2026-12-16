@@ -135,6 +135,61 @@ test "[failure] - [mzML scientific metadata]: distinguishes absent, repeated, an
     try std.testing.expectError(error.UnexpectedElement, model.arrayEncoding(record.node, &.{}));
 }
 
+test "[edge] - [mzML scientific metadata]: reads mzML 1.0 flags from the spectrum, its description, or its scan" {
+    const model = mzml.model;
+    const Entries = []const mzml.cv.Entry;
+    const pairs = .{
+        .{ model.Terms.POSITIVE_SCAN, model.Terms.NEGATIVE_SCAN, model.Record.polarity, model.Polarity.positive },
+        .{ model.Terms.CENTROID_SPECTRUM, model.Terms.PROFILE_SPECTRUM, model.Record.representation, model.Representation.centroid },
+    };
+    inline for (pairs) |pair| {
+        const flag: Entries = &.{.{ .cv = .{ .accession = pair[0] } }};
+        const opposite: Entries = &.{.{ .cv = .{ .accession = pair[1] } }};
+        const none: Entries = &.{};
+        // The parameters of the spectrum, of its description, and of the description's scan.
+        const agreeing = [_][3]Entries{
+            .{ flag, none, none },
+            .{ none, flag, none },
+            .{ none, none, flag },
+            .{ flag, flag, flag },
+        };
+        for (agreeing) |placed| {
+            const scan = [_]model.Node{.{ .kind = .scan, .params = placed[2] }};
+            const description = [_]model.Node{.{ .kind = .spectrum_description, .params = placed[1], .children = &scan }};
+            const record: model.Record = .{
+                .node = .{ .kind = .spectrum, .params = placed[0], .children = &description },
+                .id = "S1",
+                .index = 0,
+                .default_array_length = 0,
+            };
+            try std.testing.expectEqual(pair[3], (try pair[2](record, &.{})).?);
+        }
+        const disagreeing = [_][3]Entries{
+            .{ flag, opposite, none },
+            .{ none, flag, opposite },
+            .{ opposite, none, flag },
+        };
+        for (disagreeing) |placed| {
+            const scan = [_]model.Node{.{ .kind = .scan, .params = placed[2] }};
+            const description = [_]model.Node{.{ .kind = .spectrum_description, .params = placed[1], .children = &scan }};
+            const record: model.Record = .{
+                .node = .{ .kind = .spectrum, .params = placed[0], .children = &description },
+                .id = "S1",
+                .index = 0,
+                .default_array_length = 0,
+            };
+            try std.testing.expectError(error.ConflictingParameter, pair[2](record, &.{}));
+        }
+        // A description without a scan, and one without either flag.
+        const scanless = [_]model.Node{.{ .kind = .spectrum_description, .params = flag }};
+        var record: model.Record = .{ .node = .{ .kind = .spectrum, .children = &scanless }, .id = "S1", .index = 0, .default_array_length = 0 };
+        try std.testing.expectEqual(pair[3], (try pair[2](record, &.{})).?);
+        const empty = [_]model.Node{.{ .kind = .spectrum_description }};
+        record.node.children = &empty;
+        try std.testing.expectEqual(null, try pair[2](record, &.{}));
+    }
+}
+
 test "[property] - [mzML scientific metadata]: preserves independent fields and propagates scalar errors" {
     const model = mzml.model;
     var scan: model.Node = .{ .kind = .scan };

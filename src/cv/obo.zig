@@ -13,6 +13,11 @@ const Vocabulary = @import("vocabulary.zig");
 
 /// The largest file `parse` accepts.
 pub const MAX_BYTES = 32 * 1024 * 1024;
+// The ancestor closure stores every term's ancestors, so it grows with the square of an is_a
+// chain's depth; past these it is `TooLarge`. The full psi-ms.obo has 24,277 entries.
+const MAX_CLOSURE_ENTRIES = 1 << 24;
+// Ancestor entries copied while merging parents' lists, before duplicates are dropped.
+const MAX_CLOSURE_WORK = 1 << 26;
 
 pub const Error = std.mem.Allocator.Error || error{
     TooLarge,
@@ -170,6 +175,9 @@ fn build(
             const kind = for (relation_kinds.items, 0..) |known, k| {
                 if (std.mem.eql(u8, known, edge.kind)) break k;
             } else blk: {
+                // As for subsets: real resources use a dozen kinds, and each lookup by kind and
+                // each new edge scans them.
+                if (relation_kinds.items.len == std.math.maxInt(u8)) return error.InvalidObo;
                 try relation_kinds.append(allocator, edge.kind);
                 break :blk relation_kinds.items.len - 1;
             };
@@ -279,6 +287,8 @@ fn closure(allocator: std.mem.Allocator, parents: Vocabulary.Lists(u32)) Error!V
     var scratch: std.ArrayList(u32) = .empty;
     // An explicit stack of terms whose ancestors are being collected, parents first.
     var stack: std.ArrayList(u32) = .empty;
+    var entries: usize = 0;
+    var work: usize = 0;
     for (0..terms) |root| {
         if (state[root] == .done) continue;
         try stack.append(allocator, @intCast(root));
@@ -305,6 +315,8 @@ fn closure(allocator: std.mem.Allocator, parents: Vocabulary.Lists(u32)) Error!V
             scratch.clearRetainingCapacity();
             for (parents.get(index)) |parent| {
                 if (parent & Vocabulary.EXTERNAL != 0) continue;
+                work += 1 + ancestors[parent].len;
+                if (work > MAX_CLOSURE_WORK) return error.TooLarge;
                 try scratch.append(allocator, parent);
                 try scratch.appendSlice(allocator, ancestors[parent]);
             }
@@ -315,6 +327,8 @@ fn closure(allocator: std.mem.Allocator, parents: Vocabulary.Lists(u32)) Error!V
                 scratch.items[unique] = value;
                 unique += 1;
             }
+            entries += unique;
+            if (entries > MAX_CLOSURE_ENTRIES) return error.TooLarge;
             ancestors[index] = try allocator.dupe(u32, scratch.items[0..unique]);
             state[index] = .done;
             _ = stack.pop();

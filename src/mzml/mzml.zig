@@ -4,6 +4,7 @@ pub const cv = @import("../cv/cv.zig");
 pub const numpress = @import("../binary/numpress.zig");
 pub const base64 = @import("../binary/base64.zig");
 pub const zlib = @import("../binary/zlib.zig");
+pub const zstd = @import("../binary/zstd.zig");
 pub const arrays = @import("../binary/arrays.zig");
 pub const sha1 = @import("../binary/sha1.zig");
 pub const model = @import("model.zig");

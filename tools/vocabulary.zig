@@ -5,9 +5,10 @@
 //! commits: digests, versions, and counts filled in. `review` compares candidates with the
 //! bundled tables, failing on changes nobody reviewed. `history` records each resource's releases
 //! from lists of its OBO files, oldest first: when each term first appeared, became obsolete, and
-//! what it was called before. `generate` reviews, generates the tables twice, and writes
-//! `OUTPUT.zig` atomically only when both runs match. `scan` resolves the parameters of explicit
-//! mzML files and lists each term finding.
+//! what it was called before. `extend` records further releases onto a history already written.
+//! `generate` reviews, generates the tables twice, and writes `OUTPUT.zig` atomically only when
+//! both runs match. `scan` resolves the parameters of explicit mzML files and lists each term
+//! finding.
 //! Nothing uses the network; a failure prints its error and exits with status 1.
 
 const std = @import("std");
@@ -612,10 +613,10 @@ const DISPOSITIONS = [_]Disposition{
     .{ .family = 2, .terms = &.{"MS:1001479"}, .read = .blocked, .write = .blocked, .preservation = .supported, .reason = "The array API has no string primitive; retained source arrays can be re-emitted" },
     .{ .family = 4, .terms = &.{
         "MS:1000574", "MS:1000576", "MS:1002312", "MS:1002313", "MS:1002314", "MS:1002746", "MS:1002747", "MS:1002748",
-    }, .read = .supported, .write = .supported, .preservation = .supported, .reason = "Eight established pipelines in binary/encoding.zig; frozen writer bytes, Numpress vectors, and malformed-array tests" },
+        "MS:1003780", "MS:1003781", "MS:1003783", "MS:1003784", "MS:1003785",
+    }, .read = .supported, .write = .supported, .preservation = .supported, .reason = "binary/encoding.zig maps each term to a pipeline; frozen writer bytes, Numpress and Zstandard vectors, and malformed-array tests" },
     .{ .family = 4, .terms = &.{
-        "MS:1003088", "MS:1003089", "MS:1003090", "MS:1003780", "MS:1003781", "MS:1003782",
-        "MS:1003783", "MS:1003784", "MS:1003785", "MS:1003826",
+        "MS:1003088", "MS:1003089", "MS:1003090", "MS:1003782", "MS:1003826",
     }, .read = .blocked, .write = .blocked, .preservation = .supported, .reason = "No production implementation for these transforms; ontology recognition does not enable payload operations" },
 };
 
@@ -752,7 +753,8 @@ const History = struct {
     }
 
     // Records one more release: new terms, newly obsolete terms, and renames since `old`, the
-    // release at index `old_release`.
+    // release at index `old_release`. A term this release adds already obsolete became obsolete
+    // here; one obsolete in the first recorded release has no known start and stays unrecorded.
     fn record(allocator: std.mem.Allocator, resource: *Resource, old: ?*const Release, old_release: u16, new: *const Release) !u16 {
         for (resource.releases.items) |known| if (std.mem.eql(u8, known, new.version)) return error.ReleaseAlreadyRecorded;
         if (resource.releases.items.len == std.math.maxInt(u16) - 1) return error.InvalidHistory;
@@ -763,6 +765,7 @@ const History = struct {
             const was = previous.terms.get(key) orelse {
                 const id = try allocator.dupe(u8, key);
                 if (!resource.first.contains(id)) try resource.first.put(allocator, id, index);
+                if (term.obsolete and !resource.obsolete_since.contains(id)) try resource.obsolete_since.put(allocator, id, index);
                 continue;
             };
             const id = try allocator.dupe(u8, key);
@@ -1100,15 +1103,16 @@ test "[unit] - [vocabulary generation]: emits repeatable tables that parse back 
     try std.testing.expectError(error.HistoryNotCurrent, generate(allocator, &first.writer, &.{resource}, &stale));
 }
 
-test "[unit] - [vocabulary history]: records new, newly obsolete, and renamed terms by release" {
+test "[unit] - [vocabulary history]: records new, newly obsolete, added obsolete, and renamed terms by release" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const header = "format-version: 1.2\nontology: example\n";
     const releases = [_][]const u8{
-        header ++ "data-version: 1\n[Term]\nid: X:1\nname: one\n",
-        header ++ "data-version: 2\n[Term]\nid: X:1\nname: uno\n[Term]\nid: X:2\nname: two\n",
-        header ++ "data-version: 3\n[Term]\nid: X:1\nname: uno\nis_obsolete: true\n[Term]\nid: X:2\nname: two\n",
+        header ++ "data-version: 1\n[Term]\nid: X:0\nname: zero\nis_obsolete: true\n[Term]\nid: X:1\nname: one\n",
+        header ++ "data-version: 2\n[Term]\nid: X:0\nname: zero\nis_obsolete: true\n[Term]\nid: X:1\nname: uno\n[Term]\nid: X:2\nname: two\n",
+        header ++ "data-version: 3\n[Term]\nid: X:0\nname: zero\nis_obsolete: true\n[Term]\nid: X:1\nname: uno\nis_obsolete: true\n" ++
+            "[Term]\nid: X:2\nname: two\n[Term]\nid: X:3\nname: three\nis_obsolete: true\n",
     };
     var history: History = .{};
     try history.resources.append(allocator, .{ .key = "example" });
@@ -1123,6 +1127,11 @@ test "[unit] - [vocabulary history]: records new, newly obsolete, and renamed te
     try std.testing.expectEqual(@as(?u16, 1), recorded.first.get("X:2"));
     try std.testing.expectEqual(@as(?u16, null), recorded.first.get("X:1"));
     try std.testing.expectEqual(@as(?u16, 2), recorded.obsolete_since.get("X:1"));
+    // Added already obsolete: obsolete since the release that added it.
+    try std.testing.expectEqual(@as(?u16, 2), recorded.first.get("X:3"));
+    try std.testing.expectEqual(@as(?u16, 2), recorded.obsolete_since.get("X:3"));
+    // Obsolete before the first recorded release: no known start.
+    try std.testing.expectEqual(@as(?u16, null), recorded.obsolete_since.get("X:0"));
     try std.testing.expectEqualStrings("one", recorded.former.get("X:1").?.items[0].name);
     try std.testing.expectEqual(@as(u16, 0), recorded.former.get("X:1").?.items[0].last);
     const round_trip = try History.parse(allocator, try history.render(allocator));
@@ -1277,6 +1286,21 @@ test "[property] - [vocabulary coverage]: every active monitored term has one re
         try std.testing.expectEqual(entry.family, try monitored(resource, term));
     };
     for (mzml.cv.Resolver.BUNDLED) |*bundled| try std.testing.expectEqualDeep(bundled.identity.counts, resourceCounts(bundled));
+}
+
+test "[property] - [vocabulary coverage]: an encoding term is supported exactly when the library decodes it" {
+    for (DISPOSITIONS) |entry| {
+        // Array roles select no bytes; the primitives and codecs do.
+        if (entry.family == 1) continue;
+        for (entry.terms) |id| {
+            const decoded = switch (mzml.model.encodingTerm(id) orelse return error.TestUnexpectedResult) {
+                .primitive, .compression => true,
+                .unsupported => false,
+            };
+            try std.testing.expectEqual(decoded, entry.read == .supported);
+            try std.testing.expectEqual(decoded, entry.write == .supported);
+        }
+    }
 }
 
 test "[property] - [vocabulary manifest]: matches pinned identities and rejects invalid metadata" {

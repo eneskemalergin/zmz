@@ -55,7 +55,7 @@ The peaks themselves are not XML numbers. Each array (m/z, intensity, time, and 
 </binaryDataArray>
 ```
 
-The encoding is a pipeline: numbers, then optionally an MS-Numpress transform, then optionally zlib, then Base64. [Binary arrays](Binary-arrays) explains each step.
+The encoding is a pipeline: numbers, then optionally an MS-Numpress transform or a byte shuffle, then optionally zlib or Zstandard, then Base64. [Binary arrays](Binary-arrays) explains each step.
 
 ## Indexed mzML
 

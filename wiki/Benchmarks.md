@@ -19,11 +19,10 @@ flowchart LR
     damaged[(damaged copies and edge cases)] --> libs
 ```
 
-- **Libraries:** zmz (Zig), mzdata 0.67.4 (Rust), OpenMS 3.6.0 (C++, natively and through pyopenms), pyteomics 5.0.1, pymzML 2.7.0, and mzmlpy 0.10.1 (Python). zmz was a development build from just before 0.1.0.
-- **Machine:** AMD Ryzen 9 3950X, Linux 7.2, timed with zebrac on one pinned core, in rotating rounds: three runs after a warm-up for most libraries, five for pyteomics.
+- **Libraries:** zmz (Zig), mzdata 0.67.4 (Rust), OpenMS 3.6.0 (C++, natively and through pyopenms), pyteomics 5.0.1, pymzML 2.7.0, and mzmlpy 0.10.1 (Python). zmz was a development build between 0.2.0 and 0.3.0.
+- **Machine:** AMD Ryzen 9 3950X, Linux 7.2 (7.3 for zmz's run), timed with zebrac on one pinned core, in rotating rounds: three runs after a warm-up for most libraries, five for pyteomics.
 - **Task:** full decode, reading every spectrum and chromatogram with every array decoded, counting records and values.
-- **When:** October 2026, every library in one run; only numbers from the same run compare.
-- **zmz 0.2.0:** its peak memory on the same files, measured again, is the same as in the tables below: 1.3 MiB on the 15 MB file to 3.8 MiB on the 4.0 GB one.
+- **When:** the other libraries in October 2026, all in one run; zmz in December 2026 on the same machine, as the reference. Runs on different days see different machine load, so speed ratios between zmz and the others are approximate; instruction counts and memory do not depend on load.
 
 > [!NOTE]
 > Python libraries were timed on files up to 673 MB. The 4 GB file takes them hours per run, and nothing on this page depends on it.
@@ -34,18 +33,18 @@ Throughput in MB/s of mzML, on the timing files (higher is better):
 
 |   File |     zmz | mzdata | OpenMS C++ | pyopenms | Best Python |
 | -----: | ------: | -----: | ---------: | -------: | ----------: |
-|  15 MB | **194** |    121 |         38 |       27 |          21 |
-|  50 MB | **224** |    142 |         57 |       48 |          31 |
-| 162 MB | **228** |    125 |         57 |       50 |          27 |
-| 322 MB | **190** |    126 |         64 |       57 |          31 |
-| 673 MB | **218** |    134 |         58 |       60 |          28 |
-| 4.0 GB | **254** |    175 |         97 |        - |           - |
+|  15 MB | **239** |    121 |         38 |       27 |          21 |
+|  50 MB | **277** |    142 |         57 |       48 |          31 |
+| 162 MB | **271** |    125 |         57 |       50 |          27 |
+| 322 MB | **272** |    126 |         64 |       57 |          31 |
+| 673 MB | **268** |    134 |         58 |       60 |          28 |
+| 4.0 GB | **341** |    175 |         97 |        - |           - |
 
 - "Best Python" is the fastest of pyteomics, pymzML, and mzmlpy on that file; it was mzmlpy every time.
-- Across these files, mzdata took 1.6 times as long as zmz, pyopenms 4.5 times, and the Python readers 7.7 times (mzmlpy, the fastest of them) to 23 times (the slowest), each the median over these files.
-- Per decoded value, zmz retired about 540 instructions, mzdata 720, pyopenms 1,600, and the Python readers 3,300 to 8,500.
+- Across these files, mzdata took 2.0 times as long as zmz, pyopenms 5.4 times, and the Python readers 9.6 times (mzmlpy, the fastest of them) to 27 times (the slowest), each the median over these files.
+- Per decoded value, zmz retired about 420 instructions, mzdata 720, pyopenms 1,600, and the Python readers 3,300 to 8,500.
 
-I'm proud of the 4 GB row: zmz read the whole file in 15.9 seconds. mzdata took 23.1 seconds, and OpenMS 41.6 natively and 44.8 in its streaming mode.
+I'm proud of the 4 GB row: zmz read the whole file in 11.8 seconds. mzdata took 23.1 seconds, and OpenMS 41.6 natively and 44.8 in its streaming mode.
 
 ## Memory
 
@@ -55,12 +54,12 @@ Peak resident memory for the whole process, on the same files (lower is better):
 | -----: | ----------: | ------: | ---------: | ---------------: | -------: | -------------- |
 |  15 MB | **1.3 MiB** | 5.0 MiB |     64 MiB |           55 MiB |  105 MiB | 43 to 103 MiB  |
 |  50 MB | **1.3 MiB** | 5.8 MiB |     98 MiB |           55 MiB |  142 MiB | 46 to 104 MiB  |
-| 162 MB | **1.8 MiB** |  11 MiB |    167 MiB |           56 MiB |  212 MiB | 62 to 107 MiB  |
-| 322 MB | **2.0 MiB** |  14 MiB |    349 MiB |           57 MiB |  394 MiB | 69 to 108 MiB  |
-| 673 MB | **2.8 MiB** |  29 MiB |    548 MiB |           57 MiB |  597 MiB | 116 to 151 MiB |
-| 4.0 GB | **3.8 MiB** |  49 MiB |    5.1 GiB |           73 MiB |        - | -              |
+| 162 MB | **2.0 MiB** |  11 MiB |    167 MiB |           56 MiB |  212 MiB | 62 to 107 MiB  |
+| 322 MB | **2.3 MiB** |  14 MiB |    349 MiB |           57 MiB |  394 MiB | 69 to 108 MiB  |
+| 673 MB | **3.0 MiB** |  29 MiB |    548 MiB |           57 MiB |  597 MiB | 116 to 151 MiB |
+| 4.0 GB | **4.0 MiB** |  49 MiB |    5.1 GiB |           73 MiB |        - | -              |
 
-zmz's peak barely moves as files grow: from 15 MB to 4 GB, more than 260 times the size, it went from 1.3 to 3.8 MiB. That's the [streaming design](Performance) doing its job. OpenMS's default reader loads the whole run, which is why it needs 5.1 GiB for the 4 GB file; its streaming mode stays near 60 MiB.
+zmz's peak barely moves as files grow: from 15 MB to 4 GB, more than 260 times the size, it went from 1.3 to 4.0 MiB. That's the [streaming design](Performance) doing its job. OpenMS's default reader loads the whole run, which is why it needs 5.1 GiB for the 4 GB file; its streaming mode stays near 60 MiB.
 
 ## Correctness
 
@@ -134,6 +133,6 @@ zmz is held to the same rules: it reads a file declared `us-ascii`, keeps a sele
 
 ## Run it yourself
 
-`zig build bench` measures zmz alone on generated files, with nothing to download: forward reading, full decoding, XML events, indexed lookup, copying, and writing of mzML, and scanning, reading every value, copying, writing, and lookup of an MGF peak list, each in its own process. It prints wall time, throughput, peak memory, and a checksum of what each case read. See [Performance](Performance#measuring).
+`zig build bench` measures zmz alone on generated files, with nothing to download: forward reading, full decoding, XML events, indexed lookup, copying, and writing of mzML, scanning, reading every value, copying, writing, and lookup of an MGF peak list, and reading imzML pairs forward and by pixel, each in its own process. It prints wall time, throughput, peak memory, and a checksum of what each case read. See [Performance](Performance#measuring).
 
 The comparison above needs the other libraries and the real files, so it runs outside this repository.

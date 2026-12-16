@@ -15,6 +15,7 @@
 - [Metadata and parameters](Metadata-and-parameters)
 - [Vocabulary](Vocabulary)
 - [MGF peak lists](MGF)
+- [imzML images](imzML)
 
 **When things go wrong**
 

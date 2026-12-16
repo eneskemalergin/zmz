@@ -50,7 +50,8 @@ pub const Issues = struct {
     unrecognized_declaration_name: bool = false,
 };
 
-/// The selected declaration and table entry, with the accession actually looked up.
+/// The selected declaration and table entry, with the accession actually looked up. An absent
+/// unit's resolution is the default, so check `unit_fields` before reading a unit's `version`.
 pub const Resolution = struct {
     declaration: ?*const cv.Declaration = null,
     resource: ?*const Vocabulary = null,

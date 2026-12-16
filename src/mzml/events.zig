@@ -97,7 +97,9 @@ pub fn kindOf(name: Name) ?model.Kind {
 }
 
 /// Iterates the namespace bindings in scope at the current event, outermost first, skipping
-/// shadowed ones. Start from 0; views last until the next `next` call.
+/// shadowed ones. At an end event these are the enclosing element's, the closing element's own
+/// declarations already gone (its name is resolved). Start from 0; views last until the next
+/// `next` call.
 pub fn namespaceAt(self: *const Events, position: *usize) ?Namespace {
     return self.cursor.namespaceAt(position);
 }

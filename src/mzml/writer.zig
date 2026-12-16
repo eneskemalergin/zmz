@@ -11,7 +11,6 @@ const std = @import("std");
 const cv = @import("../cv/source.zig");
 const base64 = @import("../binary/base64.zig");
 const arrays = @import("../binary/arrays.zig");
-const zlib = @import("../binary/zlib.zig");
 const Sha1 = @import("../binary/sha1.zig").Sha1;
 const xml = @import("../xml/mzml_adapter.zig");
 const model = @import("model.zig");
@@ -44,19 +43,21 @@ pub const IndexOptions = struct {
 pub const ArrayPayload = union(enum) {
     /// Finished wire bytes, written as Base64.
     wire: []const u8,
-    /// Values encoded while they are written. File output streams every source, writing a
-    /// placeholder `encodedLength` as wide as the longest possible text and patching it after the
-    /// text, so it may carry leading zeros. Other output streams sources whose length is known
-    /// without encoding (primitives without zlib) or after a counting pass (Numpress without zlib),
-    /// and encodes zlib sources into the source's encoder first, so a failing source writes nothing
-    /// there. On file output, a source whose length is not known before encoding can stop a record
-    /// midway: on a Numpress value error, or when its text turns out longer than
+    /// Values encoded while they are written. A primitive source without compression has a known
+    /// length, written as its exact `encodedLength` on any output. For the others, file output
+    /// streams the source, writing a placeholder `encodedLength` as wide as the longest possible
+    /// text and patching it after the text, so it may carry leading zeros; other output counts
+    /// Numpress bytes without compression in a pass before the record, and encodes zlib and
+    /// Zstandard sources into the source's encoder first, so a failing source writes nothing
+    /// there. On file output, a source whose length is not known before encoding can stop a
+    /// record midway: on a Numpress value error, or when its text turns out longer than
     /// `Limits.text_bytes`. The writer then fails as for an output error.
     source: arrays.Source,
     /// Values pulled from the caller in pieces while written; the writer holds none of them.
-    /// Uncompressed streams on any output; zlib on file output only, its `encodedLength` patched
-    /// after the text; Numpress, and zlib on other output, are `InvalidOptions` before the
-    /// record's first byte. A count the pieces do not match can only be found while they are
+    /// Uncompressed streams on any output; zlib and Zstandard on file output only, their
+    /// `encodedLength` patched after the text; Numpress and the shuffle, which need every value
+    /// first, and compression on other output, are `InvalidOptions` before the record's first
+    /// byte. A count the pieces do not match can only be found while they are
     /// read, so on stream output it fails the record after its first byte.
     stream: ValueStream,
 };
@@ -69,8 +70,8 @@ pub const ValueStream = struct {
     /// The values in all pieces together.
     count: usize,
     options: arrays.EncodeOptions,
-    /// Required for zlib. The stream uses the encoder's compressor until the array is written,
-    /// so `next` must not use that encoder.
+    /// Required for zlib and Zstandard. The stream uses the encoder's compressor until the array
+    /// is written, so `next` must not use that encoder.
     encoder: ?*arrays.Encoder = null,
     user_data: ?*anyopaque = null,
     /// Returns the next piece, borrowed until the next call, or null after the last piece. An
@@ -115,6 +116,9 @@ plans: std.ArrayList(Plan) = .empty,
 source_text_length: usize = 0,
 // A call is in progress; the sink's drain runs inside it and must not call the writer.
 active: bool = false,
+// Internal, for `zmz.imzml`: one parameter whose value is known only later. The output offset of
+// the first value written for a `cvParam` of this accession is kept, for `patchMarked`.
+value_mark: ?struct { accession: []const u8, offset: ?u64 = null, width: usize = 0 } = null,
 // The XML writer's binding count inside mzML when its default namespace is ours: at that count
 // only mzML's own bindings are in scope, so an element needs no default declaration.
 root_bindings: ?usize = null,
@@ -552,12 +556,12 @@ fn planSource(self: *Writer, source: arrays.Source, payloads: anytype) Error!Pla
         var longest = switch (source.values) {
             inline else => |values| try arrays.wireBound(@typeInfo(@TypeOf(values)).pointer.child, values.len, source.options.pipeline),
         };
-        if (source.options.pipeline.hasZlib()) longest = zlib.compressBound(longest);
+        longest = arrays.compressBound(source.options.pipeline, longest);
         var digits: [32]u8 = undefined;
         const width = std.fmt.printInt(&digits, try base64.encodedSize(longest), 10, .lower, .{});
         return .{ .source = .{ .payload = source, .text_length = null, .width = width } };
     }
-    if (!source.options.pipeline.hasZlib()) {
+    if (source.options.pipeline.compression() == .none) {
         var counter = std.Io.Writer.Discarding.init(&.{});
         source.writeTo(&counter.writer) catch |err| switch (err) {
             error.WriteFailed => unreachable,
@@ -582,12 +586,13 @@ fn planSource(self: *Writer, source: arrays.Source, payloads: anytype) Error!Pla
 }
 
 // A stream's checks before any of its record is written: its compressor, its pipeline on this
-// output, and the text length of an uncompressed stream. zlib on file output gets a placeholder
-// as wide as the longest text its count could compress to.
+// output, and the text length of an uncompressed stream. Compression on file output gets a
+// placeholder as wide as the longest text its count could compress to.
 fn planStream(self: *Writer, stream: ValueStream) Error!Plan {
     const pipeline = stream.options.pipeline;
-    if (pipeline.hasZlib() and stream.encoder == null) return error.MissingCompressor;
-    if (pipeline.isNumpress() or (pipeline.hasZlib() and self.file_sink == null)) return error.InvalidOptions;
+    const compressed = pipeline.compression() != .none;
+    if (compressed and stream.encoder == null) return error.MissingCompressor;
+    if (pipeline.isNumpress() or pipeline.isShuffled() or (compressed and self.file_sink == null)) return error.InvalidOptions;
     // Only Numpress, refused above, takes a fixed point: the check `Builder.prepareStreamArray`
     // makes, for a stream built directly.
     if (stream.options.fixed_point != null) return error.UnexpectedFixedPoint;
@@ -595,23 +600,32 @@ fn planStream(self: *Writer, stream: ValueStream) Error!Plan {
         inline else => |tag| @sizeOf(@typeInfo(@FieldType(arrays.Values, @tagName(tag))).pointer.child),
     };
     const bytes = std.math.mul(usize, stream.count, size) catch return error.LimitExceeded;
-    if (!pipeline.hasZlib()) return .{ .stream = .{ .payload = stream, .text_length = try self.textLength(bytes) } };
+    if (!compressed) return .{ .stream = .{ .payload = stream, .text_length = try self.textLength(bytes) } };
     var digits: [32]u8 = undefined;
-    const width = std.fmt.printInt(&digits, try base64.encodedSize(zlib.compressBound(bytes)), 10, .lower, .{});
+    const width = std.fmt.printInt(&digits, try base64.encodedSize(arrays.compressBound(pipeline, bytes)), 10, .lower, .{});
     return .{ .stream = .{ .payload = stream, .text_length = null, .width = width } };
 }
 
 // Pulls a stream's pieces into the open binary element, Base64-encoded, through the encoder's
-// compressor for zlib, and records its text length. Each piece is checked before any of its
-// bytes are written.
+// compressor for zlib or Zstandard, and records its text length. Each piece is checked before
+// any of its bytes are written.
 fn writeStream(self: *Writer, stream: ValueStream) Error!void {
     try self.engine.binaryPart(&.{});
     const start = self.engine.byteOffset() orelse return error.LimitExceeded;
     var buffer: [3 * 4096]u8 = undefined;
     var out: Base64Out = .{ .engine = &self.engine, .writer = .{ .vtable = &Base64Out.vtable, .buffer = &buffer } };
-    const compressor = if (stream.options.pipeline.hasZlib()) try stream.encoder.?.compressor() else null;
-    const destination = if (compressor) |state| state.startWriter(&out.writer) catch return out.failure orelse error.WriteFailed else &out.writer;
-    errdefer if (compressor) |state| state.cancel();
+    const compressor = if (stream.encoder) |encoder| try encoder.compressorFor(stream.options.pipeline) else null;
+    const size: usize = switch (stream.primitive) {
+        inline else => |tag| @sizeOf(@typeInfo(@FieldType(arrays.Values, @tagName(tag))).pointer.child),
+    };
+    const destination = if (compressor) |selected| switch (selected) {
+        .zlib => |state| state.startWriter(&out.writer),
+        // The count was checked against the record when the stream was planned.
+        .zstd => |state| state.startWriter(&out.writer, @as(u64, stream.count) * size),
+    } catch return out.failure orelse error.WriteFailed else &out.writer;
+    errdefer if (compressor) |selected| switch (selected) {
+        inline else => |state| state.cancel(),
+    };
     var total: usize = 0;
     while (try stream.next(stream.user_data)) |piece| {
         if (std.meta.activeTag(piece) != stream.primitive) return error.TypeMismatch;
@@ -627,7 +641,9 @@ fn writeStream(self: *Writer, stream: ValueStream) Error!void {
         total += count;
     }
     if (total != stream.count) return try self.sizeError(error.CountMismatch, stream.count, total, .values);
-    if (compressor) |state| state.finishWriter() catch return out.failure orelse error.WriteFailed;
+    if (compressor) |selected| switch (selected) {
+        inline else => |state| state.finishWriter() catch return out.failure orelse error.WriteFailed,
+    };
     out.writer.flush() catch return out.failure orelse error.WriteFailed;
     try self.engine.binaryEnd();
     const end = self.engine.byteOffset() orelse return error.LimitExceeded;
@@ -699,6 +715,35 @@ fn patchDigits(self: *Writer, offset: u64, value: usize, width: usize) Error!voi
     var padded = PLACEHOLDER.*;
     const digits = padded[0..width];
     @memcpy(digits[width - text.len ..], text);
+    return self.patchBytes(offset, digits);
+}
+
+// Records where a marked parameter's value starts in the output: after the attribute's opening.
+fn markValue(self: *Writer, mark: anytype, param: cv.Param) Error!void {
+    if (mark.offset != null) return;
+    const value = param.value orelse return;
+    const accession = param.accession orelse return;
+    if (!std.mem.eql(u8, accession.raw, mark.accession)) return;
+    mark.offset = (self.engine.byteOffset() orelse return error.LimitExceeded) + " value=\"".len;
+    mark.width = value.len;
+}
+
+/// Internal, for `zmz.imzml`: writes `text` over the marked parameter's value, which must have
+/// been written with a placeholder of the same length that needs no XML escaping, as `text` must
+/// not; `InvalidState` when no such value was written or the lengths differ. File output only.
+pub fn patchMarked(self: *Writer, text: []const u8) Error!void {
+    try self.enter();
+    defer self.active = false;
+    if (self.failure != null) return error.FailedState;
+    errdefer |err| self.fail(err, .finish);
+    const mark = self.value_mark orelse return error.InvalidState;
+    const offset = mark.offset orelse return error.InvalidState;
+    if (self.file_sink == null or text.len != mark.width) return error.InvalidState;
+    try self.patchBytes(offset, text);
+}
+
+// Writes bytes over the same number of bytes already written at offset.
+fn patchBytes(self: *Writer, offset: u64, digits: []const u8) Error!void {
     const file = self.file_sink.?;
     const sink = &file.interface;
     const end = self.engine.byteOffset() orelse return error.LimitExceeded;
@@ -984,6 +1029,7 @@ fn writeParams(self: *Writer, params: []const cv.Entry, budget: *usize) Error!vo
                 try self.optionalAttribute("cvRef", param.cv_ref, record);
                 try self.optionalAttribute("accession", if (param.accession) |accession| accession.raw else null, record);
                 try self.optionalAttribute("name", param.name, record);
+                if (self.value_mark) |*mark| try self.markValue(mark, param);
                 try self.optionalAttribute("value", param.value, record);
                 try self.writeUnit(param.unit, record);
             },

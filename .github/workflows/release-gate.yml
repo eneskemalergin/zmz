@@ -24,11 +24,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Baseline CPU with run-time dispatch, portable, and an x86-64-v3 build, whose code
+          # paths (the inlined zlib decoder, lzcnt and fma Numpress) the other two never compile.
           - name: x86_64-linux ReleaseFast
             runner: ubuntu-24.04
             command: >-
               zig build test -Doptimize=ReleaseFast --summary all &&
-              zig build test -Doptimize=ReleaseFast -Dkernel-backend=portable --summary all
+              zig build test -Doptimize=ReleaseFast -Dkernel-backend=portable --summary all &&
+              zig build test -Doptimize=ReleaseFast -Dcpu=x86_64_v3 --summary all
           - name: aarch64-linux ReleaseFast
             runner: ubuntu-24.04-arm
             command: zig build test -Doptimize=ReleaseFast --summary all

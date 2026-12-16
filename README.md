@@ -13,15 +13,18 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/eneskemalergin/zmz/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eneskemalergin/zmz/ci.yml?branch=main&amp;style=flat-square&amp;logo=github&amp;label=CI" alt="CI"></a>
-  <a href="https://github.com/eneskemalergin/zmz/releases/latest"><img src="https://img.shields.io/github/v/release/eneskemalergin/zmz?style=flat-square&amp;label=release&amp;color=2EA043" alt="Latest release"></a>
-  <a href="https://ziglang.org/download/"><img src="https://img.shields.io/badge/Zig-0.16.0-F7A41D?style=flat-square&amp;logo=zig&amp;logoColor=white" alt="Zig 0.16.0"></a>
-  <a href="#status-and-limits"><img src="https://img.shields.io/badge/status-early%20development-C17D10?style=flat-square" alt="Status: early development"></a>
-  <a href="#license"><img src="https://img.shields.io/badge/license-Apache%202.0-0066CC?style=flat-square" alt="License: Apache 2.0"></a>
+  <a href="https://ziglang.org/download/"><img src="https://img.shields.io/badge/zig-0.16.0-F7A41D?style=flat-square&amp;logo=zig&amp;logoColor=white" alt="Zig 0.16.0" /></a>
+  <a href="#status-and-limits"><img src="https://img.shields.io/badge/status-early%20development-C17D10?style=flat-square" alt="Early development" /></a>
+  <a href="https://github.com/eneskemalergin/zmz/releases/latest"><img src="https://img.shields.io/github/v/release/eneskemalergin/zmz?style=flat-square&amp;label=version&amp;color=8B5CF6" alt="Latest version" /></a>
+  <a href="https://github.com/eneskemalergin/zmz/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eneskemalergin/zmz/ci.yml?branch=main&amp;style=flat-square&amp;logo=github&amp;label=CI" alt="CI" /></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-Apache%202.0-0066CC?style=flat-square" alt="Apache 2.0 License" /></a>
 </p>
 
 <p align="center">
-  <a href="#install">Install</a> | <a href="#example">Example</a> | <a href="#documentation">Documentation</a> | <a href="#benchmarks">Benchmarks</a> | <a href="#built-with-zmz">Built with zmz</a> | <a href="#status-and-limits">Status</a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-CHANGELOG-E05D44?style=flat-square" alt="Changelog" /></a>
+  <a href="https://github.com/eneskemalergin/zmz/wiki"><img src="https://img.shields.io/badge/documentation-wiki-4B9D6E?style=flat-square" alt="Documentation" /></a>
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/benchmarks-6%20readers-0066CC?style=flat-square" alt="Benchmarks" /></a>
+  <a href="https://github.com/eneskemalergin/zmz/issues"><img src="https://img.shields.io/badge/issues-GitHub-8B5CF6?style=flat-square" alt="GitHub issues" /></a>
 </p>
 
 <!-- markdownlint-enable MD041 -->
@@ -34,21 +37,23 @@
   </picture>
 </p>
 
-zmz reads and writes mass-spectrometry data in Zig, starting with mzML. It streams files of any size in flat memory, looks records up through their index, decodes and encodes binary arrays, and writes plain or indexed mzML. It also reads and writes MGF peak lists, keeping every line as written. I built it as the mzML layer for my own Zig tools; it takes its model ideas from [mzdata](https://github.com/mobiusklein/mzdata), a Rust library for the same formats.
+zmz reads and writes mass-spectrometry data in Zig, starting with mzML. It streams files of any size in flat memory, looks records up through their index, decodes and encodes binary arrays, and writes plain or indexed mzML. It also reads and writes MGF peak lists, keeping every line as written, and imzML imaging pairs, forward or by pixel. I built it as the mzML layer for my own Zig tools; it takes its model ideas from [mzdata](https://github.com/mobiusklein/mzdata), a Rust library for the same formats.
 
-- **Reading:** forward streaming, with or without array decoding; `Events` for every XML event with its source offsets; indexed lookup by ID or position through an embedded or rebuilt index.
-- **Writing:** plain and indexed mzML, from records you read, edited, or built.
-- **Arrays:** 32- and 64-bit floats and integers; zlib; MS-Numpress Linear, PIC, and SLOF, alone or with zlib.
-- **Metadata:** every parameter kept as written, scientific fields (MS level, scan time, precursors), and optional PSI-MS and Unit Ontology lookup, bundled or loaded from a newer OBO release.
-- **Files:** mzML 1.1 and the original 1.0, in UTF-8, UTF-16, or ISO-8859-1.
-- **MGF:** peak lists read and written byte for byte, values (precursors, every charge spelling, ranges, peaks) read on request, and lookup by title ([wiki](https://github.com/eneskemalergin/zmz/wiki/MGF)).
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/capabilities-dark.svg">
+    <img src="assets/capabilities-light.svg" alt="What zmz reads and writes: mzML 1.1, mzML 1.0, MGF, and imzML read, written, and indexed; mzPeak, SDRF, and ProForma planned; every PSI-MS array encoding of zlib, Zstandard, byte shuffle, and MS-Numpress decoded and encoded" width="100%">
+  </picture>
+</p>
+
+The wiki covers each part: [reading](https://github.com/eneskemalergin/zmz/wiki/Reading), [writing](https://github.com/eneskemalergin/zmz/wiki/Writing), [indexed access](https://github.com/eneskemalergin/zmz/wiki/Indexed-access), [binary arrays](https://github.com/eneskemalergin/zmz/wiki/Binary-arrays), [metadata](https://github.com/eneskemalergin/zmz/wiki/Metadata-and-parameters), [MGF](https://github.com/eneskemalergin/zmz/wiki/MGF), and [imzML](https://github.com/eneskemalergin/zmz/wiki/imzML).
 
 ## Install
 
-zmz needs Zig 0.16.0 and nothing else; zlib comes from [zipir](https://github.com/eneskemalergin/zipir), fetched by hash.
+zmz needs Zig 0.16.0 and nothing else; zlib and Zstandard come from [zipir](https://github.com/eneskemalergin/zipir), fetched by hash.
 
 ```sh
-zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.2.0
+zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.4.0
 ```
 
 Then import the module in `build.zig`:
@@ -100,7 +105,7 @@ In this repository:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmark-summary-dark.svg">
-    <img src="assets/benchmark-summary-light.svg" alt="zmz and five other mzML readers on the same real files: zmz decodes 221 MB/s, peaks at 2.8 MiB on a 673 MB file, and handles 69 of 69 damaged or unusual files" width="100%">
+    <img src="assets/benchmark-summary-light.svg" alt="zmz and five other mzML readers on the same real files: zmz decodes 272 MB/s, peaks at 3.0 MiB on a 673 MB file, and handles 69 of 69 damaged or unusual files" width="100%">
   </picture>
 </p>
 
@@ -108,18 +113,18 @@ Six mzML libraries read the same real files through their own public APIs. Every
 
 | Library           | Language    | Full decode | Peak memory | Hard cases |
 | ----------------- | ----------- | ----------: | ----------: | ---------: |
-| **zmz**           | Zig         |    221 MB/s |     2.8 MiB |      69/69 |
+| **zmz**           | Zig         |    272 MB/s |     3.0 MiB |      69/69 |
 | mzdata            | Rust        |    130 MB/s |      29 MiB |      36/69 |
 | OpenMS (pyopenms) | C++, Python |     50 MB/s |     597 MiB |      64/69 |
 | mzmlpy            | Python      |     28 MB/s |     116 MiB |      65/69 |
 | pymzML            | Python      |     23 MB/s |     151 MiB |      62/69 |
 | pyteomics         | Python      |     10 MB/s |     118 MiB |      67/69 |
 
-- Full decode is the median over files from 15 MB to 4 GB (673 MB for the Python libraries); peak memory is on a 673 MB file. On a 4 GB file, zmz peaks at 3.8 MiB.
+- Full decode is the median over files from 15 MB to 4 GB (673 MB for the Python libraries); peak memory is on a 673 MB file. On a 4 GB file, zmz peaks at 4.0 MiB. All libraries were measured on the same machine; [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) gives the versions and how each was run.
 - Hard cases are damaged files (cut, stale or missing index) and unusual but valid mzML (encodings, CDATA, comments, number spellings).
 - [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) in the wiki has the method, machine, versions, per-file numbers, and what each library got wrong.
 
-`zig build bench` measures zmz on its own, with nothing to download: forward reading, full decoding, XML events, indexed lookup, copying, and writing, on generated files in five shapes.
+`zig build bench` measures zmz on its own, with nothing to download: forward reading, full decoding, XML events, indexed lookup, copying, and writing with zlib, Zstandard, and MS-Numpress on generated mzML files, reading, copying, writing, and lookup on a generated MGF peak list, and reading forward and by pixel on generated imzML pairs.
 
 ## Built with zmz
 
@@ -147,14 +152,15 @@ The tools with a lock are not public yet. [Built with zmz](https://github.com/en
 
 ## Status and limits
 
-zmz is in early development. Until 1.0 the API can change between versions. CI runs the tests on x86_64 and aarch64 Linux and on aarch64 macOS; big-endian targets are refused at build time.
+zmz is in early development. Until 1.0 the API can change between versions. The tests run on x86_64 and aarch64 Linux on every pull request and every push to `main`, and on aarch64 macOS before each release; big-endian targets are refused at build time.
 
 Not supported yet:
 
-- formats other than mzML and MGF;
-- whole-file gzip and Zstandard-compressed arrays (both planned for a later release);
-- the PSI-MS array encodings beyond zlib and MS-Numpress (16-bit floats, null-terminated text, truncation, Zstandard): such a record still reads with its metadata, and decoding the array returns `UnsupportedEncoding`;
-- gzip-compressed MGF and MGF lookup by `SCANS`;
+- formats other than mzML, MGF, and imzML (mzPeak, SDRF, and ProForma are planned);
+- whole-file gzip, for mzML and MGF (planned);
+- in imzML, writing compressed arrays, the 8-bit and 16-bit integer types, or chromatograms, all of which are read;
+- the PSI-MS array encodings beyond zlib, Zstandard, and MS-Numpress (16-bit floats, null-terminated text, dictionary-encoded Zstandard, truncation): such a record still reads with its metadata, and decoding the array returns `UnsupportedEncoding`;
+- MGF lookup by `SCANS`;
 - pre-release mzML drafts (0.93 and 0.99), which use their own namespaces.
 
 zmz checks what it needs to read and write correctly. Validating a file against the mzML schema and its vocabulary rules is [mzValidate](https://github.com/eneskemalergin/mzValidate)'s job.
@@ -166,9 +172,10 @@ zmz checks what it needs to read and write correctly. Validating a file against 
 - `zig build bench`: the benchmark above.
 - `zig build check-mzml -- FILE.mzML ...`: reads, decodes, and index-checks real files, then prints totals.
 - `zig build check-mgf -- FILE.mgf ...`: reads every value of real MGF files, checks the copy is byte for byte and the index agrees, then prints totals and the first malformed value.
+- `zig build check-imzml -- FILE.imzML [FILE.ibd] ...`: reads every array of real imzML pairs, compares lookups by pixel with the forward read, verifies the declared checksums, then prints totals and what it found odd.
 - `zig build vocabulary -- ...` and `zig build libm-data -- ...`: maintain the generated vocabulary and SLOF tables.
 
-CPU-specific code (AVX2 Base64 and XML text scanning, SHA-1 extensions, an x86-64-v3 zlib decoder) is chosen at run time; `-Dkernel-backend=portable` leaves it out. Builds target the baseline CPU unless you pass `-Dcpu=native`.
+CPU-specific code (AVX2 Base64 and XML text scanning, SHA-1 extensions, x86-64-v3 zlib and Zstandard decoders) is chosen at run time; `-Dkernel-backend=portable` leaves it out. Builds target the baseline CPU unless you pass `-Dcpu=native`, which also lets the compiler use your CPU's instructions everywhere, the portable backend included; results are the same either way.
 
 ## Contributing
 
@@ -176,7 +183,7 @@ Contributions are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says what a change
 
 ## License
 
-zmz is licensed under the [Apache License, Version 2.0](LICENSE). [`NOTICE`](NOTICE) carries the third-party notices: zipir, the libdeflate code zipir's decoder derives from, and Arm's `exp` and `log` tables (all MIT), and the bundled PSI-MS and Unit Ontology tables (Creative Commons Attribution 4.0). The logo and separator in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0; `NOTICE` has the details. Include `LICENSE` and `NOTICE` with source and binary distributions.
+zmz is licensed under the [Apache License, Version 2.0](LICENSE). [`NOTICE`](NOTICE) carries the third-party notices: zipir, the libdeflate code zipir's zlib decoder derives from, and Arm's `exp` and `log` tables (all MIT), the libzstd code zipir's Zstandard decoder and encoder derive from (BSD), and the bundled PSI-MS and Unit Ontology tables (Creative Commons Attribution 4.0). The logo and separator in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0; `NOTICE` has the details. Include `LICENSE` and `NOTICE` with source and binary distributions.
 
 <p align="center">
   <picture>

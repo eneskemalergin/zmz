@@ -1,6 +1,6 @@
 //! The IDs of one record kind's index entries, kept compactly and found by ID. Most mzML IDs are
 //! fixed text around integers (`controllerType=0 controllerNumber=1 scan=17`), so an ID whose text
-//! matches the previous ID's is stored as the change of each integer, one or two bytes each; any
+//! matches the previous ID's is stored as the change of each integer, a zigzag varint each; any
 //! other ID, and the first of every block, is stored whole. Decoding an ID reads at most `BLOCK`
 //! records, and reading IDs in order reads one each. A position is the ID's insertion order, so
 //! positions and the map's keys are 32 bits. The module is internal: the mzML writer, mzML's
@@ -397,6 +397,8 @@ fn readVarint(bytes: []const u8, offset: *usize) u64 {
     }
 }
 
+// --- Tests ---
+
 fn expectRoundTrip(ids: []const []const u8) !void {
     const allocator = std.testing.allocator;
     var index: IdIndex = .{};
@@ -427,7 +429,7 @@ fn expectRoundTrip(ids: []const []const u8) !void {
     try std.testing.expectEqual(ids.len, index.count());
 }
 
-test "[edge] - [mzML ID index]: gives back every ID exactly, whatever its digits" {
+test "[edge] - [ID index]: gives back every ID exactly, whatever its digits" {
     try expectRoundTrip(&.{});
     try expectRoundTrip(&.{ "", "0", "1", "a", "a0", "a1" });
     // Templates that change mid-block, digit runs that cannot change, and runs at either end.
@@ -444,6 +446,11 @@ test "[edge] - [mzML ID index]: gives back every ID exactly, whatever its digits
         "12345678901234567891",
         "123456789012345678",
         "123456789012345679",
+        // Nineteen digits stay text: neighbours this long can differ by more than an i64 holds.
+        "9999999999999999999",
+        "1000000000000000000",
+        "999999999999999999",
+        "100000000000000000",
         "0",
         "1 2 3 4 5 6 7 8",
         "1 2 3 4 5 6 7 9",
@@ -481,7 +488,7 @@ test "[edge] - [mzML ID index]: gives back every ID exactly, whatever its digits
     });
 }
 
-test "[property] - [mzML ID index]: keeps sequential IDs across many blocks and in both directions" {
+test "[property] - [ID index]: keeps sequential IDs across many blocks and in both directions" {
     const allocator = std.testing.allocator;
     var ids: std.ArrayList([]const u8) = .empty;
     defer {
@@ -508,7 +515,7 @@ test "[property] - [mzML ID index]: keeps sequential IDs across many blocks and 
     try expectRoundTrip(sequential.items);
 }
 
-test "[property] - [mzML ID index]: gives back equally long neighbours whose digit runs change in several bytes" {
+test "[property] - [ID index]: gives back equally long neighbours whose digit runs change in several bytes" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x1d1d_0001);
     const random = prng.random();
@@ -536,7 +543,7 @@ test "[property] - [mzML ID index]: gives back equally long neighbours whose dig
     }
 }
 
-test "[edge] - [mzML ID index]: tells IDs apart when their stored hashes collide" {
+test "[edge] - [ID index]: tells IDs apart when their stored hashes collide" {
     const allocator = std.testing.allocator;
     // Among this many IDs some 32-bit hashes collide; each must still be its own entry.
     const count = 200_000;
@@ -562,7 +569,19 @@ test "[edge] - [mzML ID index]: tells IDs apart when their stored hashes collide
     try std.testing.expect(index.encoded.items.len < count * 7);
 }
 
-fn idsAgainstReference(_: void, smith: *std.testing.Smith) !void {
+// A byte of a generated ID: digits most often, so IDs share templates and integers change,
+// overflow, and gain zeros.
+fn idByte(random: std.Random) u8 {
+    return switch (random.uintLessThan(u8, 19)) {
+        0...11 => random.intRangeAtMost(u8, '0', '9'),
+        12, 13 => '=',
+        14, 15 => ' ',
+        16, 17 => random.intRangeAtMost(u8, 'a', 'c'),
+        else => random.int(u8),
+    };
+}
+
+fn idsAgainstReference(random: std.Random) !void {
     const allocator = std.testing.allocator;
     var index: IdIndex = .{};
     defer index.deinit(allocator);
@@ -574,21 +593,21 @@ fn idsAgainstReference(_: void, smith: *std.testing.Smith) !void {
     }
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer seen.deinit(allocator);
-    // Digits most often, so IDs share templates and integers change, overflow, and gain zeros.
-    const weights = [_]std.testing.Smith.Weight{
-        .rangeAtMost(u8, '0', '9', 12), .value(u8, '=', 2),          .value(u8, ' ', 2),
-        .rangeAtMost(u8, 'a', 'c', 2),  .rangeAtMost(u8, 0, 255, 1),
-    };
     var buffer: [24]u8 = undefined;
-    while (added.items.len < 400 and !smith.eosWeightedSimple(1, 40)) {
-        // Often a small change to the last ID, as consecutive mzML IDs are.
-        const len = if (added.items.len != 0 and smith.boolWeighted(1, 3)) len: {
+    // About 40 IDs a run, at most 400.
+    while (added.items.len < 400 and random.uintLessThan(u8, 41) != 0) {
+        // Three times in four a small change to the last ID, as consecutive mzML IDs are.
+        const len = if (added.items.len != 0 and random.uintLessThan(u8, 4) != 0) len: {
             const last = added.items[added.items.len - 1];
             @memcpy(buffer[0..last.len], last);
             // One to four bytes, so a changed digit can sit beside other changed bytes in its run.
-            for (0..1 + smith.index(4)) |_| buffer[smith.index(last.len + 1) -| 1] = smith.valueWeighted(u8, &weights);
+            for (0..1 + random.uintLessThan(usize, 4)) |_| buffer[random.uintLessThan(usize, last.len + 1) -| 1] = idByte(random);
             break :len last.len;
-        } else smith.sliceWeightedBytes(&buffer, &weights);
+        } else len: {
+            const len = random.uintAtMost(usize, buffer.len);
+            for (buffer[0..len]) |*byte| byte.* = idByte(random);
+            break :len len;
+        };
         const id = buffer[0..len];
         const before = index.encoded.items.len;
         const prepared = index.prepare(id);
@@ -610,20 +629,20 @@ fn idsAgainstReference(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
-test "[fuzz] - [mzML ID index]: stores any IDs exactly and finds each, rejecting exactly the repeats" {
-    try std.testing.fuzz({}, idsAgainstReference, .{});
-    // Zig 0.16.0 does not build tests in fuzz mode, so ordinary runs also try seeded random inputs.
+test "[fuzz] - [ID index]: stores any IDs exactly and finds each, rejecting exactly the repeats" {
+    // Under the fuzzer, its input seeds the generator the IDs are drawn from.
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var prng = std.Random.DefaultPrng.init(smith.value(u64));
+            try idsAgainstReference(prng.random());
+        }
+    }.run, .{});
+    // Zig 0.16.0 does not build tests in fuzz mode, so ordinary runs draw from the test seed.
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
-    var bytes: [4096]u8 = undefined;
-    for (0..300) |_| {
-        const len = prng.random().uintAtMost(usize, bytes.len);
-        prng.random().bytes(bytes[0..len]);
-        var smith: std.testing.Smith = .{ .in = bytes[0..len] };
-        try idsAgainstReference({}, &smith);
-    }
+    for (0..300) |_| try idsAgainstReference(prng.random());
 }
 
-test "[failure] - [mzML ID index]: leaves the index unchanged when adding fails" {
+test "[failure] - [ID index]: leaves the index unchanged when adding fails" {
     const Check = struct {
         fn run(allocator: std.mem.Allocator) !void {
             var index: IdIndex = .{};

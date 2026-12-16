@@ -8,7 +8,7 @@
 //! - details: definitions, synonyms, xrefs, alternate IDs, replacements, consider lists, relation
 //!   modifiers, and the file's header fields;
 //! - history: the releases a term was first present and obsolete in, and its former names;
-//! - source fields: every stanza field as written, kept only by `parseObo`.
+//! - source fields: every `[Term]` stanza field as written, kept only by `parseObo`.
 //!
 //! The bundled resources (`cv.Resolver.BUNDLED`) are static. `parseObo` builds the same tables
 //! from an OBO file at run time, so a program can use a newer release than it was built with.
@@ -178,7 +178,7 @@ pub const History = struct {
     former_names: Strings = .{},
 };
 
-/// Every stanza field as written; `parseObo` keeps it, bundled resources do not.
+/// Every `[Term]` stanza field as written; `parseObo` keeps it, bundled resources do not.
 pub const Source = struct {
     fields: Lists(u32) = .{},
     tags: Strings = .{},
@@ -304,7 +304,9 @@ pub const Term = struct {
         return release(recorded, recorded.first[self.index]);
     }
 
-    /// The first recorded release the term was obsolete in, or null.
+    /// The first recorded release the term was obsolete in, including the release that added
+    /// it already obsolete; null when its history is not recorded, when no recorded release had
+    /// it obsolete, or when it was obsolete before the first recorded release.
     pub fn obsoleteSince(self: Term) ?[]const u8 {
         const recorded = self.resource.historyTables() orelse return null;
         return release(recorded, recorded.obsolete_since[self.index]);
@@ -577,7 +579,8 @@ pub const Owned = struct {
 pub const ParseError = obo.Error;
 
 /// Parses an OBO 1.2 or 1.4 file of at most `obo.MAX_BYTES` into tables that work as the bundled
-/// ones do, and keeps every stanza field as written. `identity` is copied as given; a nonempty
+/// ones do, and keeps every `[Term]` stanza field as written. `identity` is kept as given, its
+/// strings borrowed: they must outlive the result. A nonempty
 /// `source_version` must equal the file's `data-version`. A cycle in `is_a` is an error.
 pub fn parseObo(allocator: std.mem.Allocator, bytes: []const u8, identity: Identity) ParseError!*Owned {
     const owned = try allocator.create(Owned);

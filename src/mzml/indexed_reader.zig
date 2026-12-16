@@ -32,7 +32,9 @@ pub const Options = struct {
     index_bytes: usize = 256 * 1024 * 1024,
     /// Largest raw XML record span a lookup reads.
     record_span_bytes: usize = 256 * 1024 * 1024,
-    /// Bounded backward search for `indexListOffset` when opening an embedded index.
+    /// Bounded backward search for `indexListOffset` when opening an embedded index. The search
+    /// also takes a bounded number of steps for each of these bytes, and a tail that uses them up
+    /// is `MissingIndex`.
     tail_bytes: usize = 64 * 1024,
     /// Applies to headers and returned records; index building skips payload text.
     reader: StreamReader.Options = .{},
@@ -337,12 +339,18 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
     var index_start: ?u64 = null;
     var trailer_options = self.options.reader;
     trailer_options.limits = self.trailerLimits();
-    while (offsetTag(tail[0..search_end], endian)) |start| {
+    // One allowance for every candidate, spent by walking back to its tag, by checking a footer's
+    // shape, and by parsing one, so the search costs a fixed multiple of the tail whatever the
+    // tail holds.
+    var work: usize = tail.len *| TAIL_WORK;
+    while (work != 0) {
+        const start = offsetTag(tail[0..search_end], endian, &work) orelse break;
         search_end = start;
         const physical_start = tail_start + start;
         if (physical_start < prefix_len) continue;
-        if (!footerShape(tail, start, endian)) continue;
+        if (!footerShape(tail, start, endian, &work)) continue;
         const length = std.math.add(usize, prefix_len, tail.len - start) catch return error.LimitExceeded;
+        work -|= length;
         const bytes = try self.allocator.alloc(u8, length);
         defer self.allocator.free(bytes);
         @memcpy(bytes[0..prefix_len], prefix);
@@ -455,7 +463,8 @@ fn readEmbeddedEntries(
     var cursor = try xml.Cursor.init(self.allocator, input, limits.attributes, limits.attribute_bytes);
     defer cursor.deinit();
     errdefer |err| {
-        self.capture(err, if (cursor.failure != null) .xml else .index, Diagnostic.xmlDetail(&cursor));
+        // An index fault keeps the XML rule broken at the stored offset, when one was, as its detail.
+        self.capture(err, if (cursor.failure != null and err != error.InvalidIndex) .xml else .index, Diagnostic.xmlDetail(&cursor));
         self.failure.?.location = .{ .input_event = cursor.offset };
         self.failure.?.translate(index_start, self.size - index_start, prefix_length);
     }
@@ -463,8 +472,16 @@ fn readEmbeddedEntries(
     defer text.deinit(self.allocator);
     try cursor.advance(false);
     _ = try indexStart(&cursor, .indexed_mzml);
-    try cursor.advance(false);
-    _ = try indexStart(&cursor, .index_list);
+    // The stored offset must lead to the index list's opening tag. Text, another element, or
+    // markup that does not parse there is the offset's fault, not the document's.
+    cursor.advance(false) catch |err| return switch (err) {
+        error.InvalidXml, error.InvalidEncoding => error.InvalidIndex,
+        else => err,
+    };
+    _ = indexStart(&cursor, .index_list) catch |err| return switch (err) {
+        error.InvalidStructure, error.UnexpectedEnd => error.InvalidIndex,
+        else => err,
+    };
     var seen = [_]bool{ false, false };
     try cursor.advance(false);
     while ((cursor.current orelse return error.UnexpectedEnd).data == .start_element) {
@@ -542,8 +559,10 @@ fn indexText(self: *IndexedReader, cursor: *xml.Cursor, text: *std.ArrayList(u8)
     return text.items;
 }
 
-// This only finds candidates. The XML cursor parses the candidate and complete trailer.
-fn offsetTag(bytes: []const u8, endian: ?std.builtin.Endian) ?usize {
+// This only finds candidates. The XML cursor parses the candidate and complete trailer. Each
+// code unit walked back over a prefix takes one step from `work`, and the search ends when none
+// is left.
+fn offsetTag(bytes: []const u8, endian: ?std.builtin.Endian, work: *usize) ?usize {
     const name = "indexListOffset";
     var encoded: [name.len * 2]u8 = undefined;
     const width: usize = if (endian != null) 2 else 1;
@@ -560,21 +579,33 @@ fn offsetTag(bytes: []const u8, endian: ?std.builtin.Endian) ?usize {
         if (preceding == '<') return before;
         if (preceding != ':') continue;
         while (before >= width) {
+            if (work.* == 0) return null;
+            work.* -= 1;
             before -= width;
             const unit = codeUnit(bytes, before, endian);
             if (unit == '<') return before;
             if (unit == '/' or unit == '>' or unit <= ' ') break;
         }
+        // The walk met no '<', so a name it passed over would walk to the same place and be
+        // refused too: the search goes on before it, and each byte is walked once.
+        end = before;
     }
     return null;
 }
 
+// The steps the embedded-index search may spend per byte of the tail it searches. A file's own
+// footer is checked in one pass over what follows it, and a stray candidate fails at its first
+// wrong tag, so the allowance runs out only on a tail built to be searched again and again; the
+// search then ends without an index.
+const TAIL_WORK = 8;
+
 // Whether the tail from an indexListOffset candidate has the only shape a footer can have:
 // the offset, fileChecksum, and the end of indexedmzML, apart only by whitespace, comments, and
-// processing instructions, then nothing else. A decoy fails at its first wrong tag, so the
-// search stays linear in the tail; the parse that follows still decides.
-fn footerShape(bytes: []const u8, start: usize, endian: ?std.builtin.Endian) bool {
-    var shape: FooterShape = .{ .bytes = bytes, .endian = endian, .position = start };
+// processing instructions, then nothing else. Each code unit passed takes one step from `work`,
+// which every candidate shares, and the check fails when none is left; the parse that follows
+// still decides.
+fn footerShape(bytes: []const u8, start: usize, endian: ?std.builtin.Endian, work: *usize) bool {
+    var shape: FooterShape = .{ .bytes = bytes, .endian = endian, .position = start, .work = work };
     return shape.element("indexListOffset") and shape.space() and
         shape.element("fileChecksum") and shape.space() and
         shape.tag(true, "indexedmzML") != .none and shape.space() and shape.position == bytes.len;
@@ -584,19 +615,23 @@ const FooterShape = struct {
     bytes: []const u8,
     endian: ?std.builtin.Endian,
     position: usize,
+    // Steps left, shared with the other candidates of the search.
+    work: *usize,
 
     fn width(self: *const FooterShape) usize {
         return if (self.endian != null) 2 else 1;
     }
 
+    // Null at the end of the input, and once no steps are left, which ends every scan.
     fn peek(self: *const FooterShape, ahead: usize) ?u16 {
         const offset = self.position + ahead * self.width();
-        if (offset + self.width() > self.bytes.len) return null;
+        if (self.work.* == 0 or offset + self.width() > self.bytes.len) return null;
         return codeUnit(self.bytes, offset, self.endian);
     }
 
     fn skip(self: *FooterShape, units: usize) void {
         self.position += units * self.width();
+        self.work.* -|= units;
     }
 
     fn startsWith(self: *const FooterShape, text: []const u8) bool {
@@ -621,8 +656,11 @@ const FooterShape = struct {
             if (unit == ' ' or unit == '\t' or unit == '\r' or unit == '\n') {
                 self.skip(1);
             } else if (self.startsWith("<!--")) {
+                // From past the opener: the text of "<!-->" has not ended.
+                self.skip(4);
                 if (!self.skipPast("-->")) return false;
             } else if (self.startsWith("<?")) {
+                self.skip(2);
                 if (!self.skipPast("?>")) return false;
             } else break;
         }
@@ -650,7 +688,7 @@ const FooterShape = struct {
         }
         const name_start = self.position;
         while (self.peek(0)) |unit| : (self.skip(1)) {
-            if (unit == '>' or unit == '/' or unit == ' ' or unit == '\t' or unit == '\r' or unit == '\n') break;
+            if (unit == '>' or unit == '/' or unit == '<' or unit == ' ' or unit == '\t' or unit == '\r' or unit == '\n') break;
         }
         const units = (self.position - name_start) / self.width();
         if (units < name.len) return .none;
@@ -903,4 +941,41 @@ fn copy(self: *IndexedReader, bytes: []const u8) Error![]const u8 {
 
 fn kindIndex(kind: model.Kind) usize {
     return if (kind == .spectrum) 0 else 1;
+}
+
+// --- Tests ---
+
+test "[regression] - [mzML index]: leaves the build reader's cursor on no input once the chromatogram list is found" {
+    // An embedded index with a spectrum and a chromatogram: the chromatogram list is found by
+    // reading on from the last spectrum, through an input that lives only for that step.
+    const head = "<indexedmzML xmlns='http://psi.hupo.org/ms/mzml'><mzML xmlns='http://psi.hupo.org/ms/mzml'><run id='r'><spectrumList count='1'>";
+    const spectrum = "<spectrum id='s' index='0' defaultArrayLength='0'/>";
+    const between = "</spectrumList><chromatogramList count='1'>";
+    const chromatogram = "<chromatogram id='c' index='0' defaultArrayLength='0'/>";
+    const close = "</chromatogramList></run></mzML>";
+    const document = head ++ spectrum ++ between ++ chromatogram ++ close ++ std.fmt.comptimePrint(
+        "<indexList count='2'><index name='spectrum'><offset idRef='s'>{d}</offset></index>" ++
+            "<index name='chromatogram'><offset idRef='c'>{d}</offset></index></indexList>" ++
+            "<indexListOffset>{d}</indexListOffset><fileChecksum>0000000000000000000000000000000000000000</fileChecksum></indexedmzML>",
+        .{ head.len, head.len + spectrum.len + between.len, head.len + spectrum.len + between.len + chromatogram.len + close.len },
+    );
+    const allocator = std.testing.allocator;
+    var self: IndexedReader = .{
+        .allocator = allocator,
+        .arena = .init(allocator),
+        .source = .{ .bytes = document },
+        .options = .{},
+        .size = document.len,
+        .remaining = (Options{}).index_bytes,
+    };
+    defer self.deinit();
+    var input = std.Io.Reader.fixed(document);
+    var reader = try Engine.init(allocator, &input, .{ .payload = .skip });
+    defer reader.deinit();
+    _ = try reader.readHeader();
+    try self.openEmbedded(&reader);
+    try std.testing.expectEqual(@as(usize, 2), self.entryCount());
+    try std.testing.expectEqual(model.Kind.chromatogram, self.entryAt(1).?.kind);
+    // The step's input is gone; a cursor still pointing at it would read freed stack.
+    try std.testing.expect(reader.cursor.source.reader == null);
 }

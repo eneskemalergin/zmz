@@ -840,10 +840,13 @@ pub const Cursor = struct {
         return result;
     }
 
+    // Names of one tag nearly always differ in length or first byte (mzML's `cvRef` and `value`,
+    // `accession` and `unitCvRef`), so those two are compared before the bytes.
     fn hasAttribute(self: *const Cursor, bytes: []const u8, name: NameRange) bool {
         const raw = bytes[name.start..][0..name.len];
         for (self.attribute_ranges.items) |previous| {
-            if (std.mem.eql(u8, bytes[previous.name.start..][0..previous.name.len], raw)) return true;
+            if (previous.name.len != raw.len or bytes[previous.name.start] != raw[0]) continue;
+            if (std.mem.eql(u8, bytes[previous.name.start..][0..raw.len], raw)) return true;
         }
         return false;
     }
@@ -1739,6 +1742,29 @@ noinline fn textRunAvx2(bytes: []const u8) usize {
     return if (mask == 0xffff_ffff) offset else offset + @ctz(~mask);
 }
 
+// Copies with two overlapping 8- or 4-byte loads and stores, or byte copies below 4 bytes, instead
+// of a call: names and values are mostly under 16 bytes, where calling memcpy costs more than the
+// copy. Longer slices use memcpy.
+inline fn copyShort(destination: [*]u8, source: []const u8) void {
+    const n = source.len;
+    if (n > 16) return @memcpy(destination[0..n], source);
+    if (n >= 8) {
+        const head = std.mem.readInt(u64, source[0..8], .little);
+        const tail = std.mem.readInt(u64, source[n - 8 ..][0..8], .little);
+        std.mem.writeInt(u64, destination[0..8], head, .little);
+        std.mem.writeInt(u64, destination[n - 8 ..][0..8], tail, .little);
+    } else if (n >= 4) {
+        const head = std.mem.readInt(u32, source[0..4], .little);
+        const tail = std.mem.readInt(u32, source[n - 4 ..][0..4], .little);
+        std.mem.writeInt(u32, destination[0..4], head, .little);
+        std.mem.writeInt(u32, destination[n - 4 ..][0..4], tail, .little);
+    } else if (n != 0) {
+        destination[0] = source[0];
+        destination[n / 2] = source[n / 2];
+        destination[n - 1] = source[n - 1];
+    }
+}
+
 fn ordinaryAttributeRun(bytes: []const u8, quote: u8) usize {
     return ordinaryRun(16, bytes, .{ quote, '&', '<' });
 }
@@ -2156,6 +2182,8 @@ pub const Writer = struct {
 
     // Any prefix must have a declaration before the element's content is written.
     pub fn startElement(self: *Writer, name: []const u8) WriterError!void {
+        // A failed writer returns its failure whatever the name is.
+        try self.checkAny();
         try self.checkInput(name);
         validateQName(name) catch |err| return self.fail(err);
         return self.startElementTrusted(name);
@@ -2204,6 +2232,19 @@ pub const Writer = struct {
         for (self.namespace_bindings.items[frame.binding_start..]) |binding| {
             if (std.mem.eql(u8, self.namespace_bytes.items[binding.prefix_start..][0..binding.prefix_len], actual_prefix))
                 return self.fail(error.DuplicateAttribute);
+        }
+        // A declaration binds its prefix for the whole tag, so one that follows an attribute with
+        // that prefix would move the attribute out of the namespace it was checked in.
+        if (prefix != null) {
+            var position = frame.attribute_start;
+            while (position < self.attribute_names.items.len) {
+                const length = std.mem.bytesToValue(usize, self.attribute_names.items[position..][0..@sizeOf(usize)]);
+                position += @sizeOf(usize);
+                const name = self.attribute_names.items[position..][0..length];
+                if (name.len > actual_prefix.len and name[actual_prefix.len] == ':' and std.mem.startsWith(u8, name, actual_prefix))
+                    return self.fail(error.InvalidNamespace);
+                position += length;
+            }
         }
         const prefix_start = self.namespace_bytes.items.len;
         self.namespace_bytes.appendSlice(self.allocator, actual_prefix) catch return self.fail(error.OutOfMemory);
@@ -2454,7 +2495,7 @@ pub const Writer = struct {
         const next = std.math.add(u64, self.logical_offset, total) catch return self.fail(error.LimitExceeded);
         var position: usize = 0;
         inline for (parts) |part| {
-            @memcpy(available[position..][0..part.len], part);
+            if (@TypeOf(part) == []const u8) copyShort(available[position..].ptr, part) else @memcpy(available[position..][0..part.len], part);
             position += part.len;
         }
         self.sink.advance(total);
@@ -3348,6 +3389,41 @@ test "[failure] - [mzML XML writer]: keeps duplicate-attribute failures sticky" 
     try std.testing.expectError(error.DuplicateAttribute, writer.text("later"));
 }
 
+test "[failure] - [mzML XML writer]: returns its stored failure before it judges a later call's arguments" {
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var writer = Writer.init(std.testing.allocator, &output.writer, .{});
+    defer writer.deinit();
+    try writer.startDocument();
+    try writer.startElement("root");
+    try writer.attribute("id", "a");
+    try std.testing.expectError(error.DuplicateAttribute, writer.attribute("id", "b"));
+    const written = output.written().len;
+    // Each of these would be refused for its own argument on a writer that had not failed.
+    try std.testing.expectError(error.DuplicateAttribute, writer.startElement("1bad"));
+    try std.testing.expectError(error.DuplicateAttribute, writer.startElement(""));
+    try std.testing.expectError(error.DuplicateAttribute, writer.startElement(output.written()[0..4]));
+    try std.testing.expectError(error.DuplicateAttribute, writer.attribute("1bad", "x"));
+    try std.testing.expectError(error.DuplicateAttribute, writer.namespace("1bad", "urn:x"));
+    try std.testing.expectError(error.DuplicateAttribute, writer.text(output.written()[0..4]));
+    try std.testing.expectEqual(written, output.written().len);
+}
+
+test "[failure] - [mzML XML writer]: has no byte offset after a sink failure" {
+    // A fixed sink with room for part of the tag: the sink may have taken some of a failed write,
+    // so no offset is a true count.
+    var output: [64]u8 = undefined;
+    var sink = std.Io.Writer.fixed(&output);
+    var writer = Writer.init(std.testing.allocator, &sink, .{});
+    defer writer.deinit();
+    try writer.startDocument();
+    try writer.startElement("mzML");
+    try std.testing.expect(writer.byteOffset() != null);
+    try std.testing.expectError(error.WriteFailed, writer.attribute("id", "a" ** 80));
+    try std.testing.expectEqual(@as(?u64, null), writer.byteOffset());
+    try std.testing.expectError(error.WriteFailed, writer.endElement());
+}
+
 test "[property] - [mzML XML writer]: gives the same bytes and offsets at every sink buffer size" {
     // A sink whose small buffer drains into one list, so writes stop fitting at every point.
     const Collect = struct {
@@ -3457,6 +3533,46 @@ test "[failure] - [mzML XML writer]: rejects undeclared namespace names" {
         try writer.startElement("p:child");
         try std.testing.expectError(error.InvalidNamespace, writer.endElement());
     }
+}
+
+test "[failure] - [mzML XML writer]: refuses to rebind a prefix an attribute of the same tag used" {
+    var output: [256]u8 = undefined;
+    var sink = std.Io.Writer.fixed(&output);
+    var writer = Writer.init(std.testing.allocator, &sink, .{});
+    defer writer.deinit();
+
+    try writer.startDocument();
+    try writer.startElement("mzML");
+    try writer.namespace(null, NAMESPACE);
+    try writer.namespace("p", "urn:outer");
+    try writer.startElement("run");
+    try writer.attribute("id", "r");
+    try writer.attribute("p:note", "keep");
+    // A prefix no attribute of this tag used may still be declared after them, and then used.
+    try writer.namespace("q", "urn:q");
+    try writer.attribute("q:later", "1");
+    try std.testing.expectError(error.InvalidNamespace, writer.namespace("p", "urn:inner"));
+    // The refusal stops the writer: a call that would have passed returns it too.
+    try std.testing.expectError(error.InvalidNamespace, writer.attribute("q:more", "2"));
+}
+
+test "[integration] - [mzML XML writer]: a prefix declared after other attributes of its tag binds the ones that follow" {
+    var output: [256]u8 = undefined;
+    var sink = std.Io.Writer.fixed(&output);
+    var writer = Writer.init(std.testing.allocator, &sink, .{});
+    defer writer.deinit();
+
+    try writer.startDocument();
+    try writer.startElement("mzML");
+    try writer.namespace(null, NAMESPACE);
+    try writer.startElement("run");
+    try writer.attribute("id", "r");
+    try writer.namespace("q", "urn:q");
+    try writer.attribute("q:later", "1");
+    try writer.endElement();
+    try writer.endElement();
+    try writer.endDocument();
+    try std.testing.expect(std.mem.indexOf(u8, sink.buffered(), "<run id=\"r\" xmlns:q=\"urn:q\" q:later=\"1\"/>") != null);
 }
 
 test "[failure] - [mzML XML cursor]: rejects a lone UTF-16 surrogate after the root" {

@@ -204,8 +204,8 @@ pub fn number(self: *Builder, parameter: cv.Param, value: f64) copy.Error!cv.Par
 
 /// Builds array metadata for `count` values the writer pulls from `next` in pieces while it
 /// writes the record, so the caller never holds the array whole (`Writer.ValueStream`). The
-/// metadata is as `prepareArray` builds it. Numpress, which needs the whole array, is
-/// `InvalidOptions`; zlib needs `encoder` and file output.
+/// metadata is as `prepareArray` builds it. Numpress and the shuffle, which need the whole
+/// array, are `InvalidOptions`; zlib and Zstandard need `encoder` and file output.
 pub fn prepareStreamArray(
     self: *Builder,
     comptime T: type,
@@ -216,9 +216,9 @@ pub fn prepareStreamArray(
     next: *const fn (?*anyopaque) Writer.NextError!?arrays.Values,
 ) (ArrayError || error{InvalidOptions})!PreparedArray {
     try checkArrayOptions(options);
-    if (options.encoding.pipeline.isNumpress()) return error.InvalidOptions;
+    if (options.encoding.pipeline.isNumpress() or options.encoding.pipeline.isShuffled()) return error.InvalidOptions;
     if (options.encoding.fixed_point != null) return error.UnexpectedFixedPoint;
-    if (options.encoding.pipeline.hasZlib() and encoder == null) return error.MissingCompressor;
+    if (options.encoding.pipeline.compression() != .none and encoder == null) return error.MissingCompressor;
     return .{
         .array = try self.arrayMetadata(T, count, options),
         .payload = .{ .stream = .{
@@ -576,13 +576,11 @@ fn reencodedParams(
     limit: usize,
 ) ReencodedArrayError!ParamCount {
     var result: ParamCount = .{};
+    var work: usize = cv.EXPANSION_WORK;
     for (params, 0..) |entry, position| {
         if (entry == .group_ref and (entry.group_ref.xml != null or replacements != null)) {
             const id = entry.group_ref.ref orelse return error.MissingGroup;
-            const entries = entries: {
-                for (groups) |group| if (cv.sameId(id, group.id)) break :entries group.entries;
-                return error.MissingGroup;
-            };
+            const entries = try referencedGroup(entry.group_ref, id, groups, &work);
             var retained = entry;
             if (changedGroupEncoding(entries, target)) |key| {
                 retained.group_ref.ref = replacement: {
@@ -608,6 +606,22 @@ fn reencodedParams(
         }
     }
     return result;
+}
+
+// The group a reference names, found as `cv.EffectiveIterator` finds it: the group at the
+// reference's position when its ID matches, otherwise the one group with that ID, a repeated ID
+// being `DuplicateGroup`. Each comparison spends one unit of `work`.
+fn referencedGroup(ref: cv.GroupRef, id: []const u8, groups: []const cv.Group, work: *usize) cv.ExpansionError![]const cv.Entry {
+    if (ref.position) |hint| if (hint < groups.len and cv.sameId(id, groups[hint].id)) return groups[hint].entries;
+    var found: ?[]const cv.Entry = null;
+    for (groups) |group| {
+        if (work.* == 0) return error.ExpansionLimit;
+        work.* -= 1;
+        if (!cv.sameId(id, group.id)) continue;
+        if (found != null) return error.DuplicateGroup;
+        found = group.entries;
+    }
+    return found orelse error.MissingGroup;
 }
 
 fn makeCopier(self: *Builder) copy.Copier {

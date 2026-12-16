@@ -160,3 +160,69 @@ test "[integration] - [mzML ownership]: copies optional text and bounds storage 
     defer exact.deinit();
     try std.testing.expectEqualStrings("x", exact.value.id);
 }
+
+// The smallest byte limit that copies `source`, found by halving, and the copy at one byte less.
+fn smallestLimit(comptime Owner: type, source: anytype) !usize {
+    var low: usize = 0;
+    var high: usize = 1 << 20;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        if (Owner.init(std.testing.allocator, source, .{ .bytes = middle })) |copy| {
+            var owned = copy;
+            owned.deinit();
+            high = middle;
+        } else |err| {
+            try std.testing.expectEqual(error.LimitExceeded, err);
+            low = middle + 1;
+        }
+    }
+    return low;
+}
+
+test "[failure] - [mzML ownership]: a limit one byte short of a nested record or header fails cleanly" {
+    var input = std.Io.Reader.fixed(support.DOCUMENT);
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    const header = (try reader.readHeader()).*;
+    const record = (try reader.nextRecord()).?;
+    // A record with parameters, groups, attributes, and arrays, and a header with every part:
+    // the limit fails partway through, where the testing allocator would see a leak.
+    inline for (.{ .{ mzml.owned.Record, record }, .{ mzml.owned.Header, header } }) |case| {
+        const exact = try smallestLimit(case[0], case[1]);
+        try std.testing.expect(exact > 0);
+        try std.testing.expectError(error.LimitExceeded, case[0].init(std.testing.allocator, case[1], .{ .bytes = exact - 1 }));
+        var copy = try case[0].init(std.testing.allocator, case[1], .{ .bytes = exact });
+        copy.deinit();
+    }
+}
+
+test "[failure] - [mzML ownership]: a header whose parameter group has no ID is a missing attribute" {
+    const groups = [_]mzml.model.Node{.{ .kind = .referenceable_param_group }};
+    const lists = [_]mzml.model.Node{.{ .kind = .referenceable_param_group_list, .children = &groups }};
+    const header: mzml.model.Header = .{ .document = .{ .kind = .mzml, .children = &lists }, .run = .{ .kind = .run } };
+    try std.testing.expectError(error.MissingAttribute, mzml.owned.Header.init(std.testing.allocator, header, .{}));
+}
+
+test "[unit] - [mzML ownership]: a record or item copy lists the errors it can return, a header copy its own" {
+    const names = struct {
+        fn of(comptime Owner: type) []const []const u8 {
+            const set = @typeInfo(@typeInfo(@typeInfo(@TypeOf(Owner.init)).@"fn".return_type.?).error_union.error_set).error_set.?;
+            comptime var result: [set.len][]const u8 = undefined;
+            inline for (set, 0..) |member, i| result[i] = member.name;
+            const final = result;
+            return &final;
+        }
+        fn has(comptime Owner: type, name: []const u8) bool {
+            for (comptime of(Owner)) |member| if (std.mem.eql(u8, member, name)) return true;
+            return false;
+        }
+    };
+    // Only a header is checked for the attributes its lists need.
+    try std.testing.expect(names.has(mzml.owned.Header, "MissingAttribute"));
+    inline for (.{ mzml.owned.Record, mzml.owned.Item }) |Owner| {
+        try std.testing.expect(!names.has(Owner, "MissingAttribute"));
+        try std.testing.expect(names.has(Owner, "OutOfMemory"));
+        try std.testing.expect(names.has(Owner, "LimitExceeded"));
+        try std.testing.expectEqual(@as(usize, 2), comptime names.of(Owner).len);
+    }
+}

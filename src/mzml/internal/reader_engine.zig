@@ -4,6 +4,7 @@
 //! `StreamReader`; everything else here serves the readers only.
 
 const std = @import("std");
+const Arena = @import("arena.zig");
 const cv = @import("../../cv/source.zig");
 const encoding = @import("../../binary/encoding.zig");
 const xml = @import("../../xml/mzml_adapter.zig");
@@ -617,7 +618,7 @@ pub fn parseFooter(
 }
 
 // Locates a chromatogram-list opening after the final indexed spectrum. The caller supplies
-// original ancestors and source bytes.
+// original ancestors and source bytes; the cursor is left on no input.
 pub fn resumeFollowingList(
     self: *Engine,
     input: *std.Io.Reader,
@@ -631,6 +632,8 @@ pub fn resumeFollowingList(
     const replacement = try xml.Cursor.init(self.allocator, input, self.options.limits.attributes, self.options.limits.attribute_bytes);
     self.cursor.deinit();
     self.cursor = replacement;
+    // The input is the caller's for this call only; the cursor must not keep it.
+    defer self.cursor.detachFragment();
     errdefer |err| self.fail(err, .open_index);
     try self.cursor.advance(false);
     for (0..ancestors) |_| {
@@ -663,7 +666,7 @@ const FragmentTarget = struct { kind: model.Kind, id: []const u8 };
 
 // Parsed indexed-wrapper children. Release its arena once.
 const ParsedFooter = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: Arena,
     nodes: [2]model.Node,
 };
 
@@ -725,7 +728,8 @@ fn releaseScratch(self: *Engine) void {
 
 // The most retained binary text reserved from its declared encodedLength before the first
 // fragment arrives; longer text grows as it is appended. It covers the largest arrays of common
-// instrument files, while a declaration that lies cannot make a record reserve more.
+// instrument files, while a declaration that lies cannot make an array reserve more, and the
+// unused part of each reservation counts against the room later arrays of the record may reserve.
 const RESERVE_BYTES = 2 * 1024 * 1024;
 
 // An element's text events, one logical fragment per next(). DecodedArrays pulls binary text
@@ -819,7 +823,7 @@ fn parseNodeFor(
             // Reserved once, from a declaration that is never trusted for more than RESERVE_BYTES.
             if (retain_text) if (hint) |declared| try source.text.ensureTotalCapacityPrecise(
                 storage.arena.allocator(),
-                @min(declared, self.options.limits.binary_text_bytes, storage.limit -| storage.used, RESERVE_BYTES),
+                @min(declared, self.options.limits.binary_text_bytes, storage.limit -| storage.used -| storage.unused, RESERVE_BYTES),
             );
         }
         if (kind_value == .binary and self.decode_binary) {
@@ -830,6 +834,7 @@ fn parseNodeFor(
         self.cursor.text_pieces = false;
         if (source.retain) {
             storage.used += source.text.items.len;
+            storage.unused +|= source.text.capacity - source.text.items.len;
             node.text = source.text.items;
         }
     } else {
@@ -912,6 +917,13 @@ fn parseNodeFor(
                         self.failure.?.element = .binary_data_array;
                         return @as(Error!model.Node, err);
                     };
+                    // The array's role is read from all of its parameters, as it is for a record
+                    // read first and decoded after.
+                    self.decoded_arrays.?.setRole(model.arrayRole(node, self.header.groups) catch |err| {
+                        self.capture(err, .array, .none);
+                        self.failure.?.element = .binary_data_array;
+                        return @as(Error!model.Node, err);
+                    });
                 }
                 continue;
             }
@@ -1107,7 +1119,9 @@ fn copyParamAttributes(
     return result;
 }
 
-fn parameterAttribute(name: *const xml.ExpandedName, selected: ParamKind) ?std.meta.FieldEnum(ParamAttributes) {
+// Inline: called for every attribute of every parameter, and as a call its optional result went
+// through the stack as two byte stores read back as one word, a store-forwarding stall on each.
+inline fn parameterAttribute(name: *const xml.ExpandedName, selected: ParamKind) ?std.meta.FieldEnum(ParamAttributes) {
     if (name.namespace_uri != null) return null;
     const field = inline for (PARAM_ATTRIBUTES) |entry| {
         if (std.mem.eql(u8, name.local, entry[0])) break entry[1];
@@ -1325,7 +1339,7 @@ const FragmentBuffer = struct {
 };
 
 const Storage = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: Arena,
     limit: usize,
     used: usize = 0,
     nodes: usize = 0,
@@ -1335,18 +1349,23 @@ const Storage = struct {
     needed: ?usize = null,
     // Counts resets, so a slice cached from this storage is not reused after one.
     resets: usize = 0,
+    // Capacity reserved for retained binary text and left unused, which later reservations leave
+    // room for, so the record's reservations stay within its limit. Not part of `used`: the
+    // limit's verdict counts stored bytes.
+    unused: usize = 0,
 
     fn init(allocator: std.mem.Allocator, limit: usize) Storage {
         return .{ .arena = .init(allocator), .limit = limit };
     }
 
     fn reset(self: *Storage) void {
-        _ = self.arena.reset(.{ .retain_with_limit = RETAINED_BYTES });
+        self.arena.reset(RETAINED_BYTES);
         self.used = 0;
         self.nodes = 0;
         self.arrays = 0;
         self.exceeded = false;
         self.needed = null;
+        self.unused = 0;
         self.resets +%= 1;
     }
 

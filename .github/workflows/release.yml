@@ -1,7 +1,8 @@
 name: Release
 
-# On a vX.Y.Z tag: check the tag against build.zig.zon, CHANGELOG.md, and main, and require main's
-# CI to have passed on the tagged commit before anything else runs. Then run the release gate on
+# On a vX.Y.Z tag: check the tag against build.zig.zon, CHANGELOG.md, and main, check that it is
+# annotated and signed, and require main's CI to have passed on the tagged commit before anything
+# else runs. Then run the release gate on
 # that commit, build the source package and test it as a fresh dependency, and publish a GitHub
 # release with the changelog entry as its notes. A draft comes first, so a failed upload or
 # attestation can be re-run without a half-published release.
@@ -46,6 +47,26 @@ jobs:
           grep -Eq "^## \[${version//./\\.}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md ||
             { echo "::error::CHANGELOG.md needs a dated entry: ## [${version}] - YYYY-MM-DD"; exit 1; }
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
+      - name: Check the tag is annotated and signed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # A lightweight tag points at the commit itself; an annotated tag is an object of its own.
+          ref="$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" --jq '.object.type + " " + .object.sha')"
+          read -r kind sha <<< "${ref}"
+          [ "${kind}" = tag ] || { echo "::error::${TAG} is a lightweight tag; release from an annotated, signed tag"; exit 1; }
+          # GitHub verifies a signature only against keys registered on an account, so one it cannot
+          # verify is a warning; a tag with no signature at all stops the release.
+          verification="$(gh api "repos/${GH_REPO}/git/tags/${sha}" --jq '"\(.verification.verified) \(.verification.reason)"')"
+          read -r verified reason <<< "${verification}"
+          [ "${reason}" != unsigned ] || { echo "::error::${TAG} is not signed"; exit 1; }
+          if [ "${verified}" = true ]; then
+            echo "${TAG} is signed, and GitHub verified the signature"
+          else
+            echo "::warning::${TAG} is signed, but GitHub could not verify the signature (${reason})"
+          fi
       - name: Check the tag is on main
         env:
           GH_TOKEN: ${{ github.token }}

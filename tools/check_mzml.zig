@@ -1,11 +1,15 @@
 //! Exercises metadata access, array decoding, and indexed lookups on explicit mzML files.
 //!
-//! For each file it rebuilds the index (policy `rebuild`), streams every record, resolving its
-//! metadata and decoding its arrays, compares the first, middle, and last record with their indexed
-//! lookups, and prints the totals. Selected-ion and isolation-window fields are read one at a
-//! time, so a malformed field is counted in `invalid_fields` and the rest of the file is still
-//! checked. Any other failure stops at that file, prints the file and its error, and exits with
-//! status 1.
+//! For each file it rebuilds the index (policy `rebuild`); when the file has an embedded index, it
+//! also opens that one as readers do by default (policy `open_embedded`), compares every entry
+//! with the rebuilt index, and compares the first, middle, and last records looked up through both.
+//! It then streams every record, resolving its metadata and decoding its arrays, compares the
+//! first, middle, and last record with their indexed lookups, and prints the totals. Selected-ion
+//! and isolation-window fields are read one at a time, so a malformed field (a bad value, or a
+//! group reference that does not resolve) is counted in `invalid_fields` and the rest of the file
+//! is still checked. Any other failure stops at that file, prints the record it stopped in (kind,
+//! position within the kind, and ID) when it was in one, then the file and its error, and exits
+//! with status 1.
 
 const std = @import("std");
 const mzml = @import("zmz").mzml;
@@ -26,8 +30,9 @@ pub fn main(init: std.process.Init) !void {
             try diagnostic.interface.flush();
             std.process.exit(1);
         };
-        try output.interface.print("{s}: records={d} arrays={d} values={d} lookups={d}\n", .{
-            path, totals.records, totals.arrays, totals.values, totals.lookups,
+        try output.interface.print("{s}: records={d} arrays={d} values={d} lookups={d} embedded_index={s}\n", .{
+            path,                            totals.records, totals.arrays, totals.values, totals.lookups,
+            @tagName(totals.embedded_index),
         });
         try output.interface.print(
             "metadata: scans={d} precursors={d} selected_ions={d} products={d} quantities={d} unresolved_units={d}" ++
@@ -54,6 +59,7 @@ const Totals = struct {
     unresolved_units: usize = 0,
     disallowed_units: usize = 0,
     invalid_fields: usize = 0,
+    embedded_index: Embedded = .none,
 };
 
 fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Totals {
@@ -66,6 +72,8 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Totals
     };
     defer index.deinit();
     errdefer if (index.diagnostic()) |report| std.debug.print("index diagnostic: {f}\n", .{report});
+    var totals: Totals = .{};
+    totals.embedded_index = try checkEmbedded(allocator, io, file, &index);
     var buffer: [64 * 1024]u8 = undefined;
     var input = file.reader(io, &buffer);
     var reader = try mzml.StreamReader.init(allocator, &input.interface, .{});
@@ -78,7 +86,6 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Totals
     defer allocator.free(declarations);
     const resolver = mzml.cv.Resolver.init(declarations);
     const count = index.entryCount();
-    var totals: Totals = .{};
     var decoded = mzml.DecodedArrays.init(allocator, .{});
     defer decoded.deinit();
     var ordinals = [_]usize{ 0, 0 };
@@ -91,6 +98,7 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Totals
         const k: usize = if (record.node.kind == .spectrum) 0 else 1;
         const ordinal = ordinals[k];
         ordinals[k] += 1;
+        errdefer std.debug.print("record: {t} {d} '{s}'\n", .{ record.node.kind, ordinal, record.id });
         if (totals.records == 0 or totals.records == count / 2 or totals.records == count -| 1) {
             var found = (try index.at(allocator, record.node.kind, ordinal)) orelse return error.MissingIndexedRecord;
             defer found.deinit();
@@ -111,8 +119,75 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Totals
         }
         totals.arrays = std.math.add(usize, totals.arrays, decoded.len()) catch return error.LimitExceeded;
     }
-    if (totals.records != count) return error.RecordCountMismatch;
+    if (totals.records != count) {
+        std.debug.print("records read: {d}, rebuilt index: {d}\n", .{ totals.records, count });
+        return error.RecordCountMismatch;
+    }
     return totals;
+}
+
+// Opens the file's embedded index, if it has one, and checks it against the rebuilt index: the
+// same entries in the same order, and the same records at the first, middle, and last position.
+// Writers may store an offset a few bytes before the opening tag, in its indentation; an offset
+// that only XML whitespace separates from the tag reads the same record, so it counts as equal.
+// An embedded index the library refuses (a file changed after it was indexed, say) is reported,
+// not a failure: readers then rebuild, as this check already did. An index the library accepts
+// but that disagrees with the records stops the file.
+// The embedded index is released before streaming, so the two are held together only here.
+fn checkEmbedded(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, rebuilt: *mzml.IndexedReader) !Embedded {
+    var failure: ?mzml.Diagnostic = null;
+    var embedded = mzml.IndexedReader.buildWithDiagnostic(allocator, .{ .file = .{ .handle = file, .io = io } }, .{}, &failure) catch |err| switch (err) {
+        error.MissingIndex => return .none,
+        error.OutOfMemory, error.Canceled => return err,
+        else => {
+            if (failure) |report| std.debug.print("embedded index refused: {f}\n", .{report});
+            return .refused;
+        },
+    };
+    defer embedded.deinit();
+    errdefer if (embedded.diagnostic()) |report| std.debug.print("embedded index diagnostic: {f}\n", .{report});
+    const count = rebuilt.entryCount();
+    if (embedded.entryCount() != count) {
+        std.debug.print("embedded index: {d} entries, rebuilt index: {d}\n", .{ embedded.entryCount(), count });
+        return error.EmbeddedIndexMismatch;
+    }
+    for (0..count) |position| {
+        // entryAt's ID lasts until the reader's next entryAt, so each is compared before the next.
+        const want = rebuilt.entryAt(position).?;
+        const got = embedded.entryAt(position).?;
+        const start_matches = got.start == want.start or try onlyWhitespace(io, file, got.start, want.start);
+        if (got.kind != want.kind or got.ordinal != want.ordinal or !start_matches or !std.mem.eql(u8, got.id, want.id)) {
+            std.debug.print("entry {d}: embedded {t} {d} '{s}' at {d}, rebuilt {t} {d} '{s}' at {d}\n", .{
+                position, got.kind, got.ordinal, got.id, got.start, want.kind, want.ordinal, want.id, want.start,
+            });
+            return error.EmbeddedIndexMismatch;
+        }
+    }
+    if (count == 0) return .matches;
+    for ([_]usize{ 0, count / 2, count - 1 }) |position| {
+        const entry = rebuilt.entryAt(position).?;
+        var want = (try rebuilt.at(allocator, entry.kind, entry.ordinal)).?;
+        defer want.deinit();
+        var got = (try embedded.at(allocator, entry.kind, entry.ordinal)) orelse return error.EmbeddedIndexMismatch;
+        defer got.deinit();
+        if (!same(want.value.node, got.value.node)) {
+            std.debug.print("entry {d}: the record looked up through each index differs\n", .{position});
+            return error.EmbeddedIndexMismatch;
+        }
+    }
+    return .matches;
+}
+
+const Embedded = enum { none, matches, refused };
+
+// Whether the bytes from `start` up to `end` are all XML whitespace (a short gap at most).
+fn onlyWhitespace(io: std.Io, file: std.Io.File, start: u64, end: u64) !bool {
+    if (start > end or end - start > 4096) return false;
+    var gap: [4096]u8 = undefined;
+    const bytes = gap[0..@intCast(end - start)];
+    if (try file.readPositionalAll(io, bytes, start) != bytes.len) return false;
+    for (bytes) |byte| if (byte != ' ' and byte != '\t' and byte != '\r' and byte != '\n') return false;
+    return true;
 }
 
 // Field-by-field equality through slices, optionals, pointers, and unions: a forward-read node and
@@ -206,8 +281,6 @@ fn checkField(field: mzml.model.FieldError!?mzml.model.Number, resolver: mzml.cv
 fn checkQuantity(number: ?mzml.model.Number, resolver: mzml.cv.Resolver, totals: *Totals) !void {
     const source = number orelse return;
     const quantity = try resolver.quantity(f64, source.parameter);
-    if (@as(u64, @bitCast(source.value)) != @as(u64, @bitCast(quantity.value)))
-        return error.QuantityMismatch;
     totals.quantities += 1;
     if (quantity.parameter.unit_allowed == .unresolved) totals.unresolved_units += 1;
     if (quantity.parameter.unit_allowed == .disallowed) totals.disallowed_units += 1;

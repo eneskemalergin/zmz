@@ -6,11 +6,13 @@ const builtin = @import("builtin");
 
 pub const mzml = @import("mzml/mzml.zig");
 pub const mgf = @import("mgf/mgf.zig");
+pub const imzml = @import("imzml/imzml.zig");
 
 // Shared by every format; `zmz.mzml` re-exports the same declarations, which its types use.
 pub const cv = @import("cv/cv.zig");
 pub const base64 = @import("binary/base64.zig");
 pub const zlib = @import("binary/zlib.zig");
+pub const zstd = @import("binary/zstd.zig");
 pub const numpress = @import("binary/numpress.zig");
 pub const arrays = @import("binary/arrays.zig");
 pub const sha1 = @import("binary/sha1.zig");
@@ -26,11 +28,16 @@ comptime {
 test {
     _ = @import("binary/core.zig");
     _ = @import("binary/zlib.zig");
+    _ = @import("binary/zstd.zig");
     _ = @import("mzml/decoded_arrays.zig");
     _ = @import("id_index.zig");
     _ = @import("number.zig");
     _ = @import("input.zig");
     _ = @import("mgf/block.zig");
+    _ = @import("mgf/decimal.zig");
+    _ = @import("imzml/ibd.zig");
     _ = @import("mzml/internal/reader_engine.zig");
+    _ = @import("mzml/indexed_reader.zig");
+    _ = @import("mzml/internal/arena.zig");
     _ = @import("xml/mzml_adapter.zig");
 }

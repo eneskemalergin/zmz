@@ -3,7 +3,7 @@
 //! block from the index); the header and the trailer are blocks without `BEGIN IONS` and `END IONS`.
 //!
 //! A block keeps its bytes, a table of its params, and the byte range of its peak lines, so memory
-//! is its text and a few bytes a param; lines are found again when they are walked. Every accessor
+//! is its text and 28 bytes a param; lines are found again when they are walked. Every accessor
 //! parses the kept text when called. A value that does not parse is `error.InvalidValue` (or
 //! `error.Overflow` for a finite number too large), and the block saves a `Diagnostic` naming the
 //! line; the first one sticks.
@@ -140,7 +140,8 @@ fn paramLine(self: *const Block, param: Param) Line {
     };
 }
 
-/// The value of the first param whose key equals `name` without regard to case.
+/// The value of the first param whose key equals `name` without regard to case. Params on lines
+/// before `BEGIN IONS`, which belong to this block, count; this applies to every accessor below.
 pub fn get(self: *const Block, name: []const u8) ?[]const u8 {
     for (self.params) |param| {
         if (std.ascii.eqlIgnoreCase(self.bytes[param.key_start..][0..param.key_len], name))
@@ -522,7 +523,13 @@ fn rangeSeparator(item: []const u8) ?usize {
     return null;
 }
 
-test "classifies lines" {
+// --- Tests ---
+
+test "[unit] - [MGF block]: a param costs the 28 bytes the documents state" {
+    try std.testing.expectEqual(@as(usize, 28), @sizeOf(Param));
+}
+
+test "[unit] - [MGF block]: classifies lines" {
     try std.testing.expectEqual(Kind.begin, classify("  begin ions\r", false));
     try std.testing.expectEqual(Kind.other, classify("BEGIN IONSX", false));
     try std.testing.expectEqual(Kind.param, classify("BEGIN IONS=1", false));
@@ -535,7 +542,7 @@ test "classifies lines" {
     try std.testing.expectEqual(Kind.blank, classify(" \t\x0b", true));
 }
 
-test "finds line breaks across word boundaries" {
+test "[property] - [MGF block]: finds line breaks across word boundaries" {
     const text = "0123456\n89\r\nabcdefghijklmno\rq";
     try std.testing.expectEqual(LineEnd{ .text_end = 7, .next = 8 }, nextLine(text, 0));
     try std.testing.expectEqual(LineEnd{ .text_end = 10, .next = 12 }, nextLine(text, 8));
@@ -556,7 +563,7 @@ test "finds line breaks across word boundaries" {
     }
 }
 
-test "splits ranges after a digit or a point" {
+test "[unit] - [MGF block]: splits ranges after a digit or a point" {
     try std.testing.expectEqual(@as(?usize, 2), rangeSeparator("-5-3"));
     try std.testing.expectEqual(@as(?usize, 4), rangeSeparator("1e-2-3e-1"));
     try std.testing.expectEqual(@as(?usize, null), rangeSeparator("-5"));

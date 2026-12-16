@@ -209,9 +209,10 @@ pub const Compressor = struct {
         self.open = .none;
     }
 
-    /// Ends the stream begun by `startWriter`. The stream is closed even when a write fails.
+    /// Ends the stream begun by `startWriter`. The stream is closed even when a write fails. A
+    /// stream begun by `start` is `InvalidState` and stays open for `finish`.
     pub fn finishWriter(self: *Compressor) (std.Io.Writer.Error || error{InvalidState})!void {
-        if (self.open == .none) return error.InvalidState;
+        if (self.open != .writer) return error.InvalidState;
         self.open = .none;
         _ = try self.state.finish();
     }
@@ -347,7 +348,33 @@ const fast = if (kernel.as_object) struct {
         len.* = self.decompressor.reader.readSliceShort(window[0..window_len]) catch return self.failure();
         return .ok;
     }
+
+    // A whole Zstandard payload, for zstd.zig: its slice decoder, built for x86-64-v3.
+    fn zstdDecode(source: [*]const u8, source_len: usize, output: [*]u8, output_len: usize, written: *usize) callconv(.c) FastResult {
+        var decoder: zipir.zstd.SliceDecoder = .{};
+        written.* = decoder.decode(source[0..source_len], output[0..output_len]) catch |err| return switch (err) {
+            error.Truncated => .truncated_input,
+            error.DictionaryUnsupported => .unsupported_dictionary,
+            error.ChecksumMismatch => .checksum_mismatch,
+            error.TrailingData => .trailing_input,
+            error.OutputLimitExceeded => .output_too_small,
+            error.BadHeader,
+            error.WindowTooLarge,
+            error.BadBlock,
+            error.BadLiterals,
+            error.BadHuffman,
+            error.BadSequences,
+            error.BadOffset,
+            error.ContentSizeMismatch,
+            => .invalid_data,
+        };
+        return .ok;
+    }
 } else struct {
+    const zstdDecode = @extern(
+        *const fn ([*]const u8, usize, [*]u8, usize, *usize) callconv(.c) FastResult,
+        .{ .name = "zmz_zstd_fast_decode" },
+    );
     const decode = @extern(
         *const fn ([*]const u8, usize, [*]u8, usize, *usize) callconv(.c) FastResult,
         .{ .name = "zmz_zlib_fast_decode" },
@@ -368,6 +395,7 @@ comptime {
         @export(&fast.startReader, .{ .name = "zmz_zlib_fast_start_reader" });
         @export(&fast.next, .{ .name = "zmz_zlib_fast_next" });
         @export(&fast.read, .{ .name = "zmz_zlib_fast_read" });
+        @export(&fast.zstdDecode, .{ .name = "zmz_zstd_fast_decode" });
     }
 }
 
@@ -377,6 +405,16 @@ const FAST_LINKED = kernel.zlib_fast == .object;
 
 fn useFast() bool {
     return FAST_LINKED and core.hasX86_64V3();
+}
+
+/// Internal: decodes a whole Zstandard payload with the x86-64-v3 object when this CPU runs it,
+/// for `zstd.zig`; null otherwise. Same results as zstd's own slice decoder.
+pub fn zstdFast(output: []u8, source: []const u8) ?(DecompressError![]u8) {
+    // FAST_LINKED first, at compile time, so builds without the object never reference it.
+    if (!FAST_LINKED or !useFast()) return null;
+    var written: usize = 0;
+    fastResult(fast.zstdDecode(source.ptr, source.len, output.ptr, output.len, &written)) catch |err| return err;
+    return output[0..written];
 }
 
 fn fastResult(code: FastResult) DecompressError!void {

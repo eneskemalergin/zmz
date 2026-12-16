@@ -16,7 +16,7 @@ flowchart LR
 
 - **One pass, one record.** The reader holds the current record and nothing else. Storage for a record is reused for the next, so after the first few records a read loop stops allocating. Up to 1 MiB of it is kept; an outlier record's larger storage is released after it, so one huge record does not raise the memory held for the rest of the file.
 - **No copies you did not ask for.** Records borrow from the reader's storage; that is the deal described in [Ownership and lifetimes](Ownership-and-lifetimes).
-- **Arrays decode as they stream.** Base64 text goes through a fixed 64 KiB window into zlib or Numpress and straight into the typed output. A 200 MB compressed array never exists in memory as a 200 MB string.
+- **Arrays decode as they stream.** Base64 text goes through a fixed 64 KiB window into zlib or Numpress and straight into the typed output. A 200 MB compressed array never exists in memory as a 200 MB string. Zstandard is the exception: its compressed bytes are kept until the array's text ends, then decoded straight into the values ([Binary arrays](Binary-arrays#zstandard)).
 - **Skipping is cheap.** A skipped array's text is scanned to find its end and nothing else: no Base64, no zlib, no storage.
 
 The result is that peak memory follows the largest record, not the file. In the bundled benchmark, every case stays near 1 to 2 MiB of peak memory, and the inputs four times larger stay there too.
@@ -54,10 +54,10 @@ Most of the speed is in the library, but a few choices in your loop matter:
 zig build bench
 ```
 
-The benchmark needs nothing from outside the repository. It writes mzML of five shapes and an MGF peak list at two sizes through zmz itself, and times these operations on them:
+The benchmark needs nothing from outside the repository. It writes mzML of five shapes, an MGF peak list, and an imzML pair in each storage mode, at two sizes, through zmz itself, and times these operations on them:
 
 - **Shapes:** metadata-heavy, centroid, profile, zlib, and MS-Numpress.
-- **Operations:** metadata-only reading, full decoding, raw XML events, indexed lookup of every tenth spectrum, rebuilding the index by scanning, copying to plain and to indexed mzML, writing, and re-encoding every array with zlib or with MS-Numpress (Linear for m/z, SLOF for the others); for MGF, scanning blocks, reading every value, copying, writing, and looking every tenth block up by position and title.
+- **Operations:** metadata-only reading, full decoding, raw XML events, indexed lookup of every tenth spectrum, rebuilding the index by scanning, copying to plain and to indexed mzML, writing, and re-encoding every array with zlib or with MS-Numpress (Linear for m/z, SLOF for the others); for MGF, scanning blocks, reading every value, copying, writing, and looking every tenth block up by position and title; for imzML, reading every spectrum forward with its arrays from the binary file, and building the index by pixel and reading every tenth pixel through it.
 
 Every case runs in its own process, so peak memory is per case, and always in ReleaseFast whatever you pass. Each prints a checksum of what it read; when you compare two versions, the checksums must match, or the faster one is reading something different. With `zebrac` on the `PATH` it also counts instructions, which are steadier than wall time on a busy machine.
 

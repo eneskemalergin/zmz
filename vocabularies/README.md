@@ -6,7 +6,7 @@ The optional `cv.Resolver` uses bundled PSI-MS and Unit Ontology snapshots. Ordi
 
 [manifest.json](manifest.json) records each resource's version, immutable source commit, retrieval date, license, expected SHA-256, artifact version, and checked counts.
 
-- [PSI-MS 4.2.18](https://github.com/HUPO-PSI/psi-ms-CV/blob/ec18e0bed3132654b49824f4b90b3082b89e9ac8/psi-ms-core.obo), from `psi-ms-core.obo`: 4,193 terms, including 4,065 MS terms and embedded PEFF, UO, and NCIT terms. Attribution: HUPO Proteomics Standards Initiative Mass Spectrometry Standards Working Group and Proteomics Informatics Working Group.
+- [PSI-MS 4.2.24](https://github.com/HUPO-PSI/psi-ms-CV/blob/a2b5413dc897dd8829418ee5028efb2f1e4dc07f/psi-ms-core.obo), from `psi-ms-core.obo`: 4,210 terms, including 4,082 MS terms and embedded PEFF, UO, and NCIT terms. Attribution: HUPO Proteomics Standards Initiative Mass Spectrometry Standards Working Group and Proteomics Informatics Working Group.
 - [Unit Ontology 2026-10-12](https://github.com/bio-ontology-research-group/unit-ontology/blob/311f3d222444fcf8adf032dfa58f3c1b55bd22af/uo.obo): 574 terms. Its OBO `data-version` is `releases/2026-10-12`. Attribution: Unit Ontology contributors.
 
 `psi-ms-core.obo` is the curated PSI-MS source: every term of the release except the chromatographic column models (`MS:5000000` to `MS:5999999`, subset `columns`). The published `psi-ms.obo` adds those 1,928 models, which derive from the [RepoRT](https://github.com/michaelwitting/RepoRT) column database under its own license. They are not bundled; a program that needs them parses `psi-ms.obo` at run time (see below).
@@ -59,20 +59,20 @@ A name that differs from the term's current name sets `stale_name`. When it was 
 const bundled = mzml.cv.Resolver.BUNDLED[0].identity;
 const owned = try mzml.cv.Vocabulary.parseObo(allocator, bytes, .{
     .key = bundled.key,
-    .version = "4.2.18",
+    .version = "4.2.24",
     .namespace = bundled.namespace,
     .full_name = bundled.full_name,
     .uri = bundled.uri,
     .declaration_uris = bundled.declaration_uris,
     .declaration_names = bundled.declaration_names,
-    .source_version = "4.2.18",
+    .source_version = "4.2.24",
 });
 defer owned.deinit();
 const resources = [_]mzml.cv.Vocabulary{ owned.vocabulary, mzml.cv.Resolver.BUNDLED[1] };
 const resolver: mzml.cv.Resolver = .{ .resources = &resources, .declarations = declarations };
 ```
 
-The identity is copied as given and describes the file the caller supplies. A parsed resource also keeps every stanza field as written, through `Term.fields`; it records no release history. A nonempty `source_version` must equal the file's `data-version`. Duplicate primary or alternate IDs, an `is_a` cycle, a missing required field, and malformed OBO are errors. The result owns its memory until `deinit`.
+The identity is kept as given, its strings borrowed for the result's lifetime, and describes the file the caller supplies. A parsed resource also keeps every `[Term]` stanza field as written, through `Term.fields`; it records no release history. A nonempty `source_version` must equal the file's `data-version`. Duplicate primary or alternate IDs, an `is_a` cycle, a missing required field, and malformed OBO are errors. The result owns its memory until `deinit`.
 
 `unit_allowed` checks direct `has_units` targets only. `not_declared` means no such relation exists, not that units are prohibited. The resolver does not parse lists, convert units, enforce value types, normalize a document.
 

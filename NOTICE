@@ -5,7 +5,7 @@ zmz is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This product includes the following third-party software. Each notice is reproduced in full.
 
-== zipir 0.5.0 (MIT License), used for zlib decoding and encoding ==
+== zipir 0.5.0 (MIT License), used for zlib and Zstandard decoding and encoding ==
 
 MIT License
 
@@ -52,8 +52,8 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ---
 
-zipir's zstd decoder and encoder, which zmz does not call, are derived from libzstd, as zipir's
-notice states:
+zipir's zstd decoder and encoder, which zmz uses for Zstandard arrays, are derived from libzstd,
+as zipir's notice states:
 
 Zstandard (libzstd) 1.5.7 (https://github.com/facebook/zstd)
 

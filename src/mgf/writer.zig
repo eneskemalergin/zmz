@@ -6,7 +6,8 @@
 //!
 //! A refused call (InvalidValue, InvalidState) writes nothing and leaves the writer as it was, so
 //! the caller may go on; a sink failure (WriteFailed) stops the writer, since a line may be half
-//! written. Either saves a `Diagnostic`, the first one sticking.
+//! written. Either saves a `Diagnostic`, the first one sticking. A call made while another runs,
+//! from the sink, returns InvalidState and changes nothing, the diagnostic included.
 
 const std = @import("std");
 const Block = @import("block.zig");
@@ -25,7 +26,13 @@ sink: *std.Io.Writer,
 state: State = .header,
 /// Whether the last bytes written end without a line break, as a copied part may.
 open_line: bool = false,
+/// Whether anything has been written: a byte-order mark is text anywhere but at the start.
+written: bool = false,
+/// Whether the last byte written is a CR, which an LF written next would join.
+after_cr: bool = false,
 failure: ?Diagnostic = null,
+/// Set while a call runs, so that a call made from the sink it writes to is refused.
+active: bool = false,
 
 pub fn init(sink: *std.Io.Writer) Writer {
     return .{ .sink = sink };
@@ -41,6 +48,8 @@ pub fn diagnostic(self: *const Writer) ?Diagnostic {
 /// comment mark (`#`, `;`, `!`, `/`), which would make the line read as a peak or a comment; the
 /// value must hold no LF or CR; neither may start or end with white space, which a reader trims.
 pub fn param(self: *Writer, key: []const u8, value: []const u8) Error!void {
+    try self.enter();
+    defer self.active = false;
     try self.expectParams();
     if (!validKey(key) or !validValue(value)) return self.fail(error.InvalidValue);
     try self.startLine();
@@ -69,6 +78,8 @@ fn trimmed(text: []const u8) bool {
 }
 
 pub fn begin(self: *Writer) Error!void {
+    try self.enter();
+    defer self.active = false;
     switch (self.state) {
         .header, .between => {},
         .failed => return error.FailedState,
@@ -80,6 +91,8 @@ pub fn begin(self: *Writer) Error!void {
 }
 
 pub fn end(self: *Writer) Error!void {
+    try self.enter();
+    defer self.active = false;
     switch (self.state) {
         .params, .peaks => {},
         .failed => return error.FailedState,
@@ -92,6 +105,8 @@ pub fn end(self: *Writer) Error!void {
 /// `PEPMASS=mz [intensity [charge]]`; a charge without an intensity is InvalidValue, since the
 /// charge is the third token.
 pub fn precursor(self: *Writer, value: Precursor) Error!void {
+    try self.enter();
+    defer self.active = false;
     try self.expectBlockParams();
     if (value.charge != null and value.intensity == null) return self.fail(error.InvalidValue);
     if (value.charge) |charge| if (charge == std.math.minInt(i32)) return self.fail(error.InvalidValue);
@@ -112,6 +127,8 @@ pub fn precursor(self: *Writer, value: Precursor) Error!void {
 
 /// `CHARGE=2+ and 3+`, in the header or a block; an empty list is InvalidValue.
 pub fn charges(self: *Writer, values: []const i32) Error!void {
+    try self.enter();
+    defer self.active = false;
     try self.expectParams();
     if (values.len == 0) return self.fail(error.InvalidValue);
     for (values) |item| if (item == std.math.minInt(i32)) return self.fail(error.InvalidValue);
@@ -127,6 +144,8 @@ pub fn charges(self: *Writer, values: []const i32) Error!void {
 }
 
 pub fn retentionTime(self: *Writer, seconds: f64) Error!void {
+    try self.enter();
+    defer self.active = false;
     try self.expectBlockParams();
     var line: LineBuffer = .{};
     line.append("RTINSECONDS=");
@@ -137,11 +156,15 @@ pub fn retentionTime(self: *Writer, seconds: f64) Error!void {
 
 /// `RTINSECONDS=a,b-c`; a range whose start equals its end is written as one value.
 pub fn retentionTimes(self: *Writer, values: []const Block.Range(f64)) Error!void {
+    try self.enter();
+    defer self.active = false;
     try self.ranges(f64, "RTINSECONDS=", values);
 }
 
 /// `SCANS=a,b-c`; a range whose start equals its end is written as one value.
 pub fn scans(self: *Writer, values: []const Block.Range(u64)) Error!void {
+    try self.enter();
+    defer self.active = false;
     try self.ranges(u64, "SCANS=", values);
 }
 
@@ -176,6 +199,8 @@ fn rangeValue(self: *Writer, comptime T: type, line: *LineBuffer, item: T) Error
 /// One peak line per value, `mz intensity [charge]`; the slices must have equal lengths and the
 /// values must be finite.
 pub fn peaks(self: *Writer, mz: []const f64, intensity: []const f64, charge: ?[]const i32) Error!void {
+    try self.enter();
+    defer self.active = false;
     switch (self.state) {
         .params, .peaks => {},
         .failed => return error.FailedState,
@@ -201,25 +226,37 @@ pub fn peaks(self: *Writer, mz: []const f64, intensity: []const f64, charge: ?[]
 }
 
 /// Writes a block, header, or trailer a reader kept, unchanged; only outside a block. A part whose
-/// last line has no line break gets one before anything is written after it. A part without
+/// last line has no line break gets one before anything is written after it, and so does a part
+/// that ends in a lone CR before a part that starts with LF, which would otherwise read as one
+/// line ending. A part without
 /// `BEGIN IONS` copied after a block is read back as the next block's leading lines or the
-/// trailer, as the reader reads lines between blocks.
+/// trailer, as the reader reads lines between blocks. A part that began its input keeps the input's
+/// byte-order mark only when nothing was written before it, since anywhere else it would be text.
 pub fn copy(self: *Writer, block: *const Block) Error!void {
+    try self.enter();
+    defer self.active = false;
     switch (self.state) {
         .header, .between => {},
         .failed => return error.FailedState,
         else => return self.fail(error.InvalidState),
     }
-    if (block.bytes.len == 0) return;
+    var bytes = block.bytes;
+    if (self.written and block.offset == 0 and std.mem.startsWith(u8, bytes, Block.BOM)) bytes = bytes[Block.BOM.len..];
+    if (bytes.len == 0) return;
     try self.startLine();
-    try self.write(block.bytes);
-    const last = block.bytes[block.bytes.len - 1];
+    // After a lone CR, a part that starts with LF would read as the second half of one CR LF, and
+    // its blank first line would be gone.
+    if (self.after_cr and bytes[0] == '\n') try self.write("\n");
+    try self.write(bytes);
+    const last = bytes[bytes.len - 1];
     self.open_line = last != '\n' and last != '\r';
     if (block.ions) self.state = .between;
 }
 
 /// Flushes the sink; the writer then accepts nothing more. Inside a block it is InvalidState.
 pub fn finish(self: *Writer) Error!void {
+    try self.enter();
+    defer self.active = false;
     switch (self.state) {
         .header, .between => {},
         .failed => return error.FailedState,
@@ -227,6 +264,11 @@ pub fn finish(self: *Writer) Error!void {
     }
     self.sink.flush() catch return self.fail(error.WriteFailed);
     self.state = .finished;
+}
+
+fn enter(self: *Writer) error{InvalidState}!void {
+    if (self.active) return error.InvalidState;
+    self.active = true;
 }
 
 fn expectParams(self: *Writer) Error!void {
@@ -284,6 +326,8 @@ fn startLine(self: *Writer) Error!void {
 
 fn write(self: *Writer, bytes: []const u8) Error!void {
     self.sink.writeAll(bytes) catch return self.fail(error.WriteFailed);
+    self.written = true;
+    if (bytes.len != 0) self.after_cr = bytes[bytes.len - 1] == '\r';
 }
 
 fn fail(self: *Writer, err: anytype) @TypeOf(err) {

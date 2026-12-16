@@ -6,7 +6,9 @@
 //!
 //! A `BEGIN IONS` inside a block or an `END IONS` outside one is InvalidStructure; the input ending
 //! inside a block is TruncatedSource; input that starts with a UTF-16 or UTF-32 byte-order mark is
-//! UnsupportedEncoding. Each saves a `Diagnostic`, and the first error sticks.
+//! UnsupportedEncoding. Each saves a `Diagnostic`, and the first error sticks. A call made while
+//! another runs, from the input reader or the allocator, returns InvalidState and changes nothing,
+//! the diagnostic included.
 
 const std = @import("std");
 const Block = @import("block.zig");
@@ -15,7 +17,7 @@ const Diagnostic = @import("diagnostic.zig");
 const Reader = @This();
 
 pub const Limits = struct {
-    /// Bytes in one line, its line ending included.
+    /// Bytes in one line, its line ending included; at most 1 GiB.
     line_bytes: usize = 1024 * 1024,
     /// Bytes in one block, its leading lines included, and in the trailer.
     block_bytes: usize = 256 * 1024 * 1024,
@@ -27,7 +29,7 @@ pub const Limits = struct {
 
 pub const Options = struct { limits: Limits = .{} };
 
-pub const Error = error{ OutOfMemory, ReadFailed, LimitExceeded, InvalidStructure, TruncatedSource, UnsupportedEncoding, FailedState };
+pub const Error = error{ OutOfMemory, ReadFailed, LimitExceeded, InvalidStructure, TruncatedSource, UnsupportedEncoding, FailedState, InvalidState };
 
 const Part = struct {
     bytes: std.ArrayList(u8) = .empty,
@@ -74,13 +76,20 @@ offset: u64 = 0,
 pending: ?usize = null,
 pending_cr: bool = false,
 failure: ?Diagnostic = null,
+/// Set while `header` or `next` runs, so that a call made from the caller's code it runs is refused.
+active: bool = false,
+
+// The largest `line_bytes` accepted: 1 GiB.
+const MAX_LINE_BYTES = 1 << 30;
 
 /// Call deinit even after a failure.
 pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader, options: Options) error{InvalidOptions}!Reader {
     const limits = options.limits;
-    // Offsets in a part and line indexes are 32 bits.
+    // Offsets in a part and line indexes are 32 bits; a line, and so a number in it, is at most
+    // MAX_LINE_BYTES, which keeps the number parser's 32-bit exponent count from overflowing.
     if (limits.block_bytes > std.math.maxInt(u32) or limits.header_bytes > std.math.maxInt(u32) or
-        limits.lines > std.math.maxInt(u32) or limits.line_bytes == 0 or limits.lines == 0) return error.InvalidOptions;
+        limits.line_bytes > MAX_LINE_BYTES or limits.lines > std.math.maxInt(u32) or limits.line_bytes == 0 or
+        limits.lines == 0) return error.InvalidOptions;
     return .{ .allocator = allocator, .input = input, .options = options };
 }
 
@@ -93,6 +102,8 @@ pub fn deinit(self: *Reader) void {
 
 /// The lines before the first block, read on the first call.
 pub fn header(self: *Reader) Error!*Block {
+    try self.enter();
+    defer self.active = false;
     if (self.stage == .start) try self.readHeader();
     if (self.stage == .failed) return error.FailedState;
     return &self.head.block;
@@ -100,6 +111,8 @@ pub fn header(self: *Reader) Error!*Block {
 
 /// The next block, valid until the next call or deinit; null at the end of the input.
 pub fn next(self: *Reader) Error!?*Block {
+    try self.enter();
+    defer self.active = false;
     if (self.stage == .start) try self.readHeader();
     switch (self.stage) {
         .failed => return error.FailedState,
@@ -114,6 +127,11 @@ pub fn next(self: *Reader) Error!?*Block {
     _ = self.tail.finish();
     self.stage = .done;
     return null;
+}
+
+fn enter(self: *Reader) error{InvalidState}!void {
+    if (self.active) return error.InvalidState;
+    self.active = true;
 }
 
 /// The lines after the last block; empty until next() has returned null.
@@ -192,7 +210,7 @@ fn run(self: *Reader, start_which: Which) Error!bool {
                 self.stage = .in_block;
                 return true;
             }
-            try self.checkBudget(which, part.bytes.items.len + end);
+            try self.checkBudget(which, part.bytes.items.len + end, line.number, line.input_offset);
             self.advance(end - position);
             const stop = try self.handle(&which, line);
             position = end;
@@ -204,7 +222,7 @@ fn run(self: *Reader, start_which: Which) Error!bool {
         }
         // The rest is a line whose end is not here yet; it counts against the part's budget once
         // complete (checkPending), when it is known whether it is the header's first marker.
-        try self.checkBudget(which, self.partOf(which).bytes.items.len + position);
+        try self.checkBudget(which, self.partOf(which).bytes.items.len + position, self.line_number, self.offset);
         try self.copy(which, available[0..position]);
         if (position < available.len) {
             const part = self.partOf(which);
@@ -260,10 +278,11 @@ fn continuePending(self: *Reader, which: Which) Error!Continued {
 }
 
 // A pending line counts against its part's budget once it is complete, as a line read whole does:
-// the header's first marker belongs to the block, not the header.
+// the header's first marker belongs to the block, not the header. The reader has moved past the
+// line by then, so a failure is reported at the line's own number and offset.
 fn checkPending(self: *Reader, which: Which, line: RawLine) Error!void {
     if (which == .head and Block.classify(stripBom(line).text, false) == .begin) return;
-    try self.checkBudget(which, self.partOf(which).bytes.items.len);
+    try self.checkBudget(which, self.partOf(which).bytes.items.len, line.number, line.input_offset);
 }
 
 fn extendPending(self: *Reader, which: Which, available: []const u8, take: usize) Error!void {
@@ -363,10 +382,10 @@ fn copy(self: *Reader, which: Which, bytes: []const u8) Error!void {
     try self.partOf(which).bytes.appendSlice(self.allocator, bytes);
 }
 
-fn checkBudget(self: *Reader, which: Which, needed: usize) Error!void {
+fn checkBudget(self: *Reader, which: Which, needed: usize, line: u64, offset: u64) Error!void {
     const budget = self.budgetOf(which);
     if (needed > budget.bytes)
-        return self.fail(error.LimitExceeded, self.line_number, self.offset, .{ .limit = .{ .name = budget.name, .maximum = budget.bytes, .needed = needed } });
+        return self.fail(error.LimitExceeded, line, offset, .{ .limit = .{ .name = budget.name, .maximum = budget.bytes, .needed = needed } });
 }
 
 fn lineLimit(self: *Reader, needed: usize) Error {

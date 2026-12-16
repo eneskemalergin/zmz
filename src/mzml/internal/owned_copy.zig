@@ -13,7 +13,8 @@ pub const Copier = struct {
     allocator: std.mem.Allocator,
     remaining: usize,
     // The reader shares one attribute slice (a scope's namespace declarations) across many
-    // nodes and parameters; the copy keeps it shared instead of copying it for each.
+    // nodes and parameters; the copy reuses its last copy while the same slice repeats, so a
+    // run of them is copied once.
     shared: struct { source: []const model.Attribute = &.{}, copy: []const model.Attribute = &.{} } = .{},
 
     pub fn alloc(self: *Copier, comptime T: type, count: usize) Error![]T {

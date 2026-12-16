@@ -20,7 +20,7 @@ RTINSECONDS=1834.12
 END IONS
 ```
 
-- The **header** is every line before the first `BEGIN IONS`. Lines between two blocks belong to the following block as its leading lines, and lines after the last block are the **trailer**.
+- The **header** is every line before the first `BEGIN IONS`. Lines between two blocks belong to the following block as its leading lines, and lines after the last block are the **trailer**. A `KEY=value` line among a block's leading lines is one of that block's params, so `get`, `title`, `precursors`, and the other accessors see it.
 - `BEGIN IONS` and `END IONS` match in any case. A UTF-8 byte-order mark at the start of the file is skipped; a UTF-16 or UTF-32 file is refused with `error.UnsupportedEncoding` rather than read as garbage.
 - A line ends at LF, at CR LF, or at a lone CR (files from old Mac tools), and the last line needs no line ending.
 - Inside a block each line is a **param** (`KEY=value`), a **comment** (starting with `#`, `;`, `!`, or `/`), blank, a marker, or a **peak**. Every other line inside a block counts as a peak, so a line zmz cannot read is never passed over in silence: it fails when you read the peaks.
@@ -62,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
 - `next()` returns a block that stays valid until the next call. Memory holds one block and the header, whatever the size of the file.
 - `header()` returns the header, and `trailer()` returns the trailer once `next()` has returned null. Both have the same accessors as a block. A key that Matrix lets the header set for every block (`CHARGE`, `TOL`, `INSTRUMENT`) is read from the header; nothing is merged into the blocks.
 - `block.lines()` walks every line with its kind, text, line number, and byte offset; `get(key)`, `getAll(key)`, and `allParams()` give params from a small table kept while reading, without walking the peaks.
-- A block keeps its text, that table, and where its peaks are; there is no per-line storage, so memory is little more than the largest block.
+- A block keeps its text, that table, and where its peaks are; there is no per-line storage for peaks. The table costs 28 bytes a param line, so memory is the largest block plus 28 bytes for each of its params.
 
 ## Values on request
 
@@ -105,7 +105,7 @@ try writer.finish();
 - `retentionTimes(ranges)` and `scans(ranges)` write lists of values and ranges.
 - A key or value that a reader would read differently is `error.InvalidValue`: one holding a line break, a key holding `=`, either with spaces at its ends, and a key starting with a digit, a sign, a point, or a comment mark, which would read back as a peak or a comment.
 - A refused call writes nothing, and the writer goes on; only a failure of the sink itself stops it.
-- `copy(block)` writes a block, the header, or the trailer exactly as the reader kept it, so a filter that drops or reorders blocks changes nothing else. A copied part without a final line break gets one before anything follows it.
+- `copy(block)` writes a block, the header, or the trailer exactly as the reader kept it, so a filter that drops or reorders blocks changes nothing else. A copied part without a final line break gets one before anything follows it, a part that ends in a lone CR gets an LF before a part that starts with LF (the two would read as one line ending), and a byte-order mark that began the input is left out when the part is not the first thing written, since anywhere else it would read as text.
 
 ## Finding blocks
 
@@ -116,7 +116,7 @@ var block = (try index.byTitle(gpa, "run7.1034.1034.2")).?;
 defer block.deinit();
 ```
 
-`build` reads the file once and keeps each block's position and title. `at(position)` and `byTitle(title)` return a block that owns its bytes. A title that occurs more than once is `error.AmbiguousId` by title and still reachable by position. A file that changes after the index was built is `error.StaleSource`.
+`build` reads the file once and keeps each block's position and title. `at(position)` and `byTitle(title)` return a block that owns its bytes. A title that occurs more than once is `error.AmbiguousId` by title and still reachable by position. A file that changes after the index was built is `error.StaleSource`; each lookup checks before it reads and again after.
 
 ## Limits and errors
 
@@ -140,6 +140,6 @@ On one core, a 140 MB MGF file with 4.6 million peaks scans in 0.14 s, has every
 
 ## Not supported yet
 
-- gzip-compressed `.mgf.gz` files.
+- Opening `.mgf.gz` itself; wrap the input in a gzip decompressor, as [Reading](Reading#gzipped-files) shows for mzML.
 - Finding blocks by `SCANS`.
 - Mascot's search parameters (`CLE`, `MODS`, `TOL`) as typed values; they are text, read with `get`.

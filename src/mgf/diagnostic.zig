@@ -39,7 +39,7 @@ pub fn idOf(code: anyerror) Id {
         error.InvalidStructure => .invalid_structure,
         error.TruncatedSource => .truncated_source,
         error.InvalidValue, error.Overflow => .invalid_value,
-        error.InvalidState => .invalid_state,
+        error.InvalidState, error.FailedState => .invalid_state,
         error.InvalidOptions => .invalid_options,
         error.WriteFailed => .write_failed,
         error.AmbiguousId => .ambiguous_id,
@@ -47,6 +47,7 @@ pub fn idOf(code: anyerror) Id {
         error.StaleSource => .source_changed,
         error.UnsupportedSource => .unsupported_source,
         error.UnsupportedEncoding => .xml_encoding_unavailable,
+        error.Canceled => .canceled,
         else => .io_failed,
     };
 }

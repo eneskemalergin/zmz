@@ -34,6 +34,8 @@ pub const Id = enum(u16) {
     count_mismatch = 29,
     // 30 stays unused: IDs are stable.
     source_failed = 31,
+    pair_mismatch = 32,
+    checksum_mismatch = 33,
 
     pub fn description(self: Id) []const u8 {
         return switch (self) {
@@ -41,7 +43,7 @@ pub const Id = enum(u16) {
             .limit_exceeded => "configured limit exceeded",
             .xml_encoding_unavailable => "character encoding is not supported",
             .array_encoding_unavailable => "array encoding is not supported",
-            .missing_attribute => "operation needs an absent attribute",
+            .missing_attribute => "a required attribute is absent",
             .invalid_base64 => "Base64 decoding failed",
             .decoded_size_mismatch => "decoded size differs from the expected size",
             .invalid_index => "record index or index entry is invalid",
@@ -67,6 +69,8 @@ pub const Id = enum(u16) {
             .io_failed => "input or output operation failed",
             .canceled => "operation was canceled",
             .count_mismatch => "count differs from the expected count",
+            .pair_mismatch => "the two files of a data set do not belong together",
+            .checksum_mismatch => "file checksum differs from the declared one",
         };
     }
 };

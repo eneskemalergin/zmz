@@ -1,6 +1,6 @@
 //! Defines the zmz module and its `-Dkernel-backend` option (`dispatch` also builds a separate
 //! x86-64-v3 zlib decoder object), the example programs, the `check-mzml`, `check-mgf`,
-//! `vocabulary`, and `libm-data` tool steps, the `bench` step, and the test steps.
+//! `check-imzml`, `vocabulary`, and `libm-data` tool steps, the `bench` step, and the test steps.
 //! `-Dtest-filter=TEXT` (repeatable) runs only the tests whose names contain one of the texts.
 
 const std = @import("std");
@@ -66,11 +66,12 @@ pub fn build(b: *std.Build) void {
     const package_tests = b.addTest(.{ .filters = test_filters, .root_module = package_tests_module });
     test_step.dependOn(&b.addRunArtifact(package_tests).step);
 
-    const examples_step = b.step("examples", "Build and install the mzML usage examples");
+    const examples_step = b.step("examples", "Build and install the usage examples");
     const example_test_options = b.addOptions();
-    for ([_][]const u8{ "stream", "select", "indexed", "write", "rewrite" }) |name| {
+    for ([_][]const u8{ "stream", "select", "indexed", "write", "rewrite", "image" }) |name| {
         const executable = b.addExecutable(.{
-            .name = b.fmt("mzml-{s}", .{name}),
+            // Every example reads or writes mzML but the last, which reads an imzML pair.
+            .name = b.fmt("{s}-{s}", .{ if (std.mem.eql(u8, name, "image")) "imzml" else "mzml", name }),
             .root_module = b.createModule(.{
                 .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
                 .target = target,
@@ -93,7 +94,7 @@ pub fn build(b: *std.Build) void {
     const example_tests = b.addTest(.{ .filters = test_filters, .root_module = example_tests_module });
     const example_test_run = b.addRunArtifact(example_tests);
     if (tool_tests) test_step.dependOn(&example_test_run.step);
-    b.step("test-examples", "Run the compiled mzML examples on small fixtures").dependOn(&example_test_run.step);
+    b.step("test-examples", "Run the compiled examples on small fixtures").dependOn(&example_test_run.step);
 
     const file_check = b.addExecutable(.{
         .name = "check-mzml",
@@ -146,6 +147,32 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "check_test_options", .module = check_mgf_options.createModule() }},
     }) });
     if (tool_tests) test_step.dependOn(&b.addRunArtifact(check_mgf_tests).step);
+
+    const imzml_check = b.addExecutable(.{
+        .name = "check-imzml",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/check_imzml.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .imports = &.{.{ .name = "zmz", .module = zmz }},
+        }),
+    });
+    const check_imzml_file = b.addRunArtifact(imzml_check);
+    if (b.args) |args| check_imzml_file.addArgs(args);
+    const check_imzml_step = b.step("check-imzml", "Read every array, compare indexed lookups, and verify checksums in explicit imzML pairs");
+    check_imzml_step.dependOn(&check_imzml_file.step);
+    check_imzml_step.dependOn(&b.addInstallArtifact(imzml_check, .{}).step);
+    const check_imzml_options = b.addOptions();
+    check_imzml_options.addOptionPath("executable", imzml_check.getEmittedBin());
+    const check_imzml_tests = b.addTest(.{ .filters = test_filters, .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/cli/test_check_imzml.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{.{ .name = "check_test_options", .module = check_imzml_options.createModule() }},
+    }) });
+    if (tool_tests) test_step.dependOn(&b.addRunArtifact(check_imzml_tests).step);
 
     // Always ReleaseFast, the library and its dependency included: the numbers describe release
     // builds whatever -Doptimize says.
@@ -241,8 +268,9 @@ fn configureLibraryModule(module: *std.Build.Module, library_kernels: Kernels, p
     if (library_kernels.fast_zlib) |object| module.addObject(object);
 }
 
-// One option for every CPU-specific path: Base64's AVX2, SHA-1's SHA extensions, zipir's
-// checksum kernels, and the x86-64-v3 zlib decoder, each chosen at run time under dispatch.
+// One option for every CPU-specific path: the AVX2 of Base64 and the XML text scan, SHA-1's SHA
+// extensions, zipir's checksum kernels, and the x86-64-v3 zlib and Zstandard decoders, each
+// chosen at run time under dispatch.
 fn buildKernels(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, backend: KernelBackend) Kernels {
     const zipir = b.dependency("zipir", .{ .target = target, .optimize = optimize, .@"kernel-backend" = backend }).module("zipir");
     const fast_zlib: FastZlib = if (backend == .portable or target.result.cpu.arch != .x86_64)

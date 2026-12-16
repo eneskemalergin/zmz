@@ -30,9 +30,33 @@ test "[cli] - [check-mgf]: counts malformed values, names the first, and checks 
     defer std.testing.allocator.free(result.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
     try std.testing.expectEqualStrings("", result.stderr);
+    // The annotation is a third column that is not a charge; the second block's `1+` is one.
     try std.testing.expectEqualStrings("input.mgf: blocks=2 peaks=3 lookups=2 copy=exact\n" ++
-        "values: titles=2 precursors=2 charges=2 retention_times=1 scans=0 invalid_values=2\n" ++
+        "values: titles=2 precursors=2 charges=2 retention_times=1 scans=0 invalid_values=2" ++
+        " fragment_charges=1 unread_third_columns=1\n" ++
         "first invalid value: [ZMZ0013] interpret: value cannot be interpreted (InvalidValue); line=5; input_byte=61; field=charge\n", result.stdout);
+}
+
+// One block whose SCANS sits before its PEPMASS, both malformed, with a CHARGE list of 65 valid
+// items and a peak whose third column is a malformed charge.
+const OUT_OF_ORDER_VALUES =
+    "BEGIN IONS\nTITLE=many\nSCANS=x\nCHARGE=" ++ "1+," ** 64 ++ "2+\nPEPMASS=bad\n100 1 2x\nEND IONS\n";
+
+test "[cli] - [check-mgf]: names the first malformed value in the file, reads a long charge list, and counts an unread third column" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "many.mgf", .data = OUT_OF_ORDER_VALUES });
+    const executable = try executablePath();
+    defer std.testing.allocator.free(executable);
+    const result = try run(dir.dir, &.{ executable, "many.mgf" });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    try std.testing.expectEqualStrings("", result.stderr);
+    try std.testing.expectEqualStrings("many.mgf: blocks=1 peaks=1 lookups=1 copy=exact\n" ++
+        "values: titles=1 precursors=0 charges=65 retention_times=0 scans=0 invalid_values=2" ++
+        " fragment_charges=0 unread_third_columns=1\n" ++
+        "first invalid value: [ZMZ0013] interpret: value cannot be interpreted (InvalidValue); line=3; input_byte=22; field=scans\n", result.stdout);
 }
 
 test "[cli] - [check-mgf]: stops at a file it cannot read, names it with the line, and rejects a call without files" {

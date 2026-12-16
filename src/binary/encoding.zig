@@ -51,22 +51,43 @@ pub const Pipeline = enum {
     linear_zlib,
     pic_zlib,
     slof_zlib,
+    zstd,
+    /// The bytes of the declared primitive in planes, byte 0 of every value first (little
+    /// endian), then Zstandard.
+    shuffle_zstd,
+    linear_zstd,
+    pic_zstd,
+    slof_zstd,
 
-    /// The Numpress step, applied before optional zlib.
+    /// The Numpress step, applied before optional zlib or Zstandard.
     pub fn transform(self: Pipeline) ?numpress.Transform {
         return switch (self) {
-            .none, .zlib => null,
-            .linear, .linear_zlib => .linear,
-            .pic, .pic_zlib => .pic,
-            .slof, .slof_zlib => .slof,
+            .none, .zlib, .zstd, .shuffle_zstd => null,
+            .linear, .linear_zlib, .linear_zstd => .linear,
+            .pic, .pic_zlib, .pic_zstd => .pic,
+            .slof, .slof_zlib, .slof_zstd => .slof,
         };
     }
 
     pub fn hasZlib(self: Pipeline) bool {
+        return self.compression() == .zlib;
+    }
+
+    pub fn hasZstd(self: Pipeline) bool {
+        return self.compression() == .zstd;
+    }
+
+    /// The general-purpose compression applied last, before Base64.
+    pub fn compression(self: Pipeline) enum { none, zlib, zstd } {
         return switch (self) {
-            .zlib, .linear_zlib, .pic_zlib, .slof_zlib => true,
-            .none, .linear, .pic, .slof => false,
+            .none, .linear, .pic, .slof => .none,
+            .zlib, .linear_zlib, .pic_zlib, .slof_zlib => .zlib,
+            .zstd, .shuffle_zstd, .linear_zstd, .pic_zstd, .slof_zstd => .zstd,
         };
+    }
+
+    pub fn isShuffled(self: Pipeline) bool {
+        return self == .shuffle_zstd;
     }
 
     pub fn isNumpress(self: Pipeline) bool {
@@ -84,12 +105,18 @@ pub const Encoding = struct {
         return if (self.pipeline.isNumpress()) .float64 else self.primitive;
     }
 
-    /// The pipeline to decode a payload with. Some producers omit the zlib stream of an
-    /// empty array, so an empty zlib array without Base64 characters decodes uncompressed.
+    /// The pipeline to decode a payload with. Some producers omit the compressed stream of an
+    /// empty array, so an empty zlib or Zstandard array without Base64 characters decodes
+    /// uncompressed.
     pub fn payloadPipeline(self: Encoding, value_count: usize, empty_text: bool) Pipeline {
-        return if (value_count == 0 and self.pipeline == .zlib and empty_text) .none else self.pipeline;
+        const omitted = self.pipeline == .zlib or self.pipeline == .zstd or self.pipeline == .shuffle_zstd;
+        return if (value_count == 0 and omitted and empty_text) .none else self.pipeline;
     }
 };
+
+/// The imzML term that puts an array's values at an offset of a second, binary file. An array
+/// that carries it keeps no values in the document, so no encoding can decode it from there.
+pub const EXTERNAL_OFFSET = "IMS:1000102";
 
 /// Failures when selecting an encoding, distinct from malformed payload bytes.
 pub const Error = cv.ExpansionError || error{
@@ -119,7 +146,10 @@ pub const Terms = struct {
         while (try iterator.next()) |entry| {
             if (entry != .cv) continue;
             const accession = entry.cv.accession orelse continue;
-            switch (encodingTerm(accession.raw) orelse continue) {
+            switch (encodingTerm(accession.raw) orelse {
+                if (std.mem.eql(u8, accession.raw, EXTERNAL_OFFSET)) return error.UnsupportedEncoding;
+                continue;
+            }) {
                 .primitive => |selected| {
                     if (self.primitive != null and self.primitive.? != selected) return error.ConflictingPrimitive;
                     self.primitive = selected;
@@ -164,6 +194,11 @@ pub fn codecTerm(pipeline: Pipeline) Term {
         .linear_zlib => .{ .accession = "MS:1002746", .name = "MS-Numpress linear prediction compression followed by zlib compression" },
         .pic_zlib => .{ .accession = "MS:1002747", .name = "MS-Numpress positive integer compression followed by zlib compression" },
         .slof_zlib => .{ .accession = "MS:1002748", .name = "MS-Numpress short logged float compression followed by zlib compression" },
+        .zstd => .{ .accession = "MS:1003780", .name = "zstd compression" },
+        .shuffle_zstd => .{ .accession = "MS:1003781", .name = "byte-shuffled zstd compression" },
+        .linear_zstd => .{ .accession = "MS:1003783", .name = "MS-Numpress linear prediction compression followed by zstd compression" },
+        .pic_zstd => .{ .accession = "MS:1003784", .name = "MS-Numpress positive integer compression followed by zstd compression" },
+        .slof_zstd => .{ .accession = "MS:1003785", .name = "MS-Numpress short logged float compression followed by zstd compression" },
     };
 }
 
@@ -175,23 +210,26 @@ pub fn codecFromAccession(accession: []const u8) ?Pipeline {
 }
 
 /// Returns the encoding meaning of one accession, or null when it says nothing about encoding.
-/// Recognized but unsupported encodings (16-bit floats, ASCII strings, zstd, byte shuffling,
+/// Recognized but unsupported encodings (16-bit floats, ASCII strings, dictionary-encoded zstd,
 /// truncation, coordinate grids) are `unsupported`.
-pub fn encodingTerm(accession: []const u8) ?EncodingTerm {
+///
+/// Inline, so that classifying an array's parameters makes no call for each one, however many
+/// other callers a program has.
+pub inline fn encodingTerm(accession: []const u8) ?EncodingTerm {
     if (primitiveFromAccession(accession)) |primitive| return .{ .primitive = primitive };
     if (codecFromAccession(accession)) |pipeline| return .{ .compression = pipeline };
     if (std.mem.eql(u8, accession, "MS:1000520") or std.mem.eql(u8, accession, "MS:1001479"))
         return .{ .unsupported = .primitive };
     inline for (.{
-        "MS:1003088", "MS:1003089", "MS:1003090", "MS:1003780", "MS:1003781",
-        "MS:1003782", "MS:1003783", "MS:1003784", "MS:1003785", "MS:1003826",
+        "MS:1003088", "MS:1003089", "MS:1003090", "MS:1003782", "MS:1003826",
     }) |unsupported| {
         if (std.mem.eql(u8, accession, unsupported)) return .{ .unsupported = .compression };
     }
     return null;
 }
 
-// A missing term is an error, and repeated terms must agree.
+// A missing term is an error, repeated terms must agree, and an array whose values lie in another
+// file (`EXTERNAL_OFFSET`) is `UnsupportedEncoding`.
 pub fn classify(params: []const cv.Entry, groups: []const cv.Group) Error!Encoding {
     var terms: Terms = .{};
     return terms.add(params, groups);

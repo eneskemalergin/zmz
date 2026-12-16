@@ -1,7 +1,9 @@
 //! Finds MGF blocks by position or title without reading the file again. `build` reads the source
 //! once with `Reader`, keeping each block's byte span and first line number, and its title in the
 //! shared compact ID index; a title seen again is kept in a list of repeated titles, so every block
-//! stays reachable by position and a lookup of a repeated title is AmbiguousId.
+//! stays reachable by position and a lookup of a repeated title is AmbiguousId. A lookup made
+//! while another runs, from the caller's allocator, returns InvalidState and changes nothing, the
+//! report included.
 
 const std = @import("std");
 const seekable = @import("../input.zig");
@@ -17,7 +19,8 @@ pub const Source = seekable.Source;
 pub const Options = struct {
     /// Blocks in the index.
     records: usize = 16_000_000,
-    /// Bytes for titles and block spans.
+    /// Bytes for block spans (24 each) and titles: each distinct title's stored bytes, 16 for its
+    /// hash and share of the map, and 4 for its block.
     index_bytes: usize = 1024 * 1024 * 1024,
     /// The limits of reading the source, and of each block a lookup returns.
     limits: Reader.Limits = .{},
@@ -53,6 +56,8 @@ repeated: std.StringHashMapUnmanaged(void) = .empty,
 repeated_bytes: std.heap.ArenaAllocator,
 remaining: usize,
 failure: ?Diagnostic = null,
+/// Set while a lookup runs, so that one made from the allocator it calls is refused.
+active: bool = false,
 
 pub fn build(allocator: std.mem.Allocator, source: Source, options: Options) Error!IndexedReader {
     var report: ?Diagnostic = null;
@@ -119,13 +124,16 @@ pub fn entryCount(self: *const IndexedReader) usize {
     return self.entries.items.len;
 }
 
-/// The first failure, if any.
+/// The last lookup's failure, if any. Each lookup clears it first, and a failure does not stop
+/// later lookups.
 pub fn diagnostic(self: *const IndexedReader) ?Diagnostic {
     return self.failure;
 }
 
 /// The block at `position`, or null past the end. Each lookup's failure replaces the report.
 pub fn at(self: *IndexedReader, allocator: std.mem.Allocator, position: usize) Error!?OwnedBlock {
+    try self.enter();
+    defer self.active = false;
     self.failure = null;
     if (position >= self.entries.items.len) return null;
     return self.load(allocator, self.entries.items[position]) catch |err| self.fail(err, .none);
@@ -133,10 +141,17 @@ pub fn at(self: *IndexedReader, allocator: std.mem.Allocator, position: usize) E
 
 /// The block whose TITLE is `title`, or null when no block has it; AmbiguousId when several do.
 pub fn byTitle(self: *IndexedReader, allocator: std.mem.Allocator, title: []const u8) Error!?OwnedBlock {
+    try self.enter();
+    defer self.active = false;
     self.failure = null;
     if (self.repeated.contains(title)) return self.fail(error.AmbiguousId, .none);
     const found = self.titles.find(title) orelse return null;
     return self.load(allocator, self.entries.items[self.title_blocks.items[found]]) catch |err| self.fail(err, .none);
+}
+
+fn enter(self: *IndexedReader) error{InvalidState}!void {
+    if (self.active) return error.InvalidState;
+    self.active = true;
 }
 
 fn add(self: *IndexedReader, block: *const Block) Error!void {
@@ -148,8 +163,10 @@ fn add(self: *IndexedReader, block: *const Block) Error!void {
     try self.entries.append(self.allocator, .{ .offset = block.offset, .first_line = block.first_line, .len = @intCast(block.bytes.len) });
     const title = block.title() orelse return;
     if (self.repeated.contains(title)) return;
-    try self.charge(title.len + @sizeOf(u32));
     const prepared = self.titles.prepare(title);
+    // A title costs its encoded bytes, its hash and share of the map (9 to 17 bytes, charged as
+    // 16, as mzML's index charges an ID), and its block position.
+    try self.charge(prepared.length + 16 + @sizeOf(u32));
     self.titles.add(self.allocator, title, prepared) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.DuplicateId => {
@@ -167,6 +184,8 @@ fn load(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry) Error!
     const bytes = try allocator.alloc(u8, entry.len);
     errdefer allocator.free(bytes);
     try seekable.readAt(self.source, self.size, bytes, entry.offset);
+    // A file rewritten while it was read gave bytes of both versions.
+    try seekable.check(self.source, self.stamp);
     // The span holds the lines before the block and the block, as the reader returned them; the
     // builder reads them as the reader did.
     var params: std.ArrayList(Block.Param) = .empty;

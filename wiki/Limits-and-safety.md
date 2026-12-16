@@ -40,19 +40,23 @@ Fixed bounds, not configurable:
 | Group expansion work | 1,000,000 |
 | XML text run | 64 KiB a piece |
 | OBO file for `parseObo` | 32 MiB |
+| Ancestor entries in a parsed OBO, all terms | 16,777,216 |
+| Subsets or relation kinds in a parsed OBO | 255 each |
 
 - A longer text run is not refused: `Events` delivers it in pieces of at most 64 KiB.
+- `parseObo` keeps every term's ancestors, which grow with the square of an `is_a` chain's depth; past the bound it returns `TooLarge`. The full PSI-MS file has about 24,000 such entries. More than 255 subsets or relation kinds is `InvalidObo`.
 - MGF has its own limits, on lines, blocks, the header, and its index ([MGF](MGF#limits-and-errors)).
+- An imzML pair is read under the limits above for its document and its arrays, and its index by pixel has its own `records` and `index_bytes`; every array is checked against the binary file's size before memory is sized for it ([imzML](imzML#limits)).
 
 What the configurable limits count:
 
 - **`header_bytes`, `record_bytes`**: bytes of stored strings and nodes for the header, and for one record. Allocator bookkeeping and reused scratch space are not counted.
 - **`binary_text_bytes`**: the Base64 text of one array, also when it is decoded as it streams and never stored.
-- **`nodes`, `list_entries`**: elements stored for one header or record, and the children, parameters, or content runs of any one element.
-- **`array_bytes`, `record_array_bytes`**: decoded bytes of one array, and of all arrays of one record together, each array counted in whole 8-byte words. `record_array_bytes` also bounds all the array storage a `DecodedArrays` keeps between records. Arrays are sized from their declared lengths before their payloads are read, so a small compressed payload can claim the whole limit; lower it for untrusted files.
+- **`nodes`, `list_entries`**: elements stored for one header or record, and the modeled children or parameters of any one element. Unfamiliar elements kept as XML count against `nodes`.
+- **`array_bytes`, `record_array_bytes`**: decoded bytes of one array, and of all arrays of one record together, each array counted in whole 8-byte words. `record_array_bytes` also bounds all the array storage a `DecodedArrays` keeps between records. Arrays are sized from their declared lengths before their payloads are read, so a small compressed payload can claim the whole limit; lower it for untrusted files. `array_bytes` also bounds the compressed bytes of a Zstandard payload, which is gathered whole before it is decoded.
 - **`records`, `index_bytes`**: entries and ID storage in an index.
 - **`record_span_bytes`**: the size of one record's XML that a lookup reads.
-- **`tail_bytes`**: how far from the end of the file to look for the embedded index's offset.
+- **`tail_bytes`**: how far from the end of the file to look for the embedded index's offset. The search takes at most eight steps for each of those bytes, so a tail filled with text that resembles the offset cannot stall it; a tail that uses them up gives `MissingIndex`.
 - **Writer `nodes`, `text_bytes`**: elements written by one call, and the size of one text such as an array's Base64.
 
 ## Changing a limit
@@ -66,7 +70,7 @@ var reader = try mzml.StreamReader.init(allocator, &input.interface, .{
 var arrays = mzml.DecodedArrays.init(allocator, .{ .array_bytes = 1024 * 1024 * 1024 });
 ```
 
-The defaults are sized for real instrument files, with room to spare. When a legitimate file needs more, the [diagnostic](Errors-and-diagnostics) names the limit and how much was needed, so you know which one to raise and by how much.
+The defaults are sized for real instrument files, with room to spare. When a legitimate file needs more, the [diagnostic](Errors-and-diagnostics) names the limit and, for byte limits, how many bytes the request that crossed it needed: raise that limit past that number. Reading stops there, so the rest of the file may need more still.
 
 > [!TIP]
 > For a server that reads files from strangers, go the other way: lower `record_bytes`, `binary_text_bytes`, and `array_bytes` to what your workload actually needs. A limit is the cheapest defense there is.
