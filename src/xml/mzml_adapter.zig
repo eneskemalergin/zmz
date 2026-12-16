@@ -41,7 +41,7 @@ pub const Rule = enum {
     unexpected_text,
     /// An element or text after the root element closed.
     content_after_root,
-    /// A malformed tag: a missing `>`, `=`, or quote.
+    /// A malformed tag: a missing `>`, `=`, quote, or white space before an attribute.
     malformed_tag,
     /// `<` inside an attribute value.
     less_than_in_attribute,
@@ -869,6 +869,7 @@ pub const Cursor = struct {
         // Do not consume input or grow storage until the complete tag is known.
         // The incremental parser preserves failure order on every declined tag.
         while (true) {
+            const unspaced = position;
             while (position < bytes.len and isXmlWhitespace(bytes[position])) : (position += 1) {}
             if (position == bytes.len) return null;
             if (bytes[position] == '>') {
@@ -881,6 +882,7 @@ pub const Cursor = struct {
                 empty = true;
                 break;
             }
+            if (position == unspaced) return null;
             if (self.attribute_ranges.items.len == @min(self.max_attributes, self.attribute_ranges.capacity)) return null;
             const name = self.bufferedName(bytes, &position, &used) orelse return null;
             if (std.mem.eql(u8, bytes[name.start..][0..name.len], "xmlns")) return null;
@@ -978,6 +980,7 @@ pub const Cursor = struct {
         var empty = false;
 
         while (true) {
+            const unspaced = self.source.currentOffset();
             try self.skipWhitespace();
             const marker = try self.requiredCodepoint();
             if (marker.value == '>') break;
@@ -992,6 +995,8 @@ pub const Cursor = struct {
             if (self.attribute_ranges.items.len == self.max_attributes) return self.limitError(.attributes);
             const attribute_offset = self.source.currentOffset();
             const attribute_name = try self.parseQName();
+            // XML 1.0 separates each attribute from what comes before it with white space.
+            if (attribute_offset == unspaced) return self.malformedAt(.malformed_tag, attribute_offset);
             const quote: u21 = opening: {
                 if (try self.source.peekSingleByte()) |bytes| {
                     if (bytes.len >= 2 and bytes[0] == '=' and (bytes[1] == '\'' or bytes[1] == '"')) {
@@ -2973,6 +2978,8 @@ test "[property] - [mzML XML cursor]: buffered opening tags match incremental pa
         .{ "child \r\n a = 'one>two' b=\"\"/>", true },
         .{ "child a='one' b='two'>", true },
         .{ "child a='one'a='two'>", false },
+        .{ "child a='one'b='two'>", false },
+        .{ "child a='&amp;'b='two'>", false },
         .{ "child a='one' b='&amp;'>", true },
         .{ "child a='x&#x1F600;y' b='&#38;&lt;'>", true },
         .{ "child a='one' b='&unknown;'>", false },

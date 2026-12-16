@@ -143,7 +143,7 @@ Items come in source order: `.list_start`, `.record`, `.xml`, `.list_end`, and `
 
 ## Raw XML events
 
-`Events` is for programs that interpret the document themselves, like a validator. It checks the XML rules that reading depends on (tags that match, valid characters and references, namespaces) and nothing about mzML, and returns start, end, and text events with their source byte offsets. It is not a full well-formedness checker: two attributes with no space between them (`a="1"b="2"`) are read as two attributes. A validator that needs every rule checks the rest itself:
+`Events` is for programs that interpret the document themselves, like a validator. It checks the XML rules that reading depends on (well-formed tags that match, valid characters and references, namespaces) and nothing about mzML, and returns start, end, and text events with their source byte offsets. A `DOCTYPE` is refused, and so is a name with characters outside ASCII, which XML itself allows. This program counts spectra from the events alone:
 
 ```zig
 fn countSpectra(allocator: std.mem.Allocator, input: *std.Io.Reader) !usize {

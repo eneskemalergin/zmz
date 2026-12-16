@@ -4,6 +4,17 @@
 
 All notable changes to zmz are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Each version starts with a short release summary, followed by user-visible changes grouped by area. Until 1.0, any version may change the API, and every breaking change is listed under its version.
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking:**
+  - Input that 0.4.0 accepted and this version refuses, described under Fixed: attributes with no white space between them (`InvalidXml`).
+
+### Fixed
+
+- **Attributes with no space between them:** a tag such as `<run id="r"startTimeStamp="...">` is `InvalidXml`, with the rule `malformed_tag` at the second attribute's name, in every reader and index and in `Events`. XML 1.0 requires white space before each attribute; the tag was read as two attributes.
+
 ## [0.4.0] - 2026-12-15
 
 A feature release: imzML, the mass spectrometry imaging format, read and written in a new `zmz.imzml` namespace, with lookup by pixel and a checker for real pairs; the bundled PSI-MS tables at 4.2.24; and fixes across mzML and MGF reading and writing, among them calls back from caller code, which the MGF reader, writer, and index now refuse. The changes listed under Breaking can stop code from compiling or refuse input that 0.3.0 accepted; each says what changed.

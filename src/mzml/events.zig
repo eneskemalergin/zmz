@@ -3,14 +3,14 @@
 //!
 //! `Events` reads start, end, and text events from a forward byte stream it borrows until `deinit`.
 //! Neither may be copied or moved: the reader keeps a pointer to the input, and a copied reader
-//! would free its storage twice. It checks the XML rules reading depends on (names, quoting,
-//! nesting, entities and references, characters, namespace bindings, the declaration), not every
-//! well-formedness rule (attributes need no white space between them), and nothing about mzML:
-//! any root element, any structure. Input in UTF-8, UTF-16, or declared ISO-8859-1 or US-ASCII is
-//! returned as UTF-8; spans count source bytes. Comments, processing instructions, and the XML declaration
-//! produce no events. Each event's slices last until the next call. The first failure sets
-//! `diagnostic()` and later calls return `FailedState`; a call made while another runs, as from the
-//! input reader or the allocator, returns `InvalidState` and leaves it unharmed.
+//! would free its storage twice. It checks the XML rules reading depends on (tags and their
+//! attributes, names, nesting, entities and references, characters, namespace bindings, the
+//! declaration) and nothing about mzML: any root element, any structure. A `DOCTYPE` is refused,
+//! and names are ASCII only. Input in UTF-8, UTF-16, or declared ISO-8859-1 or US-ASCII is
+//! returned as UTF-8; spans count source bytes. Comments, processing instructions, and the XML
+//! declaration produce no events. Each event's slices last until the next call. The first failure
+//! sets `diagnostic()` and later calls return `FailedState`; a call made while another runs, as from
+//! the input reader or the allocator, returns `InvalidState` and leaves it unharmed.
 //!
 //! An `Event` is an element's start or end, or a run of its text. Start spans run from `<`
 //! through `>` (an empty element also yields an end event with an empty span just after its
