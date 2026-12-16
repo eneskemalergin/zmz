@@ -117,6 +117,26 @@ test "[unit] - [CV vocabulary]: resolves exact identities, the graph, and term m
     try std.testing.expectEqual(@as(?usize, null), resource.findRelease("current"));
 }
 
+test "[regression] - [CV vocabulary]: parsing frees more than the parsed vocabulary keeps" {
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const graph = try cv.Vocabulary.parseObo(counting.allocator(), GRAPH_OBO, GRAPH_IDENTITY);
+    defer graph.deinit();
+    try std.testing.expect(counting.freed_bytes > counting.allocated_bytes - counting.freed_bytes);
+}
+
+test "[unit] - [CV vocabulary]: a parsed vocabulary outlives the bytes it was read from" {
+    const bytes = try std.testing.allocator.dupe(u8, GRAPH_OBO);
+    const graph = cv.Vocabulary.parseObo(std.testing.allocator, bytes, GRAPH_IDENTITY);
+    std.testing.allocator.free(bytes);
+    const parsed = try graph;
+    defer parsed.deinit();
+    const term = parsed.vocabulary.lookup("X:2").?.term;
+    try std.testing.expectEqualStrings("child", term.name());
+    try std.testing.expectEqualStrings("A child term.", term.definition().?.value);
+    var fields = term.fields();
+    try std.testing.expectEqualStrings("X:2", fields.next().?.value);
+}
+
 test "[regression] - [CV vocabulary]: a relation that names a term by its alternate ID reaches the term" {
     const header = "format-version: 1.2\ndata-version: current\n";
     // The term with the alternate ID comes last, so it is not known yet when the others name it.

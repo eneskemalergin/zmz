@@ -62,13 +62,12 @@ pub fn parse(
     if (bytes.len > MAX_BYTES) return error.TooLarge;
     if (!std.unicode.utf8ValidateSlice(bytes) or std.mem.indexOfScalar(u8, bytes, 0) != null)
         return error.InvalidObo;
-    const source = try allocator.dupe(u8, bytes);
     var records: std.ArrayList(Record) = .empty;
     var headers: std.ArrayList(Vocabulary.Field) = .empty;
     var fields: std.ArrayList(Vocabulary.Field) = .empty;
     var reserved: std.StringHashMapUnmanaged(void) = .empty;
     var stanza: ?[]const u8 = null;
-    var lines = std.mem.splitScalar(u8, source, '\n');
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |physical| {
         var line = trimUnescapedEnd(std.mem.trimStart(u8, std.mem.trimEnd(u8, physical, "\r"), " \t"));
         if (line.len == 0 or line[0] == '!') continue;

@@ -12,6 +12,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
   - Input that 0.4.0 accepted and this version refuses, described under Fixed: attributes with no white space between them (`InvalidXml`).
   - A lookup through an offset that leads into text or to an end tag returns `InvalidIndex`, as described under Fixed; it returned `InvalidXml`.
   - `Writer.writeHeader` returns `InvalidOptions` for a writer made with `initFile` on a file that already holds bytes, as described under Fixed; so does the imzML writer's, for its document.
+- **Memory of a parsed vocabulary:** `cv.Vocabulary.parseObo` keeps only its finished tables, 4 to 5 times the file's size: 7 MB for a 1.9 MB `psi-ms.obo`, where it held 23 MB until `deinit`. Parsing itself peaks about 5% higher.
 
 ### Fixed
 
