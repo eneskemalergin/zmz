@@ -47,6 +47,8 @@ A feature release: imzML, the mass spectrometry imaging format, read and written
 
 ## [0.3.0] - 2026-12-06
 
+Not published as a release of its own: 0.4.0 is the first release that carries these changes.
+
 A feature release: mzML arrays in the five PSI-MS Zstandard encodings, read and written; faster record reading; and fixes across reading, the embedded index, writing, MGF, and the vocabulary, many of them bounds on what damaged or hostile input can make the library do. The changes listed under Breaking can stop code from compiling or refuse input that 0.2.0 accepted; each says what changed.
 
 ### Added
@@ -210,7 +212,7 @@ The first release of zmz, a Zig library for mass-spectrometry data, starting wit
 
 [Unreleased]: https://github.com/eneskemalergin/zmz/compare/v0.4.0...HEAD
 [0.4.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.4.0
-[0.3.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.3.0
+[0.3.0]: https://github.com/eneskemalergin/zmz/compare/v0.2.0...776b13d1f63f2975a5a599076dbe834b2c7ded98
 [0.2.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.2.0
 [0.1.1]: https://github.com/eneskemalergin/zmz/releases/tag/v0.1.1
 [0.1.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.1.0
