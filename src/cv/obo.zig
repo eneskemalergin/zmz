@@ -122,13 +122,23 @@ fn build(
     allocator: std.mem.Allocator,
     records: []const Record,
     headers: []const Vocabulary.Field,
-    reserved: *std.StringHashMapUnmanaged(void),
+    reserved: *const std.StringHashMapUnmanaged(void),
     core: *Vocabulary.Core,
     parsed: *Vocabulary.Parsed,
 ) Error!void {
     var positions: std.StringHashMapUnmanaged(u32) = .empty;
     try positions.ensureTotalCapacity(allocator, @intCast(records.len));
     for (records, 0..) |record, index| positions.putAssumeCapacity(record.id, @intCast(index));
+    // An alternate ID stands for its term wherever another term names it, so all are known before
+    // the first relation is read.
+    var aliases: std.ArrayList(struct { id: []const u8, term: u32 }) = .empty;
+    for (records, 0..) |record, index| for (record.alternate_ids) |alias| {
+        if (reserved.contains(alias)) return error.DuplicateId;
+        const found = try positions.getOrPut(allocator, alias);
+        if (found.found_existing) return error.DuplicateId;
+        found.value_ptr.* = @intCast(index);
+        try aliases.append(allocator, .{ .id = alias, .term = @intCast(index) });
+    };
 
     var ids: StringsBuilder = .{};
     var names: StringsBuilder = .{};
@@ -151,7 +161,6 @@ fn build(
     var tags: StringsBuilder = .{};
     var values: StringsBuilder = .{};
     var field_lists: ListsBuilder(u32) = .{};
-    var aliases: std.ArrayList(struct { id: []const u8, term: u32 }) = .empty;
 
     for (records, 0..) |record, index| {
         try ids.append(allocator, record.id);
@@ -200,11 +209,6 @@ fn build(
                 try identifiers.append(allocator, identifier);
             }
             try pair[1].close(allocator);
-        }
-        for (record.alternate_ids) |alias| {
-            if (positions.contains(alias) or reserved.contains(alias)) return error.DuplicateId;
-            try reserved.put(allocator, alias, {});
-            try aliases.append(allocator, .{ .id = alias, .term = @intCast(index) });
         }
         for (record.fields) |field| {
             try field_lists.append(allocator, @intCast(tags.count()));
@@ -261,7 +265,8 @@ fn build(
     };
 }
 
-// A target's table position, or its index among the external identifiers with EXTERNAL set.
+// The table position of a target named by its ID or an alternate one, or its index among the
+// external identifiers with EXTERNAL set.
 fn targetIndex(
     allocator: std.mem.Allocator,
     id: []const u8,

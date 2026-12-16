@@ -117,6 +117,29 @@ test "[unit] - [CV vocabulary]: resolves exact identities, the graph, and term m
     try std.testing.expectEqual(@as(?usize, null), resource.findRelease("current"));
 }
 
+test "[regression] - [CV vocabulary]: a relation that names a term by its alternate ID reaches the term" {
+    const header = "format-version: 1.2\ndata-version: current\n";
+    // The term with the alternate ID comes last, so it is not known yet when the others name it.
+    const graph = try cv.Vocabulary.parseObo(std.testing.allocator, header ++
+        "[Term]\nid: X:1\nname: child\nis_a: X:09\nrelationship: has_units X:09\n" ++
+        "[Term]\nid: X:2\nname: grandchild\nis_a: X:1\n" ++
+        "[Term]\nid: X:9\nname: parent\nalt_id: X:09\n", GRAPH_IDENTITY);
+    defer graph.deinit();
+    const resource = &graph.vocabulary;
+    try std.testing.expect(try resource.isA("X:1", "X:9"));
+    try std.testing.expect(try resource.isA("X:2", "X:9"));
+    try std.testing.expect(try resource.isA("X:2", "X:09"));
+    for ([_][]const u8{ "is_a", "has_units" }) |relation| {
+        var targets = resource.lookup("X:1").?.term.targets(relation);
+        const target = targets.nextTarget().?;
+        try std.testing.expectEqualStrings("X:9", target.id);
+        try std.testing.expectEqualStrings("parent", target.term.?.name());
+        try std.testing.expectEqual(null, targets.next());
+    }
+    try std.testing.expectError(error.Cycle, cv.Vocabulary.parseObo(std.testing.allocator, header ++
+        "[Term]\nid: X:1\nname: a\nis_a: X:02\n[Term]\nid: X:2\nname: b\nalt_id: X:02\nis_a: X:1\n", GRAPH_IDENTITY));
+}
+
 test "[failure] - [CV vocabulary]: refuses an is_a cycle and a version that differs from the expected" {
     const cycle = "format-version: 1.2\ndata-version: current\n[Term]\nid: X:1\nname: a\nis_a: X:2\n[Term]\nid: X:2\nname: b\nis_a: X:1\n";
     try std.testing.expectError(error.Cycle, cv.Vocabulary.parseObo(std.testing.allocator, cycle, GRAPH_IDENTITY));
