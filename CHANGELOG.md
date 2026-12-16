@@ -10,11 +10,13 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 
 - **Breaking:**
   - Input that 0.4.0 accepted and this version refuses, described under Fixed: attributes with no white space between them (`InvalidXml`).
+  - A lookup through an offset that leads into text or to an end tag returns `InvalidIndex`, as described under Fixed; it returned `InvalidXml`.
 
 ### Fixed
 
 - **Attributes with no space between them:** a tag such as `<run id="r"startTimeStamp="...">` is `InvalidXml`, with the rule `malformed_tag` at the second attribute's name, in every reader and index and in `Events`. XML 1.0 requires white space before each attribute; the tag was read as two attributes.
 - **Looking up the last record of an embedded index:** `record_span_bytes` bounds what the lookup reads, so the last record listed is found whenever it fits the limit itself. Its span runs to the index, over any XML after it, and was refused whole: in a file whose index lists spectra only and whose chromatogram list is larger than the limit, the last spectrum could not be read, whatever its size.
+- **Stale offsets in an embedded index:** a lookup whose offset leads into text, to an end tag, or into the middle of a character is `InvalidIndex`, reported in the `index` stage at that offset with the XML rule it broke, as a misplaced `indexListOffset` already was. It was `InvalidXml`, which blamed the document for the index. A record whose own opening tag is malformed is still `InvalidXml`.
 
 ## [0.4.0] - 2026-12-15
 

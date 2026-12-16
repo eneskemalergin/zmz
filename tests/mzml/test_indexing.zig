@@ -2080,6 +2080,45 @@ test "[failure] - [mzML index]: bounds embedded offset text by binary_text_bytes
     try std.testing.expectEqual(@as(?u64, 104), limit.needed);
 }
 
+test "[failure] - [mzML indexed lookup]: an offset into text, to an end tag, or to another element is an index fault at that offset" {
+    const allocator = std.testing.allocator;
+    const source = @embedFile("data/writer_indexed.mzML");
+    const digits = std.mem.indexOf(u8, source, "idRef=\"scan=zlib\">").? + "idRef=\"scan=zlib\">".len;
+    const record = try std.fmt.parseInt(usize, source[digits..][0..4], 10);
+    const character = std.mem.indexOfPos(u8, source, record, "m/z array").?;
+    const Case = struct { offset: usize, rule: ?mzml.Diagnostic.XmlRule };
+    for ([_]Case{
+        // Into the text of the record before it.
+        .{ .offset = std.mem.lastIndexOf(u8, source[0..record], "</binary>").? - 4, .rule = .unexpected_text },
+        // Past the first character of the record's own tag.
+        .{ .offset = record + 1, .rule = .unexpected_text },
+        // To the end tag of the record before it, and to a child of the record.
+        .{ .offset = record - "</spectrum>".len, .rule = .mismatched_end_tag },
+        .{ .offset = std.mem.indexOfPos(u8, source, record, "<binaryDataArrayList").?, .rule = null },
+        // Into the middle of the two-byte character written below.
+        .{ .offset = character + 1, .rule = null },
+    }) |case| {
+        const bytes = try allocator.dupe(u8, source);
+        defer allocator.free(bytes);
+        @memcpy(bytes[character..][0..3], "\xc3\xa9z");
+        _ = try std.fmt.bufPrint(bytes[digits..][0..4], "{d}", .{case.offset});
+        var index = try mzml.IndexedReader.build(allocator, .{ .bytes = bytes }, .{ .policy = .open_embedded });
+        defer index.deinit();
+        // The second round reads on ancestors a lookup before it left parsed.
+        for (0..2) |_| {
+            try std.testing.expectError(error.InvalidIndex, index.byId(allocator, "scan=zlib"));
+            const report = index.diagnostic().?;
+            try std.testing.expectEqual(.invalid_index, report.id);
+            try std.testing.expectEqual(.index, report.stage);
+            try std.testing.expectEqual(@as(u64, case.offset), report.location.?.input_event);
+            try std.testing.expectEqual(@as(usize, 1), report.record.?.ordinal);
+            if (case.rule) |rule| try std.testing.expectEqual(rule, report.detail.xml) else try std.testing.expectEqual(.none, std.meta.activeTag(report.detail));
+            var other = (try index.byId(allocator, "scan=pic")).?;
+            other.deinit();
+        }
+    }
+}
+
 test "[regression] - [mzML indexed lookup]: the span limit bounds the last listed record, not the XML after it" {
     const allocator = std.testing.allocator;
     // An index of the spectra alone: the last one's span runs over the chromatogram list.

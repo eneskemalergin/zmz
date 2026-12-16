@@ -550,17 +550,16 @@ pub fn readFragment(
         self.record_store = Storage.init(self.allocator, self.options.limits.record_bytes);
     }
     errdefer |err| self.fail(err, .lookup_record);
-    try self.cursor.advance(false);
     for (0..if (reuse_ancestors) 0 else ancestors) |i| {
+        try self.cursor.advance(false);
         if ((self.cursor.current orelse return error.UnexpectedEnd).data != .start_element)
             return error.InvalidStructure;
         if (i + 1 == ancestors) self.fragment_ancestors = self.cursor.ancestors();
-        try self.cursor.advance(false);
     }
-    const kind_value = try self.kind();
+    self.cursor.advance(false) catch |err| try self.offsetFault(err);
     {
         errdefer |err| self.capture(err, .index, .none);
-        if (kind_value != expected.kind) return error.InvalidIndex;
+        if (self.knownKind() != expected.kind) return error.InvalidIndex;
         const start = self.cursor.current.?.data.start_element;
         const id = start.attributeRaw("id") orelse return try self.attributeError(error.MissingAttribute, .id);
         if (!std.mem.eql(u8, id.value, expected.id)) return error.InvalidIndex;
@@ -579,6 +578,20 @@ pub fn readFragment(
     const arena = self.record_store.arena;
     self.record_store.arena = .init(allocator);
     return .{ .arena = arena, .value = record };
+}
+
+// The stored offset must lead to a record's opening tag. Text, an end tag, or the middle of a
+// character there is the offset's fault, and the rule it broke stays as the detail. Markup that
+// opens there and does not parse is the document's.
+fn offsetFault(self: *Engine, err: xml.Error) FragmentError!noreturn {
+    switch (err) {
+        error.InvalidEncoding => {},
+        error.InvalidXml => if (self.cursor.xml_rule != .unexpected_text and self.cursor.xml_rule != .mismatched_end_tag) return err,
+        else => return err,
+    }
+    self.failure = Diagnostic.init(error.InvalidIndex, .lookup_record, .index, Diagnostic.xmlDetail(&self.cursor));
+    self.failure.?.location = .{ .input_event = self.cursor.offset };
+    return error.InvalidIndex;
 }
 
 // Bytes start with the original indexed-wrapper opening, followed by the index offset, checksum,
