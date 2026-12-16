@@ -11,6 +11,7 @@ Honestly, this is the part that bites. The rules are few and regular, though.
 - **Numbers in `DecodedArrays`** live until its next decoding read, `reset`, or `deinit`.
 - **An event** from `Events.next` lives until the next `next` call.
 - **An MGF block** from `mgf.Reader.next` lives until the next `next` call; the header lives until the reader's `deinit`, and so does the trailer once `next` has returned null. A block from `mgf.IndexedReader` owns its bytes until its own `deinit`.
+- **An imzML record** from `imzml.Reader.next` or `nextItem` lives until the next read call, and the header until the reader's `deinit`. `imzml.IndexedReader.record` returns an `owned.Record`.
 - **`owned.Record`, `owned.Header`, `owned.Item`** live until their own `deinit`.
 - **A record from an `IndexedReader` lookup** is an `owned.Record`: it lives until its `deinit`, whatever the index does next.
 - **`Entry.id`** from `entryAt` lives until the next `entryAt` call.
@@ -72,7 +73,7 @@ fn keepMz(allocator: std.mem.Allocator, reader: *mzml.StreamReader, arrays: *mzm
 
 - **The input.** `StreamReader` borrows the `std.Io.Reader`; keep it (and its buffer) alive until `deinit`.
 - **Selector state.** `user_data` must stay valid while reading and looking up.
-- **An `IndexedReader`'s source.** The file must stay open and unchanged; a changed size, inode, or modification time returns `StaleSource`.
+- **An `IndexedReader`'s source.** The file must stay open and unchanged; a changed size, inode, or modification time returns `StaleSource`. The same goes for the file of an `mgf.IndexedReader`, both files of an `imzml.IndexedReader`, and the binary file of an `imzml.Reader`.
 - **Prepared arrays.** `Builder.prepareArray` returns a payload that borrows your values and the `arrays.Encoder` until the record is written. Reset the encoder after the record, not between its arrays.
 - **Builder output.** Everything a `Builder` built is invalid after its `reset`; the builder refuses arrays from before a reset with `InvalidState` instead of reading freed memory.
 

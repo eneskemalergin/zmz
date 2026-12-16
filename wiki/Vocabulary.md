@@ -44,7 +44,7 @@ fn checkParameters(allocator: std.mem.Allocator, header: *const mzml.model.Heade
 The flags worth knowing:
 
 - `stale_name`: the file's name differs from the current one. With `former_name` also set, it was the right name in an older release ("Q-Tof ultima" for `MS:1000189`, for instance).
-- `obsolete`: the term is retired. `Term.replacedBy` and `Term.consider` say what to use instead (the bundled tables record no `consider` terms, so for them it is empty).
+- `obsolete`: the term is retired. `Term.replacedBy` names its replacement and `Term.consider` the terms to look at instead, where the vocabulary gives any; most retired PSI-MS terms have neither.
 - `unknown_accession`, `missing_accession`, `missing_declaration`: the reference itself is broken.
 - `namespace_mismatch`: a `UO:` accession under `cvRef="MS"`, for example.
 

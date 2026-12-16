@@ -9,7 +9,7 @@ mzML files come from instruments, converters, collaborators, and the internet. S
 - **Bounded work.** Parameter-group expansion and XML nesting have fixed budgets, and vocabulary comparisons stop at `cv.Resolver`'s `max_work` (100,000 steps by default, adjustable), so a small input cannot make zmz loop for minutes.
 - **No network, no external files.** DTDs and external entities are rejected, never fetched. Vocabulary URIs in a file are never followed.
 
-These are tested, not just intended. Fuzz targets cover reading at every input split, events, array text in arbitrary runs, mutated indexes, written arrays read back, and OBO parsing. Allocation-failure sweeps fail each allocation of an operation in turn and check that it returns `OutOfMemory` without leaking.
+These are tested, not just intended. Fuzz targets cover mzML reading and events at every input split, array text in arbitrary runs, damaged Zstandard payloads, mutated indexes, written arrays read back, damaged MGF files, imzML pairs whole and damaged, the ID index, the reader's memory arena, and OBO parsing. Allocation-failure sweeps fail each allocation of an operation in turn and check that it returns `OutOfMemory` without leaking.
 
 ## The default limits
 

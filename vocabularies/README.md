@@ -74,7 +74,7 @@ const resolver: mzml.cv.Resolver = .{ .resources = &resources, .declarations = d
 
 The identity is kept as given, its strings borrowed for the result's lifetime, and describes the file the caller supplies. A parsed resource also keeps every `[Term]` stanza field as written, through `Term.fields`; it records no release history. A nonempty `source_version` must equal the file's `data-version`. Duplicate primary or alternate IDs, an `is_a` cycle, a missing required field, and malformed OBO are errors. The result owns its memory until `deinit`.
 
-`unit_allowed` checks direct `has_units` targets only. `not_declared` means no such relation exists, not that units are prohibited. The resolver does not parse lists, convert units, enforce value types, normalize a document.
+`unit_allowed` checks direct `has_units` targets only. `not_declared` means no such relation exists, not that units are prohibited. The resolver does not parse lists, convert units, enforce value types, or normalize a document.
 
 ## Numeric quantities
 

@@ -63,6 +63,10 @@ Each of these has a `diagnostic()`:
 - `StreamReader`, `Events`, `Writer`
 - `IndexedReader` for lookups; for opening, `IndexedReader.buildWithDiagnostic` fills one in, since there is no reader yet when opening fails
 - `DecodedArrays`, for `decodeRecord`, `decodeArray`, and `decodeArrayText`
+- `mgf.Reader`, `mgf.Writer`, `mgf.IndexedReader`, and an `mgf.Block`, whose values are parsed only when you ask for them
+- `imzml.Reader`, `imzml.IndexedReader`, `imzml.Ibd`, and `imzml.Writer`
+
+The MGF and imzML indexes have a `buildWithDiagnostic` too.
 
 ## Failures are sticky
 
@@ -78,7 +82,7 @@ After its first failure, a `StreamReader`, `Events`, or `Writer` returns `Failed
 
 ## The IDs
 
-The same IDs serve [MGF](MGF) as well, so a code means the same thing in either format.
+The same IDs serve [MGF](MGF) and [imzML](imzML) as well, so a code means the same thing in every format.
 
 | ID | Name |
 |---|---|
@@ -121,7 +125,7 @@ The same IDs serve [MGF](MGF) as well, so a code means the same thing in either 
 ## Common failures and what they mean
 
 - **`LimitExceeded` (ZMZ0002)**: the input needs more than a configured limit allows. The diagnostic names the limit, its maximum, and often what was needed. Raise that one limit if the file is legitimate; see [Limits and safety](Limits-and-safety). A size or offset too large for the machine's integers is also `LimitExceeded`, reported as ZMZ0016 (`size_overflow`) without a named limit.
-- **`UnsupportedEncoding` (ZMZ0003 or ZMZ0004)**: a character encoding zmz does not read (such as UTF-32), or an array encoding it does not implement; see [Binary arrays](Binary-arrays).
+- **`UnsupportedEncoding` (ZMZ0003 or ZMZ0004)**: a character encoding zmz does not read (such as a declared windows-1252), or an array encoding it does not implement; see [Binary arrays](Binary-arrays).
 - **`MissingAttribute` on decoding** (ZMZ0005, attribute `arrayLength`): an array has neither its own `arrayLength` nor the record's `defaultArrayLength`, so zmz cannot know how many values to expect.
 - **`CountMismatch` (ZMZ0029)**: a list's declared count disagrees with the records written, or a value stream gives more or fewer values than it declared. Readers never fail on this; writers do, because the count they wrote up front would be wrong.
 - **`SourceFailed` (ZMZ0031)**: a value stream's `next` reported a failure; the cause is the caller's, kept in its own state.

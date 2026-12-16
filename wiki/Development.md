@@ -1,6 +1,6 @@
 # Development
 
-The repository builds with Zig alone: the library, its tests, the example programs, two checkers for real files, and a benchmark. If you want to contribute, [CONTRIBUTING.md](https://github.com/eneskemalergin/zmz/blob/main/CONTRIBUTING.md) says what a change needs; this page is the map.
+The repository builds with Zig alone: the library, its tests, the example programs, three checkers for real files, and a benchmark. If you want to contribute, [CONTRIBUTING.md](https://github.com/eneskemalergin/zmz/blob/main/CONTRIBUTING.md) says what a change needs; this page is the map.
 
 ## Build steps
 
@@ -45,7 +45,7 @@ flowchart TD
     binary --> zipir[(zipir)]
 ```
 
-- **`src/xml`** reads and writes XML: well-formedness, encodings, namespaces, and the limits that keep it bounded. Of mzML it knows only the element names and the two namespaces, and refuses an mzML root in any other namespace.
+- **`src/xml`** reads and writes XML: well-formedness, encodings, namespaces, and the limits that keep it bounded. Of mzML it knows only the two namespaces, and refuses a root element in any other.
 - **`src/binary`** has the codecs. Nothing in it allocates except the zlib and Zstandard state and `arrays.Encoder`.
 - **`src/cv`** has parameters as written (`source.zig`), the vocabulary tables and their generated data, the OBO parser, and the resolver.
 - **`src/mzml`** builds the format on top: the model, the readers sharing one engine, the writer, and the builder.
@@ -94,7 +94,7 @@ What a reader can get past is counted on the second line, and the pair is still 
 - **Weekly:** the vocabulary workflow checks for new PSI-MS and Unit Ontology releases and opens a pull request when there is one.
 - **Workflow changes:** actionlint and zizmor check the workflow files themselves.
 - **Changes to `wiki/` on `main`:** published to this wiki from `main`'s head, so the wiki always matches `main`.
-- **Version tags (`vX.Y.Z`):** a release is published only if the tag matches the version in `build.zig.zon` and a dated `CHANGELOG.md` entry, sits on `main`, and `main`'s CI passed on that commit. Then the release gate runs again on the tagged commit, and the source archive is built from the package's `.paths` and used as a fresh dependency. Only when both pass is the release published, with the changelog entry as its notes, plus the archive, its SHA-256, and a build attestation. A release runs only from a tag push, or by hand with the tag as its ref.
+- **Version tags (`vX.Y.Z`):** a release is published only if the tag is annotated and signed, matches the version in `build.zig.zon` and a dated `CHANGELOG.md` entry, sits on `main`, and `main`'s CI passed on that commit. Then the release gate runs again on the tagged commit, and the source archive is built from the package's `.paths` and used as a fresh dependency. Only when both pass is the release published, with the changelog entry as its notes, plus the archive, its SHA-256, and a build attestation. A release runs only from a tag push, or by hand with the tag as its ref.
 
 ## Style
 

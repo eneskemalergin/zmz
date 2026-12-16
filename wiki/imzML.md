@@ -62,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-`readHeader` reads the document's header, opens the binary file, and compares the two UUIDs. `next` returns each spectrum as the mzML record it is, with its arrays decoded into the `DecodedArrays` you pass: the same owner, types, and limits as in [Reading](Reading). `next(null)` reads metadata alone: once the header has opened the binary file and read its UUID, nothing more is read from it. `nextItem` also returns chromatograms and the XML between records.
+`readHeader` reads the document's header, opens the binary file, and compares the two UUIDs. `next` returns each spectrum, and any chromatogram, as the mzML record it is, with its arrays decoded into the `DecodedArrays` you pass: the same owner, types, and limits as in [Reading](Reading). `next(null)` reads metadata alone: once the header has opened the binary file and read its UUID, nothing more is read from it. `nextItem` also returns where each list starts and ends, and the XML between records.
 
 The reader follows each array's own offset and never the storage mode the document declares, so a file whose declared mode does not match its layout still reads as its offsets say. An array that has no external offset keeps its values as Base64 text in the document, and is decoded as any mzML array is.
 

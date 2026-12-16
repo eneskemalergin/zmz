@@ -20,10 +20,11 @@
 //! While a read decodes into this owner, as from one of its selection callbacks, the decode
 //! calls return `InvalidState` and `reset` does nothing.
 //!
-//! `beginArray`, `decodeText`, `complete`, and the `busy` and `failure` fields are internal: the
-//! reader engine and `IndexedReader` use them while they parse a record, and `setRole`. So are `beginValues`,
-//! `payloadScratch`, `releaseScratch`, `decodeRetained`, and `snapshotRanges`, with which
-//! `zmz.imzml` fills arrays from a binary file. Callers use the reads and the decode functions.
+//! `beginArray`, `decodeText`, `setRole`, `complete`, and the `busy` and `failure` fields are
+//! internal: the reader engine and `IndexedReader` use them while they parse a record. So are
+//! `beginValues`, `payloadScratch`, `releaseScratch`, `decodeRetained`, and `snapshotRanges`, with
+//! which `zmz.imzml` fills arrays from a binary file. Callers use the reads and the decode
+//! functions.
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");

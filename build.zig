@@ -1,6 +1,7 @@
 //! Defines the zmz module and its `-Dkernel-backend` option (`dispatch` also builds a separate
-//! x86-64-v3 zlib decoder object), the example programs, the `check-mzml`, `check-mgf`,
-//! `check-imzml`, `vocabulary`, and `libm-data` tool steps, the `bench` step, and the test steps.
+//! object with the zlib and Zstandard decoders for x86-64-v3), the example programs, the
+//! `check-mzml`, `check-mgf`, `check-imzml`, `vocabulary`, and `libm-data` tool steps, the `bench`
+//! step, and the test steps.
 //! `-Dtest-filter=TEXT` (repeatable) runs only the tests whose names contain one of the texts.
 
 const std = @import("std");
@@ -250,8 +251,8 @@ pub fn build(b: *std.Build) void {
 }
 
 const KernelBackend = enum { dispatch, portable };
-// How the x86-64-v3 zlib decoder reaches a build: the target already has the features (the
-// module's own decoder is that fast), a separate object chosen at run time, or not at all.
+// How the x86-64-v3 zlib and Zstandard decoders reach a build: the target already has the features
+// (the module's own decoders are that fast), a separate object chosen at run time, or not at all.
 const FastZlib = enum { direct, object, absent };
 const V3_FEATURES = [_]std.Target.x86.Feature{ .avx, .avx2, .bmi, .bmi2, .f16c, .fma, .lzcnt, .movbe };
 

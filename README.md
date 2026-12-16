@@ -93,11 +93,11 @@ pub fn main(init: std.process.Init) !void {
 
 ## Documentation
 
-[The wiki](https://github.com/eneskemalergin/zmz/wiki) explains each part in depth: getting started, reading, writing, indexed access, binary arrays, vocabulary, errors and diagnostics, limits and safety, performance, benchmarks, and development.
+[The wiki](https://github.com/eneskemalergin/zmz/wiki) explains each part in depth: getting started, reading, writing, indexed access, binary arrays, MGF, imzML, vocabulary, errors and diagnostics, limits and safety, performance, benchmarks, and development.
 
 In this repository:
 
-- [Examples](examples/README.md): complete programs for streamed reading, selected decoding, indexed access, building arrays, and rewriting files, each with its cleanup and lifetime rules.
+- [Examples](examples/README.md): complete programs for streamed reading, selected decoding, indexed access, building arrays, rewriting files, and reading an imzML image, each with its cleanup and lifetime rules.
 - [Vocabulary](vocabularies/README.md): the bundled PSI-MS and Unit Ontology tables, lookup, release history, and how they are updated.
 
 ## Benchmarks

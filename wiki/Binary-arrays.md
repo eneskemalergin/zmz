@@ -41,12 +41,12 @@ Compression:
 | `MS:1002313` | `.pic` | integers kept |
 | `MS:1002314` | `.slof` | yes |
 | `MS:1002746` | `.linear_zlib` | yes |
-| `MS:1002747` | `.pic_zlib` | yes |
+| `MS:1002747` | `.pic_zlib` | integers kept |
 | `MS:1002748` | `.slof_zlib` | yes |
 | `MS:1003780` | `.zstd` | no |
 | `MS:1003781` | `.shuffle_zstd` | no |
 | `MS:1003783` | `.linear_zstd` | yes |
-| `MS:1003784` | `.pic_zstd` | yes |
+| `MS:1003784` | `.pic_zstd` | integers kept |
 | `MS:1003785` | `.slof_zstd` | yes |
 
 - PIC keeps integer input exactly and rounds any other value to the nearest integer, so it is lossy only for non-integers.

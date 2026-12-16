@@ -1,5 +1,5 @@
-//! Shared by the binary codecs: cached CPU and OS support for their AVX2 and SHA
-//! extension paths, and the check that caller buffers do not overlap. Codec build options and
+//! Shared by the binary codecs: cached CPU and OS support for their AVX2, SHA extension, and
+//! x86-64-v3 paths, and the check that caller buffers do not overlap. Codec build options and
 //! compiler restrictions stay with their callers.
 
 const std = @import("std");

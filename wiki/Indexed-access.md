@@ -42,7 +42,7 @@ flowchart LR
     emb -.->|"no index, or a damaged one"| err["MissingIndex / InvalidIndex / InvalidXml"]
 ```
 
-- **`.open_embedded`** (the default) reads the header and the `indexList` that indexedmzML appends. It looks for `indexListOffset` in the last `tail_bytes` (64 KiB) of the file and reads the header and the index, never the records, so opening costs what the number of records costs, not the size of the file.
+- **`.open_embedded`** (the default) reads the header and the `indexList` that indexedmzML appends. It looks for `indexListOffset` in the last `tail_bytes` (64 KiB) of the file and reads the header and the index, not the records, so opening costs what the number of records costs, not the size of the file. The one exception is the last spectrum of a file that also indexes chromatograms, read to find where their list begins.
 - **`.rebuild`** scans the whole file once, without keeping any binary text, and records every record's exact span. Use it for plain mzML, or when you do not trust an embedded index.
 
 > [!IMPORTANT]
@@ -69,7 +69,7 @@ The array selector you set in `options.reader.array_selector` applies to `byIdDe
 
 An index is a promise about byte offsets, and files break promises. zmz checks rather than trusts:
 
-- **On opening**, the embedded index must be well-formed: offsets in range and increasing, the first spectrum at the start of the spectrum list, `indexListOffset` pointing at the index. An `indexListOffset` that leads anywhere else, such as into a record's text or to another element, is `InvalidIndex`, reported at that offset. The other offsets are checked when they are looked up. Duplicate IDs within a kind are `DuplicateId`.
+- **On opening**, the embedded index must be well-formed: offsets in range and increasing, each list's first offset past the list's opening tag, `indexListOffset` pointing at the index. An `indexListOffset` that leads anywhere else, such as into a record's text or to another element, is `InvalidIndex`, reported at that offset. The other offsets are checked when they are looked up. Duplicate IDs within a kind are `DuplicateId`.
 - **On every lookup**, the element at the offset must be the record the index names, with that kind and ID: an offset that points at another record is `InvalidIndex`, and one that points into the middle of the markup fails to parse (`InvalidXml`), so a stale offset never returns the wrong spectrum. With `.open_embedded`, a lookup reads only that record, so it cannot tell whether the element is really a member of its list: an index built to deceive can point at an element of the same name and ID placed elsewhere, such as inside a comment or under another element. Nor can it tell whether the index lists every record: an index that leaves a record out leaves it unreachable, and positions count the index's entries, not the file's records. The lists' `count` attributes do not settle it, since real files get them wrong and zmz does not refuse a file over them. For files you do not trust, use `.rebuild`, which finds every record by reading the whole file.
 - **The file must not change.** For `.file` sources, zmz records the size, inode, and modification time when it opens, and checks them again on each lookup: a changed file is `StaleSource`.
 - An ID used by both a spectrum and a chromatogram is `AmbiguousId` for `byId`; use `at` with the kind instead.

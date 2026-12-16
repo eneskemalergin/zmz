@@ -63,7 +63,7 @@ Each decoded array carries:
 - `source_position`: its index in `record.binaryArrays()`, where its metadata lives.
 - `text`: counts of its Base64 text: `text_bytes`, `significant_bytes`, and `decoded_bytes`. `text_bytes - significant_bytes` is the whitespace in it, such as line wrapping, which some readers refuse.
 
-Each array decodes as its text streams in: plain arrays go straight from Base64 into the typed output, and compressed or Numpress arrays pass through a fixed 64 KiB window. No buffer ever holds a payload whole, so memory follows the number of values, not the size of the text. Results appear only once the whole record has decoded. The numbers live in `arrays` until its next use; see [Ownership and lifetimes](Ownership-and-lifetimes#decoded-numbers).
+Each array decodes as its text streams in: plain arrays go straight from Base64 into the typed output, and zlib or Numpress arrays pass through a fixed 64 KiB window, so no buffer holds the payload whole. A Zstandard payload is the exception: it is gathered until its text ends, then decoded ([Binary arrays](Binary-arrays#zstandard)). Results appear only once the whole record has decoded. The numbers live in `arrays` until its next use; see [Ownership and lifetimes](Ownership-and-lifetimes#decoded-numbers).
 
 ## Choosing what to decode
 
@@ -170,7 +170,7 @@ Each event's slices last until the next call. Keep what you need in a buffer you
 
 ## Input the reader accepts
 
-- XML 1.0 in UTF-8, UTF-16 (either byte order), or declared ISO-8859-1; an encoding the XML declaration names must be the one the bytes are in (a UTF-16 file declaring UTF-8 is `InvalidEncoding`). Text comes back as UTF-8, and offsets count source bytes.
+- XML 1.0 in UTF-8, UTF-16 (either byte order), or declared ISO-8859-1 or US-ASCII; an encoding the XML declaration names must be the one the bytes are in (a UTF-16 file declaring UTF-8 is `InvalidEncoding`). Text comes back as UTF-8, and offsets count source bytes.
 - mzML 1.1 and the original 1.0, each read as written; see [Versions and compatibility](Versions-and-compatibility).
 - Elements and attributes zmz does not model are kept as XML, so copying preserves them.
 - DTDs and external entities are rejected.

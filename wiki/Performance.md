@@ -19,16 +19,16 @@ flowchart LR
 - **Arrays decode as they stream.** Base64 text goes through a fixed 64 KiB window into zlib or Numpress and straight into the typed output. A 200 MB compressed array never exists in memory as a 200 MB string. Zstandard is the exception: its compressed bytes are kept until the array's text ends, then decoded straight into the values ([Binary arrays](Binary-arrays#zstandard)).
 - **Skipping is cheap.** A skipped array's text is scanned to find its end and nothing else: no Base64, no zlib, no storage.
 
-The result is that peak memory follows the largest record, not the file. In the bundled benchmark, every case stays near 1 to 2 MiB of peak memory, and the inputs four times larger stay there too.
+The result is that peak memory follows the largest record, not the file. In the bundled benchmark, every case stays within a few MiB of peak memory, on the inputs four times larger too. What grows with the file is an index, by its entries.
 
 ## CPU-specific code
 
-Three hot paths have faster versions for newer CPUs:
+These hot paths have faster versions for newer CPUs:
 
-- **Base64 decoding** uses AVX2 on x86-64.
+- **Base64** encoding and decoding use AVX2 on x86-64.
 - **XML text scanning**, which finds where long text such as Base64 ends, uses AVX2 on x86-64.
 - **SHA-1**, for indexed output's checksum, uses the x86 SHA extensions.
-- **zlib decoding** goes through [zipir](https://github.com/eneskemalergin/zipir), with zmz's zlib layer also built as a separate x86-64-v3 object that is chosen at run time on a CPU that has it.
+- **zlib and Zstandard decoding** go through [zipir](https://github.com/eneskemalergin/zipir), with their decoders also built as a separate x86-64-v3 object that is chosen at run time on a CPU that has it.
 
 zmz builds for the baseline CPU by default and picks these at run time, once, after checking the CPU's features and that the operating system enables them. So one binary runs everywhere and is fast where it can be. Every path produces identical results; CI runs the tests on both.
 
@@ -46,7 +46,7 @@ Most of the speed is in the library, but a few choices in your loop matter:
 2. **Reuse one `DecodedArrays`** for the whole file, not one per record. It keeps its buffers.
 3. **Do not allocate per record.** Copying every record into an `owned.Record` costs more than reading it. Keep the few values you need.
 4. **Give the reader a real buffer.** 64 KiB, as in the examples, works well; a tiny buffer means a system call every few bytes.
-5. **Write to a file with `initFile`.** It streams zlib arrays straight to disk and patches their lengths afterwards. A plain `init` writer must compress each zlib array whole first to learn its length.
+5. **Write to a file with `initFile`.** It streams zlib and Zstandard arrays straight to disk and patches their lengths afterwards. A plain `init` writer must compress each of them whole first to learn its length.
 
 ## Measuring
 
@@ -57,7 +57,7 @@ zig build bench
 The benchmark needs nothing from outside the repository. It writes mzML of five shapes, an MGF peak list, and an imzML pair in each storage mode, at two sizes, through zmz itself, and times these operations on them:
 
 - **Shapes:** metadata-heavy, centroid, profile, zlib, and MS-Numpress.
-- **Operations:** metadata-only reading, full decoding, raw XML events, indexed lookup of every tenth spectrum, rebuilding the index by scanning, copying to plain and to indexed mzML, writing, and re-encoding every array with zlib or with MS-Numpress (Linear for m/z, SLOF for the others); for MGF, scanning blocks, reading every value, copying, writing, and looking every tenth block up by position and title; for imzML, reading every spectrum forward with its arrays from the binary file, and building the index by pixel and reading every tenth pixel through it.
+- **Operations:** metadata-only reading, full decoding, raw XML events, indexed lookup of every tenth spectrum, rebuilding the index by scanning, copying to plain and to indexed mzML, writing, and re-encoding every array with zlib, with Zstandard (alone and after a byte shuffle), or with MS-Numpress (Linear for m/z, SLOF for the others); for MGF, scanning blocks, reading every value, copying, writing, and looking every tenth block up by position and title; for imzML, reading every spectrum forward with its arrays from the binary file, and building the index by pixel and reading every tenth pixel through it.
 
 Every case runs in its own process, so peak memory is per case, and always in ReleaseFast whatever you pass. Each prints a checksum of what it read; when you compare two versions, the checksums must match, or the faster one is reading something different. With `zebrac` on the `PATH` it also counts instructions, which are steadier than wall time on a busy machine.
 
