@@ -21,6 +21,8 @@ pub fn main(init: std.process.Init) !void {
     var output: std.Io.Writer.Allocating = .init(allocator);
     try render(allocator, &output.writer, exp, log);
     const file = try std.Io.Dir.cwd().createFile(init.io, args[2], .{ .exclusive = true });
+    // A partial file would be refused as existing by the next run.
+    errdefer std.Io.Dir.cwd().deleteFile(init.io, args[2]) catch {};
     defer file.close(init.io);
     try file.writeStreamingAll(init.io, output.written());
 }
