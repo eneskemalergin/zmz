@@ -36,6 +36,7 @@ pub const Id = enum(u16) {
     source_failed = 31,
     pair_mismatch = 32,
     checksum_mismatch = 33,
+    input_decompression_failed = 34,
 
     pub fn description(self: Id) []const u8 {
         return switch (self) {
@@ -71,6 +72,7 @@ pub const Id = enum(u16) {
             .count_mismatch => "count differs from the expected count",
             .pair_mismatch => "the two files of a data set do not belong together",
             .checksum_mismatch => "file checksum differs from the declared one",
+            .input_decompression_failed => "compressed input is damaged",
         };
     }
 };

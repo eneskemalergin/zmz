@@ -20,6 +20,18 @@ pub fn stamp(source: Source) (std.Io.File.StatError || error{UnsupportedSource})
     return stat;
 }
 
+/// `stamp` for a source whose records are found by offset: one that starts as a gzip file does is
+/// refused, since no offset leads into it.
+pub fn documentStamp(
+    source: Source,
+) (std.Io.File.StatError || std.Io.File.ReadPositionalError || error{ UnsupportedSource, TruncatedSource })!?std.Io.File.Stat {
+    const stat = try stamp(source);
+    const total = size(source, stat);
+    var start: [2]u8 = @splat(0);
+    if (total >= start.len) try readAt(source, total, &start, 0);
+    return if (std.mem.eql(u8, &start, "\x1f\x8b")) error.UnsupportedSource else stat;
+}
+
 /// The source's size: the stat's for a file, the length for bytes.
 pub fn size(source: Source, stat: ?std.Io.File.Stat) u64 {
     return if (stat) |value| value.size else source.bytes.len;

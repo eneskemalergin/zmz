@@ -5,12 +5,13 @@
 //! into the block once.
 //!
 //! A `BEGIN IONS` inside a block or an `END IONS` outside one is InvalidStructure; the input ending
-//! inside a block is TruncatedSource; input that starts with a UTF-16 or UTF-32 byte-order mark is
-//! UnsupportedEncoding. Each saves a `Diagnostic`, and the first error sticks. A call made while
-//! another runs, from the input reader or the allocator, returns InvalidState and changes nothing,
-//! the diagnostic included.
+//! inside a block is TruncatedSource; input that starts with a UTF-16 or UTF-32 byte-order mark, or
+//! as a gzip file does, is UnsupportedEncoding. Each saves a `Diagnostic`, and the first error
+//! sticks. A call made while another runs, from the input reader or the allocator, returns
+//! InvalidState and changes nothing, the diagnostic included.
 
 const std = @import("std");
+const zlib = @import("../binary/zlib.zig");
 const Block = @import("block.zig");
 const Diagnostic = @import("diagnostic.zig");
 
@@ -27,7 +28,13 @@ pub const Limits = struct {
     header_bytes: usize = 64 * 1024 * 1024,
 };
 
-pub const Options = struct { limits: Limits = .{} };
+pub const Options = struct {
+    limits: Limits = .{},
+    /// The decompressor whose `startReader` returned the input, kept in place while reading, so that
+    /// the diagnostic of a damaged gzip file, whose reads return `ReadFailed`, names the cause.
+    /// Ignored for other inputs.
+    gzip: ?*zlib.gzip.Decompressor = null,
+};
 
 pub const Error = error{ OutOfMemory, ReadFailed, LimitExceeded, InvalidStructure, TruncatedSource, UnsupportedEncoding, FailedState, InvalidState };
 
@@ -90,7 +97,8 @@ pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader, options: Option
     if (limits.block_bytes > std.math.maxInt(u32) or limits.header_bytes > std.math.maxInt(u32) or
         limits.line_bytes > MAX_LINE_BYTES or limits.lines > std.math.maxInt(u32) or limits.line_bytes == 0 or
         limits.lines == 0) return error.InvalidOptions;
-    return .{ .allocator = allocator, .input = input, .options = options };
+    const gzip = zlib.gzip.Decompressor.behind(input, options.gzip);
+    return .{ .allocator = allocator, .input = input, .options = .{ .limits = limits, .gzip = gzip } };
 }
 
 pub fn deinit(self: *Reader) void {
@@ -365,9 +373,9 @@ fn stripBom(line: RawLine) RawLine {
 
 fn addLine(self: *Reader, part: *Part, raw: RawLine) Error!Block.Kind {
     // The first line is complete here whatever the refill size, so its start shows a UTF-16 or
-    // UTF-32 byte-order mark (UTF-16's line feed is two bytes, one of them LF).
+    // UTF-32 byte-order mark (UTF-16's line feed is two bytes, one of them LF), or gzip.
     if (raw.input_offset == 0 and (std.mem.startsWith(u8, raw.text, "\xFF\xFE") or std.mem.startsWith(u8, raw.text, "\xFE\xFF") or
-        std.mem.startsWith(u8, raw.text, "\x00\x00\xFE\xFF")))
+        std.mem.startsWith(u8, raw.text, "\x00\x00\xFE\xFF") or std.mem.startsWith(u8, raw.text, "\x1f\x8b")))
         return self.fail(error.UnsupportedEncoding, 1, 0, .none);
     const line = stripBom(raw);
     if (part.builder.lines == self.options.limits.lines) {
@@ -399,10 +407,14 @@ fn advance(self: *Reader, bytes: usize) void {
 }
 
 // Every error stops the reader: one `fail` did not report (out of memory) is reported here, since
-// the lines read before it are gone and reading on would skip them.
+// the lines read before it are gone and reading on would skip them. A failed read whose cause is
+// the gzip decompressor's gets its report here too, so that the line loop has no code for it.
 fn guard(self: *Reader, result: Error!bool) Error!bool {
     return result catch |err| {
         if (self.stage != .failed) return self.fail(err, self.line_number, self.offset, .none);
+        if (err == error.ReadFailed) {
+            if (Diagnostic.ofGzip(self.options.gzip, self.line_number, self.offset)) |report| self.failure = report;
+        }
         return err;
     };
 }

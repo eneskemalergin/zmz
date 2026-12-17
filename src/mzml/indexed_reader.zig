@@ -104,7 +104,7 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     // Entry positions and ID offsets are 32 bits.
     if (options.records > std.math.maxInt(u32) or options.index_bytes > std.math.maxInt(u32))
         return error.InvalidOptions;
-    const stamp = try seekable.stamp(source);
+    const stamp = try seekable.documentStamp(source);
     var self: IndexedReader = .{
         .allocator = allocator,
         .arena = .init(allocator),

@@ -179,33 +179,33 @@ What the reader refuses, and why, is in [Errors and diagnostics](Errors-and-diag
 
 ## Gzipped files
 
-zmz does not open `.mzML.gz` itself yet, but every stream reader takes any `std.Io.Reader`, so a gzip decompressor in front of the file is all it needs. [zipir](https://github.com/eneskemalergin/zipir), the package zmz already uses for zlib and Zstandard, has one. Add it next to zmz with `zig fetch --save https://github.com/eneskemalergin/zipir/releases/download/v0.5.0/zipir-0.5.0-source.tar.gz`, and pass it the same `kernel-backend` zmz uses (`dispatch` unless you set `-Dkernel-backend`), so the two share one zipir module; with different options, Zig refuses to build the same files as two modules:
-
-```zig
-const zipir = b.dependency("zipir", .{ .target = target, .optimize = optimize, .@"kernel-backend" = .dispatch });
-executable.root_module.addImport("zipir", zipir.module("zipir"));
-```
-
-Then put the decompressor between the file and the reader:
+Put `zlib.gzip.Decompressor` between the file and the reader, and a `.mzML.gz` reads as the document inside it does:
 
 ```zig
 var input = file.reader(init.io, &buffer);
-const gzip = try init.gpa.create(zipir.gzip.Decompressor); // 175 KB of state
-defer init.gpa.destroy(gzip);
-gzip.init(&input.interface, .{});
+var gz = try mzml.zlib.gzip.Decompressor.init(init.gpa); // 175 KB, reused from file to file
+defer gz.deinit();
 
-var reader = try mzml.StreamReader.init(init.gpa, &gzip.reader, .{});
+var reader = try mzml.StreamReader.init(init.gpa, gz.startReader(&input.interface, .{}), .{ .gzip = &gz });
 defer reader.deinit();
 while (try reader.nextRecord()) |record| {
     std.debug.print("{s}\n", .{record.id});
 }
-// Read to the end, so the last member's CRC-32 and length are checked.
-_ = try gzip.reader.discardRemaining();
 ```
 
-- A damaged file fails the read with `error.ReadFailed`, and `gzip.err` names the cause: `Truncated` for a cut file, `CrcMismatch` for damaged data, `TrailingData` for bytes after the last member.
-- Files made of several gzip members, as `cat a.gz b.gz` and some writers produce, read as one document. Zig's own `std.compress.flate` stops after the first member without an error, so zmz would see a document cut short.
-- For files you do not trust, set `.max_output_bytes` in the options of `gzip.init`: a few kilobytes of gzip can expand to gigabytes.
-- Byte offsets in events and diagnostics count uncompressed bytes. [Indexed access](Indexed-access) needs to seek in the file, so it cannot read gzip; decompress the file first.
+A gzip file starts with the bytes `1f 8b`, which no mzML or MGF file does, so the first two bytes say whether to use the decompressor. A reader leaves one that is not behind its input alone, so the option can stay for plain files:
 
-The same wrapping works for `Events` and for [MGF](MGF). Writing goes the other way, through `zipir.gzip.Compressor` in front of the output.
+```zig
+const compressed = std.mem.eql(u8, input.interface.peek(2) catch "", "\x1f\x8b");
+const source = if (compressed) gz.startReader(&input.interface, .{}) else &input.interface;
+```
+
+- zmz does not look for gzip itself. Without the decompressor, `StreamReader` and `Events` refuse such a file with `InvalidXml`, and `mgf.Reader` with `UnsupportedEncoding`.
+- A damaged file fails the read with `ReadFailed`; one that was cut short first gives the records before the cut. With `.gzip = &gz` in the reader's options the diagnostic names the cause, which `gz.failure()` also returns: `TruncatedInput` for a cut file, `ChecksumMismatch` or `InvalidData` for damaged data, `TrailingInput` for bytes after the end.
+- The checksum comes at the end of a gzip file, so values read before it are not proven yet. Read until the records end: with the `gzip` option, that also reads what an indexed document has after them and checks it. If you stop early, or the reader refuses the document as broken, `gz.finish()` reads the rest and says whether the gzip file itself is damaged.
+- Files made of several gzip members, as `cat a.gz b.gz` and some writers produce, read as one document.
+- For files you do not trust, bound what they may expand to with `.output_bytes` in `startReader`'s options: a few kilobytes of gzip can hold gigabytes.
+- Byte offsets in events and diagnostics count decompressed bytes. [Indexed access](Indexed-access) needs to seek in the file, so it refuses gzip (`UnsupportedSource`); decompress it first, [into memory](Indexed-access#a-gzip-file) or into a file.
+- Decompression runs beside the reading, on the same core. A 79 MB mzML file reads with every array in 0.39 s from its 25 MB gzip copy, and in 0.30 s plain.
+
+The same works for `Events`, for [MGF](MGF), and for the document of an [imzML](imzML) pair.

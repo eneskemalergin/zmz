@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const xml = @import("../xml/mzml_adapter.zig");
+const zlib = @import("../binary/zlib.zig");
 const Diagnostic = @import("diagnostic.zig");
 const model = @import("model.zig");
 const schema = @import("schema.zig");
@@ -47,9 +48,12 @@ pub const Options = struct {
     /// default, since byte-exact and whitespace-checking callers need every event. A text run is
     /// at most 64 KiB, so whitespace that long before other text is dropped too.
     skip_whitespace_text: bool = false,
+    /// As `StreamReader.Options.gzip`.
+    gzip: ?*zlib.gzip.Decompressor = null,
 };
 
 cursor: xml.Cursor,
+gzip: ?*zlib.gzip.Decompressor,
 active: bool = false,
 done: bool = false,
 failure: ?Diagnostic = null,
@@ -59,7 +63,7 @@ failure: ?Diagnostic = null,
 pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader, options: Options) error{InvalidOptions}!Events {
     var cursor = try xml.Cursor.init(allocator, input, options.attributes, options.attribute_bytes);
     cursor.skip_whitespace_text = options.skip_whitespace_text;
-    return .{ .cursor = cursor };
+    return .{ .cursor = cursor, .gzip = zlib.gzip.Decompressor.behind(input, options.gzip) };
 }
 
 /// Leaves the input open.
@@ -77,7 +81,8 @@ pub fn next(self: *Events) Error!?Event {
     self.active = true;
     defer self.active = false;
     self.cursor.advanceFragment(true) catch |err| {
-        var report = Diagnostic.init(err, .read_event, .xml, Diagnostic.xmlDetail(&self.cursor));
+        var report = Diagnostic.ofGzip(self.gzip, err, .read_event) orelse
+            Diagnostic.init(err, .read_event, .xml, Diagnostic.xmlDetail(&self.cursor));
         report.location = .{ .input_event = self.cursor.offset };
         self.failure = report;
         return err;

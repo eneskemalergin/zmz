@@ -51,7 +51,7 @@ Reading it left to right:
 - **`ZMZ0011`**: a stable ID for the kind of failure. IDs are never reused, so you can match on them in logs and scripts.
 - **`read_record`**: the operation that failed.
 - **`InvalidXml`**: the Zig error that was returned.
-- **`stage=xml`**: the layer that failed: `xml`, `metadata`, `base64`, `array`, `index`, or `output`.
+- **`stage=xml`**: the layer that failed: `input` (the gzip file around the document), `xml`, `metadata`, `base64`, `array`, `index`, or `output`.
 - **`input_event=128`**: a byte offset in the source, counting source bytes even for UTF-16. For malformed XML it is the first byte of what broke the rule; for other failures, the start of the XML event being read. Writers report `output_byte`, the count of output bytes accepted so far.
 - **`element`, `spectrum_ordinal`**: which element, and which record counted from zero.
 - **`xml_rule=unexpected_end`**: the detail, here the XML rule that was broken. Other failures name an `attribute`, a `limit` with its maximum and what was needed, or an expected and actual `size`.
@@ -118,6 +118,7 @@ The same IDs serve [MGF](MGF) and [imzML](imzML) as well, so a code means the sa
 | ZMZ0031 | `source_failed` |
 | ZMZ0032 | `pair_mismatch` |
 | ZMZ0033 | `checksum_mismatch` |
+| ZMZ0034 | `input_decompression_failed` |
 
 - `Diagnostic.Id.description()` gives each one's sentence, as the formatted report shows it.
 - ZMZ0030 is intentionally unused. New IDs are added at the end.
@@ -132,4 +133,5 @@ The same IDs serve [MGF](MGF) and [imzML](imzML) as well, so a code means the sa
 - **`InvalidState` (ZMZ0014)**: a call out of order, such as `beginList` before `writeHeader`, or a call back into a reader from its own callback.
 - **`PairMismatch` (ZMZ0032)**: the document and the binary file of an imzML pair carry different UUIDs, or the document carries none, so nothing says the two belong together.
 - **`ChecksumMismatch` (ZMZ0033)**: the binary file of an imzML pair does not hash to the checksum its document declares. From a decoder, the same error is a compressed array's own checksum and is reported as ZMZ0010.
+- **`ReadFailed` (ZMZ0034)**: the gzip file under a reader is damaged. The diagnostic's `code` is the cause, such as `TruncatedInput` for a file cut short; see [Reading](Reading#gzipped-files).
 - **`StaleSource` (ZMZ0024)**: the file under an `IndexedReader`, or the binary file of an imzML pair, changed.

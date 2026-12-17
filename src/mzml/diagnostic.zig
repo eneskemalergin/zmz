@@ -4,13 +4,14 @@
 //! events do not identify an exact bad decoded character; output offsets do not imply a successful
 //! flush. Formatting writes to the caller's sink without allocating or changing the report.
 //!
-//! `init`, `initAny`, `xmlDetail`, `translate`, and `RecordPosition.of` are internal: the
+//! `init`, `initAny`, `ofGzip`, `xmlDetail`, `translate`, and `RecordPosition.of` are internal: the
 //! readers, writer, and `DecodedArrays` build reports with them.
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
 const xml = @import("../xml/mzml_adapter.zig");
 const model = @import("model.zig");
+const Gzip = @import("../binary/zlib.zig").gzip.Decompressor;
 const StreamReader = @import("stream_reader.zig").StreamReader;
 const IndexedReader = @import("indexed_reader.zig");
 const Writer = @import("writer.zig");
@@ -35,7 +36,7 @@ pub const Operation = enum {
     close_list,
     finish,
 };
-pub const Stage = enum { xml, metadata, base64, array, index, output };
+pub const Stage = enum { input, xml, metadata, base64, array, index, output };
 pub const Location = union(enum) { input_event: u64, output_byte: u64 };
 pub const RecordPosition = struct {
     kind: enum { spectrum, chromatogram },
@@ -86,6 +87,8 @@ pub const Limit = enum {
     expansion_work,
     /// The fixed number of steps one search for a record's or group's ID takes.
     id_search,
+    /// `zlib.gzip.Options.output_bytes`.
+    decompressed_bytes,
 };
 pub const XmlRule = xml.Rule;
 pub const Detail = union(enum) {
@@ -207,6 +210,21 @@ pub fn initAny(code: anyerror, operation: Operation, stage: Stage, detail: Detai
         if (code == @field(anyerror, known.name)) return init(@field(Errors, known.name), operation, stage, detail);
     }
     return .{ .id = .io_failed, .code = code, .operation = operation, .stage = stage, .detail = detail };
+}
+
+// The cause of a failed read, when it is the gzip decompressor's own; null when it is not, such as
+// a failure of the file under it.
+pub fn ofGzip(gzip: ?*const Gzip, err: anyerror, operation: Operation) ?Diagnostic {
+    if (err != error.ReadFailed) return null;
+    const source = gzip orelse return null;
+    const cause = source.failure() orelse return null;
+    return switch (cause) {
+        error.ReadFailed => null,
+        error.LimitExceeded => .{ .id = .limit_exceeded, .code = cause, .operation = operation, .stage = .input, .detail = .{
+            .limit = .{ .name = .decompressed_bytes, .maximum = source.options.?.output_bytes },
+        } },
+        else => .{ .id = .input_decompression_failed, .code = cause, .operation = operation, .stage = .input },
+    };
 }
 
 // The node budget belongs to the caller, which reports it with its own maximum, so it gives no

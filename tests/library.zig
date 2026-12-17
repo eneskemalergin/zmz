@@ -24,6 +24,7 @@ comptime {
         _ = @import("binary/test_codecs.zig");
         _ = @import("binary/test_numpress.zig");
         _ = @import("binary/test_zstd.zig");
+        _ = @import("binary/test_gzip.zig");
     } else if (is("building")) {
         _ = @import("mzml/test_construction.zig");
         _ = @import("mzml/test_ownership.zig");
@@ -65,7 +66,7 @@ const package = struct {
             .{ "duplicate_id", 22 },              .{ "ambiguous_id", 23 },            .{ "source_changed", 24 },
             .{ "unsupported_source", 25 },        .{ "truncated_source", 26 },        .{ "io_failed", 27 },
             .{ "canceled", 28 },                  .{ "count_mismatch", 29 },          .{ "source_failed", 31 },
-            .{ "pair_mismatch", 32 },             .{ "checksum_mismatch", 33 },
+            .{ "pair_mismatch", 32 },             .{ "checksum_mismatch", 33 },       .{ "input_decompression_failed", 34 },
         };
         const Id = zmz.mzml.Diagnostic.Id;
         try std.testing.expectEqual(published.len, std.meta.fields(Id).len);

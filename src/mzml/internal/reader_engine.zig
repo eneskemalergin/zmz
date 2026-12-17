@@ -9,6 +9,7 @@ const text_table = @import("../../text_table.zig");
 const TextTable = text_table.TextTable;
 const cv = @import("../../cv/source.zig");
 const encoding = @import("../../binary/encoding.zig");
+const zlib = @import("../../binary/zlib.zig");
 const xml = @import("../../xml/mzml_adapter.zig");
 const model = @import("../model.zig");
 const schema = @import("../schema.zig");
@@ -69,6 +70,10 @@ pub const Options = struct {
     array_selector: ?ArraySelector = null,
     /// Retains the index trailer within header limits for `StreamReader.indexTrailer()`.
     retain_index: bool = false,
+    /// The decompressor whose `startReader` returned the input, kept in place while reading. The
+    /// end of the records then also checks the rest of the gzip file, and the diagnostic of a
+    /// damaged one, whose reads return `ReadFailed`, names the cause. Ignored for other inputs.
+    gzip: ?*zlib.gzip.Decompressor = null,
 };
 
 pub const Error = xml.Error || model.MetadataError || DecodedArrays.Error || std.mem.Allocator.Error || error{
@@ -122,10 +127,12 @@ fragment_ancestors: ?xml.Ancestors = null,
 
 pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader, options: Options) xml.InitError!Engine {
     if (options.limits.nodes == 0 or options.limits.list_entries == 0) return error.InvalidOptions;
+    var kept = options;
+    kept.gzip = zlib.gzip.Decompressor.behind(input, options.gzip);
     return .{
         .allocator = allocator,
         .cursor = try xml.Cursor.init(allocator, input, options.limits.attributes, options.limits.attribute_bytes),
-        .options = options,
+        .options = kept,
         .header_store = Storage.init(allocator, options.limits.header_bytes),
         .record_store = Storage.init(allocator, options.limits.record_bytes),
     };
@@ -262,7 +269,9 @@ fn fail(self: *Engine, err: FragmentError, operation: Diagnostic.Operation) void
 fn capture(self: *Engine, err: FragmentError, stage: Diagnostic.Stage, detail: Diagnostic.Detail) void {
     if (self.failure != null) return;
     var report = Diagnostic.init(err, .read_record, stage, detail);
-    if (self.cursor.failure != null) {
+    if (Diagnostic.ofGzip(self.options.gzip, err, .read_record)) |found| {
+        report = found;
+    } else if (self.cursor.failure != null) {
         report = Diagnostic.init(err, .read_record, .xml, Diagnostic.xmlDetail(&self.cursor));
     } else if (self.decoded_arrays != null and self.decoded_arrays.?.failure != null) {
         const decoded = self.decoded_arrays.?.failure.?;
@@ -469,6 +478,8 @@ fn nextItemInner(self: *Engine, comptime retention: Retention, comptime retain_x
         },
     };
     if (self.header.indexed and !self.options.retain_index) {
+        // The checksum that covers the records lies after the index.
+        if (self.options.gzip) |gz| gz.finish() catch return error.ReadFailed;
         self.done = true;
         return null;
     }

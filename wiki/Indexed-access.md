@@ -28,7 +28,7 @@ fn lookUp(allocator: std.mem.Allocator, io: std.Io, path: []const u8, id: []cons
 }
 ```
 
-The source is either `.bytes` (a slice you already hold, such as a memory-mapped file) or `.file` (an open regular file, read with positional reads). Both are borrowed until `deinit`.
+The source is either `.bytes` (a slice you already hold, such as a memory-mapped file) or `.file` (an open regular file, read with positional reads). Both are borrowed until `deinit`. A gzip file is refused, since no offset leads into it; see [below](#a-gzip-file).
 
 ## Two ways to get an index
 
@@ -51,6 +51,22 @@ flowchart LR
 ```zig
 var index = try mzml.IndexedReader.build(allocator, source, .{ .policy = .rebuild });
 ```
+
+## A gzip file
+
+Offsets lead into the document, not into its gzip file, so decompress the whole file first. One that fits in memory needs no second file:
+
+```zig
+var gz = try mzml.zlib.gzip.Decompressor.init(allocator);
+defer gz.deinit();
+
+const bytes = try gz.startReader(&input.interface, .{}).allocRemaining(allocator, .limited(1 << 30));
+defer allocator.free(bytes);
+var index = try mzml.IndexedReader.build(allocator, .{ .bytes = bytes }, .{});
+defer index.deinit();
+```
+
+`.limited` caps the decompressed size, here at 1 GiB, and `allocRemaining` reads to the end, so every checksum of the file is checked before the first lookup.
 
 ## Lookups
 

@@ -122,7 +122,7 @@ pub fn buildWithDiagnostic(
     };
     // A row's ordinal and its place in the search order are 32 bits.
     if (options.records > std.math.maxInt(u32)) return error.InvalidOptions;
-    const stamp = try seekable.stamp(document);
+    const stamp = try seekable.documentStamp(document);
     var opened = Ibd.open(binary) catch |err| {
         failure.* = Diagnostic.init(err, .open, .binary, .none);
         return @as(Error!IndexedReader, err);

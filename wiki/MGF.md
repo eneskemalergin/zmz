@@ -129,7 +129,9 @@ defer block.deinit();
 | truncated block | `TruncatedSource` |
 | limit passed | `LimitExceeded` |
 | UTF-16 or UTF-32 | `UnsupportedEncoding` |
+| gzip, not decompressed | `UnsupportedEncoding` |
 
+- A `.mgf.gz` reads through the decompressor that [Reading](Reading#gzipped-files) shows.
 - A nested `BEGIN IONS` is one inside an open block; a stray `END IONS` is one outside any block.
 
 The reader stops at the first of these, or at an allocation failure, and saves a diagnostic with the line number and byte offset (`reader.diagnostic()`), in the same `[ZMZnnnn]` format as mzML's ([Errors and diagnostics](Errors-and-diagnostics)). For a truncated block the line is the open block's `BEGIN IONS`.
@@ -140,6 +142,5 @@ On one core, a 140 MB MGF file with 4.6 million peaks scans in 0.14 s, has every
 
 ## Not supported yet
 
-- Opening `.mgf.gz` itself; wrap the input in a gzip decompressor, as [Reading](Reading#gzipped-files) shows for mzML.
 - Finding blocks by `SCANS`.
 - Mascot's search parameters (`CLE`, `MODS`, `TOL`) as typed values; they are text, read with `get`.

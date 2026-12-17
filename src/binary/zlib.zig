@@ -1,6 +1,6 @@
-//! Handles independent zlib array streams with zipir. Buffers must be disjoint
-//! (`OverlappingBuffers` otherwise); output after a failure is unspecified but stays within its
-//! buffer.
+//! Handles independent zlib array streams, and whole gzip files, with zipir. Buffers must be
+//! disjoint (`OverlappingBuffers` otherwise); output after a failure is unspecified but stays
+//! within its buffer.
 //!
 //! Decoding has two zipir builds. The build compiles this same file a second time for
 //! x86-64-v3 (`kernel_options.as_object`), where the `fast` functions are exported; the module
@@ -224,6 +224,77 @@ pub const Compressor = struct {
         };
         return self.destination.buffered();
     }
+};
+
+/// Whole files compressed with gzip, streamed between a file and any reader that takes an
+/// `std.Io.Reader`. Offsets such a reader reports count decompressed bytes.
+pub const gzip = struct {
+    /// `InvalidData` is a file that is not gzip or is damaged, or a member's header past 1 MiB;
+    /// `LimitExceeded` more than `output_bytes`; `ReadFailed` a failure of the input itself.
+    pub const Error = error{ InvalidData, TruncatedInput, ChecksumMismatch, TrailingInput, LimitExceeded, ReadFailed };
+
+    pub const Options = struct {
+        /// The most bytes the file may decompress to. One byte of gzip can give 1,032, so bound
+        /// this for files you do not trust.
+        output_bytes: u64 = std.math.maxInt(u64),
+    };
+
+    /// Reusable decompression storage, 175 KB, with one owner. Do not copy a live instance: a copy
+    /// and the original would free the same state on deinit.
+    pub const Decompressor = struct {
+        allocator: std.mem.Allocator,
+        state: *zipir.gzip.Decompressor,
+        // Null until the first start.
+        options: ?Options = null,
+
+        const Self = @This();
+
+        pub fn init(allocator: std.mem.Allocator) std.mem.Allocator.Error!Self {
+            return .{ .allocator = allocator, .state = try allocator.create(zipir.gzip.Decompressor) };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.allocator.destroy(self.state);
+            self.* = undefined;
+        }
+
+        /// Starts one file and returns the reader of its decompressed bytes, valid until the next
+        /// start or deinit; input stays borrowed as long. The file's members read as one, each
+        /// checked against its CRC-32 and length at its end. The reader fails with `ReadFailed`,
+        /// and `failure` says why.
+        pub fn startReader(self: *Self, input: *std.Io.Reader, options: Options) *std.Io.Reader {
+            self.state.init(input, .{ .max_output_bytes = options.output_bytes });
+            self.options = options;
+            return &self.state.reader;
+        }
+
+        /// Reads and checks what is left of the file, for a caller that stops before its end or
+        /// finds the document broken: damage can show there before the checksum that proves it.
+        pub fn finish(self: *Self) (Error || error{InvalidState})!void {
+            if (self.options == null) return error.InvalidState;
+            _ = self.state.reader.discardRemaining() catch return self.failure().?;
+        }
+
+        /// Internal: the decompressor a reader has in its options, when the reader's input is the
+        /// one it returned, and otherwise null, so that a caller may pass it for a plain file too.
+        pub fn behind(input: *const std.Io.Reader, given: ?*Self) ?*Self {
+            const self = given orelse return null;
+            return if (self.options != null and input == &self.state.reader) self else null;
+        }
+
+        /// The error that stopped the file, or null.
+        pub fn failure(self: *const Self) ?Error {
+            if (self.options == null) return null;
+            return switch (self.state.err orelse return null) {
+                error.Truncated => error.TruncatedInput,
+                error.CrcMismatch, error.IsizeMismatch, error.HeaderCrcMismatch => error.ChecksumMismatch,
+                error.TrailingData => error.TrailingInput,
+                error.OutputLimitExceeded => error.LimitExceeded,
+                error.ReadFailed => error.ReadFailed,
+                else => error.InvalidData,
+            };
+        }
+    };
 };
 
 /// Decodes exactly one zlib stream into output, checking its Adler-32. Trailing bytes, such as

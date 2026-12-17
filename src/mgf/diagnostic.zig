@@ -3,6 +3,7 @@
 //! a byte offset from the start of the input.
 
 const std = @import("std");
+const Gzip = @import("../binary/zlib.zig").gzip.Decompressor;
 
 const Diagnostic = @This();
 
@@ -20,6 +21,8 @@ pub const Limit = enum {
     index_bytes,
     /// The fixed number of steps one search for a title takes.
     id_search,
+    /// `zlib.gzip.Options.output_bytes`.
+    decompressed_bytes,
 };
 
 /// The value an accessor was reading.
@@ -58,6 +61,23 @@ pub fn idOf(code: anyerror) Id {
         error.UnsupportedEncoding => .xml_encoding_unavailable,
         error.Canceled => .canceled,
         else => .io_failed,
+    };
+}
+
+// The cause of a failed read, when it is the gzip decompressor's own; null when it is not, such as
+// a failure of the file under it.
+pub fn ofGzip(gzip: ?*const Gzip, line: u64, offset: u64) ?Diagnostic {
+    const source = gzip orelse return null;
+    const cause = source.failure() orelse return null;
+    if (cause == error.ReadFailed) return null;
+    const capped = cause == error.LimitExceeded;
+    return .{
+        .id = if (capped) .limit_exceeded else .input_decompression_failed,
+        .code = cause,
+        .operation = .read,
+        .line = line,
+        .offset = offset,
+        .detail = if (capped) .{ .limit = .{ .name = .decompressed_bytes, .maximum = source.options.?.output_bytes } } else .none,
     };
 }
 

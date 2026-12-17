@@ -78,7 +78,7 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
 fn buildReporting(allocator: std.mem.Allocator, source: Source, options: Options, failure: *?Diagnostic) Error!IndexedReader {
     // Block positions are 32 bits.
     if (options.records > std.math.maxInt(u32)) return error.InvalidOptions;
-    const stamp = try seekable.stamp(source);
+    const stamp = try seekable.documentStamp(source);
     var self: IndexedReader = .{
         .allocator = allocator,
         .source = source,

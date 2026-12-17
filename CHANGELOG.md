@@ -6,12 +6,19 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Added
+
+- **Reading gzip:** `zlib.gzip.Decompressor` reads `.mzML.gz` and `.mgf.gz` for every forward reader: `startReader` takes the file's reader and returns the one to give to `StreamReader`, `Events`, `mgf.Reader`, or `imzml.Reader`.
+  - It holds 175 KB, allocated once and reused from file to file. Members read as one file, each checked against its CRC-32 and length. `Options.output_bytes` bounds what a file may decompress to.
+  - A damaged file fails the read with `ReadFailed`. With the new option `gzip` of `StreamReader`, `Events`, and `mgf.Reader`, the whole file is checked by the end of the records, also behind the index of an mzML file, and the diagnostic names the cause, under the new ID `ZMZ0034` (`input_decompression_failed`). `finish` checks the rest for a caller that stops earlier.
+
 ### Changed
 
 - **Breaking:**
   - Input that 0.4.0 accepted and this version refuses, described under Fixed: attributes with no white space between them (`InvalidXml`); IDs chosen to slow their lookup (`LimitExceeded`); and a parameter group of more than 1,000 parameters, unless `Limits.group_params` is raised (`LimitExceeded`).
   - A lookup through an offset that leads into text or to an end tag returns `InvalidIndex`, as described under Fixed; it returned `InvalidXml`.
-  - `Diagnostic.Limit` has new members, `id_search` in mzML and MGF and `group_params` in mzML, which a `switch` over every member must handle.
+  - New enum members, which a `switch` over every member must handle: `id_search` and `decompressed_bytes` in both `Diagnostic.Limit`s, and in mzML also `group_params`, and the stage `input`.
+  - The mzML, MGF, and imzML `IndexedReader`s return `UnsupportedSource` for a gzip file, and `mgf.Reader` returns `UnsupportedEncoding` for one given without its decompressor, which it read as a header with no blocks.
   - `Writer.writeHeader` returns `InvalidOptions` for a writer made with `initFile` on a file that already holds bytes, as described under Fixed; so does the imzML writer's, for its document.
 - **Memory of a parsed vocabulary:** `cv.Vocabulary.parseObo` keeps only its finished tables, 4 to 5 times the file's size: 7 MB for a 1.9 MB `psi-ms.obo`, where it held 23 MB until `deinit`. Parsing itself peaks about 5% higher.
 

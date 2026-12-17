@@ -32,6 +32,7 @@ These are tested, not just intended. Fuzz targets cover mzML reading and events 
 | `nodes` | 100,000 | `Writer` |
 | `text_bytes` | 256 MiB | `Writer` |
 | `bytes` | 256 MiB | `owned`, `Builder` |
+| `output_bytes` | none | `zlib.gzip.Decompressor` |
 
 Fixed bounds, not configurable:
 
@@ -61,6 +62,7 @@ What the configurable limits count:
 - **`records`, `index_bytes`**: entries and ID storage in an index.
 - **`record_span_bytes`**: the size of one record's XML that a lookup reads.
 - **`tail_bytes`**: how far from the end of the file to look for the embedded index's offset. The search takes at most eight steps for each of those bytes, so a tail filled with text that resembles the offset cannot stall it; a tail that uses them up gives `MissingIndex`.
+- **`output_bytes`**: what a gzip file may decompress to. The decompressor's memory is fixed, 175 KB, so this bounds time: a byte of gzip can hold 1,032 bytes, all of which are read. The diagnostic calls this limit `decompressed_bytes`.
 - **Writer `nodes`, `text_bytes`**: elements written by one call, and the size of one text such as an array's Base64.
 
 ## Changing a limit
