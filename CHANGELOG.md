@@ -21,6 +21,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 - **Stale offsets in an embedded index:** a lookup whose offset leads into text, to an end tag, or into the middle of a character is `InvalidIndex`, reported in the `index` stage at that offset with the XML rule it broke, as a misplaced `indexListOffset` already was. It was `InvalidXml`, which blamed the document for the index. A record whose own opening tag is malformed is still `InvalidXml`.
 - **Writing into a file that is not empty:** `writeHeader` refuses it (`InvalidOptions`) and leaves its bytes alone. `Writer.initFile` asks for an empty file, but a longer one was overwritten from the start and kept its old end after the new document, which is not well-formed XML. Creating the file with Zig's defaults empties it.
 - **Relations that name a term by an alternate ID:** `cv.Vocabulary.parseObo` resolves an `is_a` or `relationship` target through the terms' alternate IDs, as `lookup` does, and gives the term's own ID. Such a target was kept as an identifier outside the vocabulary, so `isA` and `ancestors` missed the parent and a cycle through it was not refused. The bundled tables have no such relation and are unchanged.
+- **OBO comments that end in a backslash:** `cv.Vocabulary.parseObo` ends a `!` comment with its line, as the OBO format says. A backslash at the comment's end joined the next line to it, so a field was lost, or a term's header, which merged two terms or had the file refused.
 
 ## [0.4.0] - 2026-12-15
 

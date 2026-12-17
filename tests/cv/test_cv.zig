@@ -520,6 +520,20 @@ test "[failure] - [CV OBO]: names each way a file is refused" {
     try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, big, GRAPH_IDENTITY));
 }
 
+test "[regression] - [CV OBO]: a comment ends with its line, whatever its last byte" {
+    const graph = try cv.Vocabulary.parseObo(std.testing.allocator, "format-version: 1.2\ndata-version: current\n" ++
+        "[Term]\nid: X:1\nname: one\nis_a: X:2 ! in C:\\\nsynonym: \"kept\" EXACT []\n" ++
+        "[Term]\nid: X:2\nname: two \\\nmore ! in C:\\\n" ++
+        "[Term]\nid: X:3\nname: three\ndef: \"Not! a \\\ncomment.\" []\n", GRAPH_IDENTITY);
+    defer graph.deinit();
+    const resource = &graph.vocabulary;
+    try std.testing.expectEqual(@as(usize, 3), resource.count());
+    var synonyms = resource.lookup("X:1").?.term.synonyms();
+    try std.testing.expectEqualStrings("kept", synonyms.next().?.value);
+    try std.testing.expectEqualStrings("two more", resource.lookup("X:2").?.term.name());
+    try std.testing.expectEqualStrings("Not! a comment.", resource.lookup("X:3").?.term.definition().?.value);
+}
+
 test "[edge] - [CV OBO]: reads CR LF line ends as LF ones" {
     const lf = try std.mem.replaceOwned(u8, std.testing.allocator, GRAPH_OBO, "\r\n", "\n");
     defer std.testing.allocator.free(lf);

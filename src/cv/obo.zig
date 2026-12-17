@@ -2,11 +2,12 @@
 //! vocabulary generator call it.
 //!
 //! Lines may continue with a trailing backslash; `!` starts a comment outside quotes, braces, and
-//! brackets; values keep their escaped spelling in the source fields and are decoded in the
-//! modeled ones. `[Term]` stanzas become terms, `[Typedef]` stanzas only reserve their IDs, and
-//! other stanzas are refused. Terms are sorted by accession bytes, parents and relation targets
-//! become table positions (or external identifiers when the file has no such term), and the
-//! ancestor closure is computed, refusing a cycle in `is_a`.
+//! brackets, and the comment ends with its line even after a backslash; values keep their escaped
+//! spelling in the source fields and are decoded in the modeled ones. `[Term]` stanzas become
+//! terms, `[Typedef]` stanzas only reserve their IDs, and other stanzas are refused. Terms are
+//! sorted by accession bytes, parents and relation targets become table positions (or external
+//! identifiers when the file has no such term), and the ancestor closure is computed, refusing a
+//! cycle in `is_a`.
 
 const std = @import("std");
 const Vocabulary = @import("vocabulary.zig");
@@ -72,9 +73,11 @@ pub fn parse(
         var line = trimUnescapedEnd(std.mem.trimStart(u8, std.mem.trimEnd(u8, physical, "\r"), " \t"));
         if (line.len == 0 or line[0] == '!') continue;
         var continuation: std.ArrayList(u8) = .empty;
+        var quoted = false;
         while (continued(line)) {
-            try continuation.appendSlice(allocator, line[0 .. line.len - 1]);
-            line = std.mem.trimEnd(u8, lines.next() orelse return error.InvalidObo, "\r");
+            const piece = line[0 .. line.len - 1];
+            try continuation.appendSlice(allocator, piece);
+            line = if (startsComment(piece, &quoted)) "" else std.mem.trimEnd(u8, lines.next() orelse return error.InvalidObo, "\r");
         }
         if (continuation.items.len != 0) {
             try continuation.appendSlice(allocator, line);
@@ -423,6 +426,18 @@ fn continued(line: []const u8) bool {
     var i = line.len;
     while (i > 0 and line[i - 1] == '\\') : (i -= 1) backslashes += 1;
     return backslashes % 2 != 0;
+}
+
+// Whether a comment starts in one piece of a continued line; `quoted` carries over to the next.
+fn startsComment(piece: []const u8, quoted: *bool) bool {
+    var i: usize = 0;
+    while (i < piece.len) : (i += 1) switch (piece[i]) {
+        '\\' => i += 1,
+        '"' => quoted.* = !quoted.*,
+        '!' => if (!quoted.*) return true,
+        else => {},
+    };
+    return false;
 }
 
 fn trimUnescapedEnd(raw: []const u8) []const u8 {
