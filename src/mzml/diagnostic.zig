@@ -72,6 +72,7 @@ pub const Limit = enum {
     record_bytes,
     nodes,
     list_entries,
+    group_params,
     binary_text_bytes,
     array_bytes,
     record_array_bytes,

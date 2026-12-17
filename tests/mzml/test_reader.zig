@@ -546,6 +546,7 @@ test "[failure] - [mzML diagnostics]: identifies configured storage and XML limi
         .{ .limits = .{ .attribute_bytes = 1 }, .name = .attribute_bytes, .maximum = 1, .needed = true, .stage = .xml },
         .{ .limits = .{ .nodes = 1 }, .name = .nodes, .maximum = 1, .needed = false },
         .{ .limits = .{ .list_entries = 1 }, .name = .list_entries, .maximum = 1, .needed = false },
+        .{ .limits = .{ .group_params = 1 }, .name = .group_params, .maximum = 1, .needed = false },
         .{ .limits = .{ .binary_text_bytes = 1 }, .name = .binary_text_bytes, .maximum = 1, .needed = true, .stage = .array },
     }) |case| {
         var input = std.Io.Reader.fixed(support.DOCUMENT);

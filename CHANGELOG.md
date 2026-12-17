@@ -9,15 +9,16 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 ### Changed
 
 - **Breaking:**
-  - Input that 0.4.0 accepted and this version refuses, described under Fixed: attributes with no white space between them (`InvalidXml`).
+  - Input that 0.4.0 accepted and this version refuses, described under Fixed: attributes with no white space between them (`InvalidXml`); IDs chosen to slow their lookup (`LimitExceeded`); and a parameter group of more than 1,000 parameters, unless `Limits.group_params` is raised (`LimitExceeded`).
   - A lookup through an offset that leads into text or to an end tag returns `InvalidIndex`, as described under Fixed; it returned `InvalidXml`.
-  - `Diagnostic.Limit` of mzML and MGF has a new member, `id_search`, which a `switch` over every member must handle; a file whose IDs were chosen to slow their lookup is refused with it.
+  - `Diagnostic.Limit` has new members, `id_search` in mzML and MGF and `group_params` in mzML, which a `switch` over every member must handle.
   - `Writer.writeHeader` returns `InvalidOptions` for a writer made with `initFile` on a file that already holds bytes, as described under Fixed; so does the imzML writer's, for its document.
 - **Memory of a parsed vocabulary:** `cv.Vocabulary.parseObo` keeps only its finished tables, 4 to 5 times the file's size: 7 MB for a 1.9 MB `psi-ms.obo`, where it held 23 MB until `deinit`. Parsing itself peaks about 5% higher.
 
 ### Fixed
 
 - **IDs chosen to slow their lookup:** a search for an ID passes at most 2,048 slots of its table, and a file whose IDs need more is refused: `LimitExceeded` with the limit `id_search`, or `TooLarge` from `cv.Vocabulary.parseObo`. This covers the record IDs of an mzML index, read or written, the IDs of parameter groups, MGF titles, and OBO identifiers. A file could choose IDs that shared slots, so each one passed all the others and the time to index it grew with the square of their number. Ordinary IDs stay far inside the bound: 418 slots at most among 16 million.
+- **Large parameter groups:** `StreamReader.Limits.group_params` bounds the parameters of one group, 1,000 by default. Every element that references a group reads all of its parameters again, so a file of a few megabytes with one group of 100,000 parameters took most of a minute to read.
 - **Attributes with no space between them:** a tag such as `<run id="r"startTimeStamp="...">` is `InvalidXml`, with the rule `malformed_tag` at the second attribute's name, in every reader and index and in `Events`. XML 1.0 requires white space before each attribute; the tag was read as two attributes.
 - **Looking up the last record of an embedded index:** `record_span_bytes` bounds what the lookup reads, so the last record listed is found whenever it fits the limit itself. Its span runs to the index, over any XML after it, and was refused whole: in a file whose index lists spectra only and whose chromatogram list is larger than the limit, the last spectrum could not be read, whatever its size.
 - **Stale offsets in an embedded index:** a lookup whose offset leads into text, to an end tag, or into the middle of a character is `InvalidIndex`, reported in the `index` stage at that offset with the XML rule it broke, as a misplaced `indexListOffset` already was. It was `InvalidXml`, which blamed the document for the index. A record whose own opening tag is malformed is still `InvalidXml`.

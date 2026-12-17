@@ -20,6 +20,7 @@ These are tested, not just intended. Fuzz targets cover mzML reading and events 
 | `binary_text_bytes` | 256 MiB | `StreamReader` |
 | `nodes` | 100,000 | `StreamReader` |
 | `list_entries` | 100,000 | `StreamReader` |
+| `group_params` | 1,000 | `StreamReader` |
 | `attributes` | 64 | `StreamReader`, `Events` |
 | `attribute_bytes` | 1 MiB | `StreamReader`, `Events` |
 | `array_bytes` | 192 MiB | `DecodedArrays` |
@@ -55,6 +56,7 @@ What the configurable limits count:
 - **`header_bytes`, `record_bytes`**: bytes of stored strings and nodes for the header, and for one record. Allocator bookkeeping and reused scratch space are not counted.
 - **`binary_text_bytes`**: the Base64 text of one array, also when it is decoded as it streams and never stored.
 - **`nodes`, `list_entries`**: elements stored for one header or record, and the modeled children or parameters of any one element. Unfamiliar elements kept as XML count against `nodes`.
+- **`group_params`**: the parameters of one `referenceableParamGroup`. Each element that references a group reads all of its parameters again, so a large group with many references makes a small file slow; instrument files put a handful of parameters in a group.
 - **`array_bytes`, `record_array_bytes`**: decoded bytes of one array, and of all arrays of one record together, each array counted in whole 8-byte words. `record_array_bytes` also bounds all the array storage a `DecodedArrays` keeps between records. Arrays are sized from their declared lengths before their payloads are read, so a small compressed payload can claim the whole limit; lower it for untrusted files. `array_bytes` also bounds the compressed bytes of a Zstandard payload, which is gathered whole before it is decoded.
 - **`records`, `index_bytes`**: entries and ID storage in an index.
 - **`record_span_bytes`**: the size of one record's XML that a lookup reads.

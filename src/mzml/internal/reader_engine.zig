@@ -26,6 +26,8 @@ pub const Limits = struct {
     record_bytes: usize = 256 * 1024 * 1024,
     nodes: usize = 100_000,
     list_entries: usize = 100_000,
+    /// Parameters in one parameter group: every element that references a group reads them again.
+    group_params: usize = 1_000,
     /// Also bounds the text of the index's offset, `indexListOffset`, and `fileChecksum` elements.
     binary_text_bytes: usize = 256 * 1024 * 1024,
 };
@@ -378,6 +380,8 @@ fn readHeaderInner(self: *Engine) Error!void {
     const group_nodes = if (group_list) |list| list.children else &.{};
     const groups = try self.header_store.alloc(cv.Group, group_nodes.len);
     for (group_nodes, groups) |node, *group| {
+        if (node.params.len > self.options.limits.group_params)
+            return try self.limitError(.metadata, .group_params, self.options.limits.group_params, null);
         group.* = .{ .id = node.attribute("id") orelse return error.MissingAttribute, .entries = node.params };
     }
     self.header = .{ .document = document, .run = run, .namespace_uri = self.cursor.mzml_namespace, .groups = groups, .indexed = indexed };
