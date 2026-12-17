@@ -3,8 +3,8 @@
 //!
 //! An `Ibd` borrows its source (bytes or a regular file) until it is no longer used, and holds
 //! nothing of the file but its size, its stamp, and its first 16 bytes. Every read is checked
-//! against the file before any storage is sized, so a document cannot make a read allocate for
-//! bytes the file does not have. Do not use one `Ibd` from two threads at once.
+//! against the file before any storage is sized, so a document cannot make a read allocate more
+//! than its bytes in the file can fill. Do not use one `Ibd` from two threads at once.
 
 const std = @import("std");
 const seekable = @import("../input.zig");
@@ -23,6 +23,9 @@ pub const Source = seekable.Source;
 
 /// The bytes the UUID takes at the start of the file; no array lies before this offset.
 pub const HEADER_BYTES = 16;
+
+// The most DEFLATE expands: a match takes at least two bits and gives at most 258 bytes.
+const MAX_EXPANSION = 1032;
 
 pub const ChecksumKind = enum {
     md5,
@@ -91,8 +94,9 @@ pub fn expect(self: *Ibd, declared: Uuid) error{PairMismatch}!void {
 /// its bytes lie inside the file (`TruncatedSource`), and a zlib array states its encoded length
 /// (`MissingValue`). The values then fit `output`'s `array_bytes` and `record_array_bytes`, and
 /// a zlib array's compressed bytes fit `array_bytes` (`LimitExceeded`). A zlib stream that does
-/// not hold exactly the declared values is `DecodedSizeMismatch`. A file that changed since it
-/// was opened is `StaleSource`.
+/// not hold exactly the declared values is `DecodedSizeMismatch`, before any storage is sized
+/// when no stream of its length could hold them. A file that changed since it was opened is
+/// `StaleSource`.
 pub fn read(self: *Ibd, place: External, output: *DecodedArrays) ReadError!DecodedArrays.Values {
     self.failure = null;
     if (output.busy) return error.InvalidState;
@@ -204,6 +208,7 @@ pub fn fill(self: *Ibd, place: External, output: *DecodedArrays, source_position
         );
         return if (place.offset < HEADER_BYTES) error.InvalidValue else error.TruncatedSource;
     }
+    if (place.compression == .zlib and narrow > stored *| MAX_EXPANSION) return error.DecodedSizeMismatch;
     const bytes = try output.beginValues(encoding, count, place.role, source_position);
     // A narrow type is read into the end of its values' storage and widened from there.
     const target = bytes[bytes.len - narrow ..];

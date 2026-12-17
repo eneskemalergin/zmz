@@ -218,7 +218,7 @@ On one core, the benchmark's generated image of 8,000 pixels with 400 values in 
 
 ## Limits
 
-`DecodedArrays.Options.array_bytes` (192 MiB) bounds one array and `record_array_bytes` (512 MiB) all the arrays of one record, as for mzML; a zlib array's compressed bytes are bounded by `array_bytes` too. The index holds at most `records` spectra (4,000,000) in `index_bytes` (256 MiB). The document is read under the mzML reader's own limits ([Limits and safety](Limits-and-safety)). Reading forward never holds anything the size of the binary file: its memory is bounded by the largest record, under the limits above. The index adds its 51 bytes a spectrum.
+`DecodedArrays.Options.array_bytes` (192 MiB) bounds one array and `record_array_bytes` (512 MiB) all the arrays of one record, as for mzML; a zlib array's compressed bytes are bounded by `array_bytes` too, and one that declares more than 1,032 times its compressed bytes, the most DEFLATE can give, is refused before memory is sized for it. The index holds at most `records` spectra (4,000,000) in `index_bytes` (256 MiB). The document is read under the mzML reader's own limits ([Limits and safety](Limits-and-safety)). Reading forward never holds anything the size of the binary file: its memory is bounded by the largest record, under the limits above. The index adds its 51 bytes a spectrum. Arrays may lie over the same bytes, as the m/z array of a continuous pair does, so the values a pair gives can be many times the size of its two files: the limits bound each record, not their sum.
 
 ## Not supported yet
 

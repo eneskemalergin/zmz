@@ -284,6 +284,8 @@ test "[failure] - [imzML reading]: refuses a zlib array that does not hold exact
         .{ .count = 3, .encoded = null, .expected = error.MissingValue },
         .{ .count = 4, .encoded = stream.len, .expected = error.DecodedSizeMismatch },
         .{ .count = 2, .encoded = stream.len, .expected = error.DecodedSizeMismatch },
+        // More than the stream could hold, whatever its bytes, so no limit is asked for it.
+        .{ .count = 1 << 40, .encoded = stream.len, .expected = error.DecodedSizeMismatch },
         // A stream cut short, and one with a byte after its end.
         .{ .count = 3, .encoded = stream.len - 1, .expected = error.TruncatedInput },
         .{ .count = 3, .encoded = stream.len + 1, .expected = error.TrailingInput },
@@ -300,6 +302,19 @@ test "[failure] - [imzML reading]: refuses a zlib array that does not hold exact
             try std.testing.expectEqual(imzml.Diagnostic.Id.decoded_size_mismatch, report.id);
         }
     }
+
+    // Zeros, which DEFLATE shrinks the most, still read.
+    var dense = try zmz.zlib.Compressor.init(std.testing.allocator, .dense);
+    defer dense.deinit();
+    const zeros = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(zeros);
+    @memset(zeros, 0);
+    var small: [4096]u8 = undefined;
+    const shrunk = try dense.compress(&small, zeros);
+    try std.testing.expect(zeros.len > 800 * shrunk.len);
+    var pair = try onePair(&.{.{ .bytes = shrunk, .count = zeros.len / 8, .type_term = support.FLOAT64, .compression = support.ZLIB, .encoded_length = shrunk.len }});
+    defer pair.deinit();
+    try std.testing.expectEqual(@as(usize, 1), try readAll(std.testing.allocator, &pair, .{}));
 }
 
 test "[failure] - [imzML reading]: reports what a document says wrong about an array's place" {
