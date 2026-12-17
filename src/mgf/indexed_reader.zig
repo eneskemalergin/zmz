@@ -8,6 +8,7 @@
 const std = @import("std");
 const seekable = @import("../input.zig");
 const IdIndex = @import("../id_index.zig").IdIndex;
+const text_table = @import("../text_table.zig");
 const Block = @import("block.zig");
 const Reader = @import("reader.zig");
 const Diagnostic = @import("diagnostic.zig");
@@ -20,7 +21,7 @@ pub const Options = struct {
     /// Blocks in the index.
     records: usize = 16_000_000,
     /// Bytes for block spans (24 each) and titles: each distinct title's stored bytes, 16 for its
-    /// hash and share of the map, and 4 for its block.
+    /// share of the table that finds it, and 4 for its block.
     index_bytes: usize = 1024 * 1024 * 1024,
     /// The limits of reading the source, and of each block a lookup returns.
     limits: Reader.Limits = .{},
@@ -52,7 +53,7 @@ entries: std.ArrayList(Entry) = .empty,
 titles: IdIndex = .{},
 /// The block position of each title in `titles`, by the title's position.
 title_blocks: std.ArrayList(u32) = .empty,
-repeated: std.StringHashMapUnmanaged(void) = .empty,
+repeated: text_table.TextTable = .{},
 repeated_bytes: std.heap.ArenaAllocator,
 remaining: usize,
 failure: ?Diagnostic = null,
@@ -144,7 +145,7 @@ pub fn byTitle(self: *IndexedReader, allocator: std.mem.Allocator, title: []cons
     try self.enter();
     defer self.active = false;
     self.failure = null;
-    if (self.repeated.contains(title)) return self.fail(error.AmbiguousId, .none);
+    if (self.repeated.find(title) != null) return self.fail(error.AmbiguousId, .none);
     const found = self.titles.find(title) orelse return null;
     return self.load(allocator, self.entries.items[self.title_blocks.items[found]]) catch |err| self.fail(err, .none);
 }
@@ -162,21 +163,29 @@ fn add(self: *IndexedReader, block: *const Block) Error!void {
     try self.charge(@sizeOf(Entry));
     try self.entries.append(self.allocator, .{ .offset = block.offset, .first_line = block.first_line, .len = @intCast(block.bytes.len) });
     const title = block.title() orelse return;
-    if (self.repeated.contains(title)) return;
+    if (self.repeated.find(title) != null) return;
     const prepared = self.titles.prepare(title);
-    // A title costs its encoded bytes, its hash and share of the map (9 to 17 bytes, charged as
-    // 16, as mzML's index charges an ID), and its block position.
+    // A title costs its encoded bytes, its share of the table (10 to 15 bytes, charged as 16, as
+    // mzML's index charges an ID), and its block position.
     try self.charge(prepared.length + 16 + @sizeOf(u32));
     self.titles.add(self.allocator, title, prepared) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.LimitExceeded => return self.crowded(),
         error.DuplicateId => {
             try self.charge(title.len);
             const copy = try self.repeated_bytes.allocator().dupe(u8, title);
-            try self.repeated.put(self.allocator, copy, {});
+            _ = self.repeated.add(self.allocator, copy) catch |failure| switch (failure) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.LimitExceeded => return self.crowded(),
+            };
             return;
         },
     };
     try self.title_blocks.append(self.allocator, position);
+}
+
+fn crowded(self: *IndexedReader) Error {
+    return self.fail(error.LimitExceeded, .{ .limit = .{ .name = .id_search, .maximum = text_table.MAX_STEPS } });
 }
 
 fn load(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry) Error!OwnedBlock {

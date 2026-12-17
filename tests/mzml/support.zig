@@ -547,6 +547,23 @@ pub fn expectBuildLimit(source: mzml.IndexedReader.Source, options: mzml.Indexed
     try std.testing.expectEqual(name, report.?.detail.limit.name);
 }
 
+/// Numbers whose IDs, `scan=N`, all hash to the first slots of an ID table, more of them than one
+/// search passes.
+pub fn crowdedIds() [2100]u32 {
+    var ids: [2100]u32 = undefined;
+    var number: u32 = 0;
+    for (&ids) |*id| {
+        while (true) : (number += 1) {
+            var buffer: [16]u8 = undefined;
+            const text = std.fmt.bufPrint(&buffer, "scan={d}", .{number}) catch unreachable;
+            if (std.hash.Wyhash.hash(0, text) << 32 >> 56 == 0) break;
+        }
+        id.* = number;
+        number += 1;
+    }
+    return ids;
+}
+
 pub const IndentedDocument = struct { bytes: []u8, spectrum_start: usize, chromatogram_start: usize, index_start: usize };
 
 pub fn indentedDocument(allocator: std.mem.Allocator, endian: ?std.builtin.Endian, padded: bool, spectra: usize) !IndentedDocument {

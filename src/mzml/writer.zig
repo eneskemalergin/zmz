@@ -17,6 +17,7 @@ const model = @import("model.zig");
 const schema = @import("schema.zig");
 const Diagnostic = @import("diagnostic.zig");
 const IdIndex = @import("../id_index.zig").IdIndex;
+const text_table = @import("../text_table.zig");
 
 const Writer = @This();
 
@@ -27,7 +28,7 @@ pub const Limits = struct { nodes: usize = 100_000, text_bytes: usize = 256 * 10
 
 /// Indexed output: bounds on retained index entries and on the bytes of their IDs (including
 /// historical native/spot IDs, counted as given), and the indexedmzML element's attributes. The
-/// index keeps about 26 bytes a record for IDs that are fixed text around integers, and about the
+/// index keeps about 30 bytes a record for IDs that are fixed text around integers, and about the
 /// ID's length more for others. Both bounds default to their largest values, since the index holds
 /// the caller's own records.
 pub const IndexOptions = struct {
@@ -523,7 +524,10 @@ fn writeRecordInner(self: *Writer, node: model.Node, comptime replace_arrays: bo
         }
         try state.offsets.ensureUnusedCapacity(state.allocator, 1);
         const ids = &state.ids[if (node.kind == .spectrum) @as(usize, 0) else 1];
-        try ids.add(state.allocator, id, ids.prepare(id));
+        ids.add(state.allocator, id, ids.prepare(id)) catch |err| switch (err) {
+            error.LimitExceeded => return try self.limitError(.index, .id_search, text_table.MAX_STEPS, null),
+            else => |other| return @as(Error!void, other),
+        };
         state.offsets.appendAssumeCapacity(offset);
         if (state.historical) state.historical_ids.appendAssumeCapacity(.{ .native_id = native_id, .spot_id = spot_id });
     }

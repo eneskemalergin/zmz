@@ -14,6 +14,7 @@ const DecodedArrays = @import("decoded_arrays.zig");
 const Diagnostic = @import("diagnostic.zig");
 const Engine = @import("internal/reader_engine.zig");
 const IdIndex = @import("../id_index.zig").IdIndex;
+const text_table = @import("../text_table.zig");
 const seekable = @import("../input.zig");
 
 const IndexedReader = @This();
@@ -26,7 +27,7 @@ pub const Policy = enum { rebuild, open_embedded };
 /// Bounds index storage and trailer parsing separately from header and record storage.
 pub const Options = struct {
     policy: Policy = .open_embedded,
-    /// Each kind's IDs are kept compactly: an index holds about 34 bytes a record for IDs that are
+    /// Each kind's IDs are kept compactly: an index holds about 40 bytes a record for IDs that are
     /// fixed text around integers, and about the ID's length more for others.
     records: usize = 4_000_000,
     index_bytes: usize = 256 * 1024 * 1024,
@@ -258,7 +259,7 @@ pub fn atDecoded(
 }
 
 // Charges an entry and its ID against the index budget and keeps the ID for addEntry. Each ID
-// also costs its hash and its share of the map, 9 to 17 bytes, charged as 16.
+// also costs its share of the table, 10 to 15 bytes, charged as 16.
 fn entryId(self: *IndexedReader, kind: model.Kind, id: []const u8) Error!void {
     if (self.entry_list.items.len == self.options.records) return try self.limitError(.records, self.options.records, null);
     const prepared = self.ids[kindIndex(kind)].prepare(id);
@@ -274,7 +275,10 @@ fn addEntry(self: *IndexedReader, kind: model.Kind, start: u64, end: u64) Error!
     if (self.entry_list.items.len == 0) self.chromatograms_first = kind == .chromatogram;
     try self.entry_list.ensureUnusedCapacity(self.allocator, 1);
     try self.entry_id.ensureTotalCapacity(self.allocator, @max(self.ids[k].longest, self.pending_id.items.len));
-    try self.ids[k].add(self.allocator, self.pending_id.items, self.pending.?);
+    self.ids[k].add(self.allocator, self.pending_id.items, self.pending.?) catch |err| switch (err) {
+        error.LimitExceeded => return try self.limitError(.id_search, text_table.MAX_STEPS, null),
+        else => |other| return @as(Error!void, other),
+    };
     self.pending = null;
     self.entry_list.appendAssumeCapacity(.{ .start = start, .end = end });
     self.counts[k] += 1;

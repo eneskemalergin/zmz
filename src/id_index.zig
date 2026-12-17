@@ -2,11 +2,14 @@
 //! fixed text around integers (`controllerType=0 controllerNumber=1 scan=17`), so an ID whose text
 //! matches the previous ID's is stored as the change of each integer, a zigzag varint each; any
 //! other ID, and the first of every block, is stored whole. Decoding an ID reads at most `BLOCK`
-//! records, and reading IDs in order reads one each. A position is the ID's insertion order, so
-//! positions and the map's keys are 32 bits. The module is internal: the mzML writer, mzML's
-//! `IndexedReader`, and MGF's `IndexedReader` index records with it.
+//! records, and reading IDs in order reads one each. A position is the ID's insertion order, in 32
+//! bits; `text_table.zig` finds it, in a bounded number of steps whatever the IDs. The module is
+//! internal: the mzML writer, mzML's `IndexedReader`, and MGF's `IndexedReader` index records
+//! with it.
 
 const std = @import("std");
+const text_table = @import("text_table.zig");
+const hashOf = text_table.hashOf;
 
 /// IDs per block; a block starts with a whole ID, so a lookup decodes at most this many.
 const BLOCK = 16;
@@ -23,9 +26,7 @@ pub const IdIndex = struct {
     encoded: std.ArrayList(u8) = .empty,
     /// Where each block starts in `encoded`.
     blocks: std.ArrayList(u64) = .empty,
-    /// Each ID's hash, so the map rehashes and rejects most candidates without decoding.
-    hashes: std.ArrayList(u32) = .empty,
-    map: Map = .empty,
+    table: text_table.PositionTable = .{},
     /// The last ID added, the template for the next.
     previous: std.ArrayList(u8) = .empty,
     /// The last ID's integers, or null when it has none usable (see `numbersOf`).
@@ -40,8 +41,6 @@ pub const IdIndex = struct {
     /// The integers of the ID last prepared, when it can be stored as changes.
     prepared_numbers: Numbers = undefined,
 
-    const Map = std.HashMapUnmanaged(u32, void, Context, std.hash_map.default_max_load_percentage);
-
     /// How an ID would be stored if it were added next; from `prepare`, valid until the index
     /// changes or prepares another ID.
     pub const Prepared = struct {
@@ -52,18 +51,19 @@ pub const IdIndex = struct {
         length: usize,
     };
 
+    pub const AddError = error{ OutOfMemory, DuplicateId, LimitExceeded };
+
     pub fn deinit(self: *IdIndex, allocator: std.mem.Allocator) void {
         self.encoded.deinit(allocator);
         self.blocks.deinit(allocator);
-        self.hashes.deinit(allocator);
-        self.map.deinit(allocator);
+        self.table.deinit(allocator);
         self.previous.deinit(allocator);
         self.scratch.deinit(allocator);
         self.* = undefined;
     }
 
     pub fn count(self: *const IdIndex) usize {
-        return self.hashes.items.len;
+        return self.table.count;
     }
 
     pub fn prepare(self: *IdIndex, id: []const u8) Prepared {
@@ -79,15 +79,16 @@ pub const IdIndex = struct {
     }
 
     /// Adds an ID prepared at this state at the next position, or returns `DuplicateId` when this
-    /// index already holds it. Capacity comes first, so a failure leaves the index unchanged.
-    pub fn add(self: *IdIndex, allocator: std.mem.Allocator, id: []const u8, prepared: Prepared) error{ OutOfMemory, DuplicateId }!void {
+    /// index already holds it and `LimitExceeded` when its table has no room for it within the
+    /// search bound. Capacity comes first, so a failure leaves the index unchanged.
+    pub fn add(self: *IdIndex, allocator: std.mem.Allocator, id: []const u8, prepared: Prepared) AddError!void {
         const position = self.count();
         std.debug.assert(prepared.position == position and position < std.math.maxInt(u32));
         // Capacity is checked inline first: growing is rare, and the calls cost more than an ID.
         if (self.encoded.capacity - self.encoded.items.len < prepared.length)
             try self.encoded.ensureUnusedCapacity(allocator, prepared.length);
         if (position % BLOCK == 0) try self.blocks.ensureUnusedCapacity(allocator, 1);
-        if (self.hashes.capacity == self.hashes.items.len) try self.hashes.ensureUnusedCapacity(allocator, 1);
+        try self.table.reserve(allocator, 1);
         if (self.previous.capacity < id.len) try self.previous.ensureTotalCapacity(allocator, id.len);
         const longest = @max(self.longest, id.len);
         if (self.scratch.capacity < 2 * longest) {
@@ -95,14 +96,12 @@ pub const IdIndex = struct {
             try self.scratch.ensureTotalCapacity(allocator, 2 * longest);
             self.decoded = null;
         }
-        const found = try self.map.getOrPutContextAdapted(
-            allocator,
-            id,
-            Query{ .index = self, .id_hash = prepared.hash },
-            Context{ .hashes = self.hashes.items },
-        );
-        if (found.found_existing) return error.DuplicateId;
-        found.key_ptr.* = @intCast(position);
+        const room = switch (self.table.search(prepared.hash, Query{ .index = self, .id = id })) {
+            .position => return error.DuplicateId,
+            .crowded => return error.LimitExceeded,
+            .room => |room| room,
+        };
+        self.table.take(room, prepared.hash, @intCast(position));
 
         if (position % BLOCK == 0) self.blocks.appendAssumeCapacity(self.encoded.items.len);
         if (prepared.changes) {
@@ -118,7 +117,6 @@ pub const IdIndex = struct {
             self.encoded.appendSliceAssumeCapacity(id);
             self.previous_numbers = numbersOf(id);
         }
-        self.hashes.appendAssumeCapacity(prepared.hash);
         self.previous.clearRetainingCapacity();
         self.previous.appendSliceAssumeCapacity(id);
         // The scratch regions are `longest` bytes each, so a longer ID moves the decoder's.
@@ -128,7 +126,10 @@ pub const IdIndex = struct {
 
     /// Returns the position of an ID, or null when this index does not hold it.
     pub fn find(self: *IdIndex, id: []const u8) ?u32 {
-        return self.map.getKeyAdapted(id, Query{ .index = self, .id_hash = hashOf(id) });
+        return switch (self.table.search(hashOf(id), Query{ .index = self, .id = id })) {
+            .position => |position| position,
+            else => null,
+        };
     }
 
     /// Decodes the ID at a position into `out`, which holds at least `longest` bytes.
@@ -152,29 +153,12 @@ pub const IdIndex = struct {
         return self.idAt(position, self.scratch.allocatedSlice()[self.longest..][0..self.longest]);
     }
 
-    const Context = struct {
-        hashes: []const u32,
-
-        pub fn hash(self: Context, position: u32) u64 {
-            return spread(self.hashes[position]);
-        }
-
-        pub fn eql(_: Context, left: u32, right: u32) bool {
-            return left == right;
-        }
-    };
-
     const Query = struct {
         index: *IdIndex,
-        id_hash: u32,
+        id: []const u8,
 
-        pub fn hash(self: Query, _: []const u8) u64 {
-            return spread(self.id_hash);
-        }
-
-        pub fn eql(self: Query, id: []const u8, position: u32) bool {
-            if (self.index.hashes.items[position] != self.id_hash) return false;
-            return std.mem.eql(u8, id, self.index.get(position));
+        pub fn eql(self: Query, position: u32) bool {
+            return std.mem.eql(u8, self.id, self.index.get(position));
         }
     };
 };
@@ -354,15 +338,6 @@ fn writeDecimal(out: []u8, value: u64) usize {
 
 fn wholeLength(len: usize) usize {
     return 1 + varintLength(len) + len;
-}
-
-fn hashOf(id: []const u8) u32 {
-    return @truncate(std.hash.Wyhash.hash(0, id));
-}
-
-// Widens a stored 32-bit hash so the map's bucket bits and its fingerprint bits both vary.
-fn spread(hash: u32) u64 {
-    return @as(u64, hash) *% 0x9e3779b97f4a7c15;
 }
 
 fn zigzag(value: i64) u64 {

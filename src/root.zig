@@ -31,6 +31,7 @@ test {
     _ = @import("binary/zstd.zig");
     _ = @import("mzml/decoded_arrays.zig");
     _ = @import("id_index.zig");
+    _ = @import("text_table.zig");
     _ = @import("number.zig");
     _ = @import("input.zig");
     _ = @import("mgf/block.zig");

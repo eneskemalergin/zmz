@@ -520,6 +520,14 @@ test "[failure] - [CV OBO]: names each way a file is refused" {
     try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, big, GRAPH_IDENTITY));
 }
 
+test "[failure] - [CV OBO]: refuses term IDs chosen to share hash slots" {
+    var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer source.deinit();
+    try source.writer.writeAll("format-version: 1.2\ndata-version: current\n");
+    for (support.crowdedIds()) |id| try source.writer.print("[Term]\nid: scan={d}\nname: a\n", .{id});
+    try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY));
+}
+
 test "[regression] - [CV OBO]: a comment ends with its line, whatever its last byte" {
     const graph = try cv.Vocabulary.parseObo(std.testing.allocator, "format-version: 1.2\ndata-version: current\n" ++
         "[Term]\nid: X:1\nname: one\nis_a: X:2 ! in C:\\\nsynonym: \"kept\" EXACT []\n" ++

@@ -83,6 +83,8 @@ pub const Limit = enum {
     xml_declaration_bytes,
     /// The fixed work budget of expanding one array's or node's parameter groups.
     expansion_work,
+    /// The fixed number of steps one search for a record's or group's ID takes.
+    id_search,
 };
 pub const XmlRule = xml.Rule;
 pub const Detail = union(enum) {

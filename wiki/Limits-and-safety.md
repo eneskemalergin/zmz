@@ -6,7 +6,7 @@ mzML files come from instruments, converters, collaborators, and the internet. S
 
 - **No undefined behavior from input or misuse**, in any build mode, ReleaseFast included. Calling the API out of order, calling back into a reader from its own callback, or passing overlapping buffers returns an error. Lengths, offsets, and counts are checked before use; arithmetic that could overflow is checked; a bad file returns a named error.
 - **Bounded memory.** Every buffer that grows with the input has a limit, and memory for one record does not depend on the size of the file.
-- **Bounded work.** Parameter-group expansion and XML nesting have fixed budgets, and vocabulary comparisons stop at `cv.Resolver`'s `max_work` (100,000 steps by default, adjustable), so a small input cannot make zmz loop for minutes.
+- **Bounded work.** Parameter-group expansion and XML nesting have fixed budgets, and vocabulary comparisons stop at `cv.Resolver`'s `max_work` (100,000 steps by default, adjustable), and a search for an ID passes at most 2,048 slots of its table, so a small input cannot make zmz loop for minutes.
 - **No network, no external files.** DTDs and external entities are rejected, never fetched. Vocabulary URIs in a file are never followed.
 
 These are tested, not just intended. Fuzz targets cover mzML reading and events at every input split, array text in arbitrary runs, damaged Zstandard payloads, mutated indexes, written arrays read back, damaged MGF files, imzML pairs whole and damaged, the ID index, the reader's memory arena, and OBO parsing. Allocation-failure sweeps fail each allocation of an operation in turn and check that it returns `OutOfMemory` without leaking.
@@ -38,11 +38,13 @@ Fixed bounds, not configurable:
 |---|---:|
 | Nesting depth (`MAX_DEPTH`) | 64 |
 | Group expansion work | 1,000,000 |
+| Slots one ID search passes | 2,048 |
 | XML text run | 64 KiB a piece |
 | OBO file for `parseObo` | 32 MiB |
 | Ancestor entries in a parsed OBO, all terms | 16,777,216 |
 | Subsets or relation kinds in a parsed OBO | 255 each |
 
+- An ID search passes that many slots only when a file chose its IDs to share them: among 16 million ordinary IDs the longest search measured was 418. Such a file is refused with `LimitExceeded`, naming `id_search`, or `TooLarge` from `parseObo`. This covers record IDs, parameter-group IDs, MGF titles, and OBO identifiers.
 - A longer text run is not refused: `Events` delivers it in pieces of at most 64 KiB.
 - `parseObo` holds 4 to 5 times the file's size in its result, and takes about 13 times it while parsing: 7 MB and 24 MB for a 1.9 MB `psi-ms.obo`. It keeps every term's ancestors, which grow with the square of an `is_a` chain's depth; past the bound it returns `TooLarge`. The full PSI-MS file has about 24,000 such entries. More than 255 subsets or relation kinds is `InvalidObo`.
 - MGF has its own limits, on lines, blocks, the header, and its index ([MGF](MGF#limits-and-errors)).

@@ -1496,6 +1496,47 @@ test "[integration] - [mzML index]: separates trailer budgets from header and re
     try std.testing.expectEqual(.record_bytes, opened.diagnostic().?.detail.limit.name);
 }
 
+test "[failure] - [mzML index]: refuses record and group IDs chosen to share hash slots" {
+    const allocator = std.testing.allocator;
+    var records: std.Io.Writer.Allocating = .init(allocator);
+    defer records.deinit();
+    var groups: std.Io.Writer.Allocating = .init(allocator);
+    defer groups.deinit();
+    try records.writer.writeAll(support.HEADER ++ "<spectrumList count='1' defaultDataProcessingRef='dp'>");
+    try groups.writer.writeAll("<mzML xmlns='http://psi.hupo.org/ms/mzml'><referenceableParamGroupList count='1'>");
+    for (support.crowdedIds(), 0..) |id, index| {
+        try records.writer.print("<spectrum id='scan={d}' index='{d}' defaultArrayLength='0'/>", .{ id, index });
+        try groups.writer.print("<referenceableParamGroup id='scan={d}'/>", .{id});
+    }
+    try records.writer.writeAll("</spectrumList></run></mzML>");
+    try groups.writer.writeAll("</referenceableParamGroupList><run id='r'><spectrumList count='1'>" ++
+        "<spectrum id='s' index='0' defaultArrayLength='0'><referenceableParamGroupRef ref='g'/></spectrum></spectrumList></run></mzML>");
+    try support.expectBuildLimit(.{ .bytes = records.written() }, .{ .policy = .rebuild }, .id_search);
+
+    var input = std.Io.Reader.fixed(records.written());
+    var reader = try mzml.StreamReader.init(allocator, &input, .{});
+    defer reader.deinit();
+    var buffer: [256]u8 = undefined;
+    var sink: std.Io.Writer.Discarding = .init(&buffer);
+    var writer = try mzml.Writer.initIndexed(allocator, &sink.writer, .{}, .{});
+    defer writer.deinit();
+    try writer.writeHeader((try reader.readHeader()).*);
+    try writer.beginList(.spectrum_list, 2100, "dp");
+    while (try reader.nextRecord()) |record| {
+        writer.writeRecord(record.node) catch |err| {
+            try std.testing.expectEqual(error.LimitExceeded, err);
+            break;
+        };
+    }
+    try std.testing.expectEqual(.id_search, writer.diagnostic().?.detail.limit.name);
+
+    var group_input = std.Io.Reader.fixed(groups.written());
+    var group_reader = try mzml.StreamReader.init(allocator, &group_input, .{});
+    defer group_reader.deinit();
+    try std.testing.expectError(error.LimitExceeded, group_reader.nextRecord());
+    try std.testing.expectEqual(.id_search, group_reader.diagnostic().?.detail.limit.name);
+}
+
 test "[failure] - [mzML index]: an indexListOffset that leads anywhere but the index list is an index fault at that offset" {
     const allocator = std.testing.allocator;
     const source = @embedFile("data/writer_indexed.mzML");

@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
+const TextTable = @import("../text_table.zig").TextTable;
 const arrays = @import("../binary/arrays.zig");
 const encoding = @import("../binary/encoding.zig");
 const xml = @import("../xml/mzml_adapter.zig");
@@ -296,8 +297,8 @@ pub fn reencoding(self: *Builder, source: model.Header, targets: []const model.E
     // Every group ID in use, including those of extra group lists, so each new ID is checked once.
     var used_ids: std.heap.ArenaAllocator = .init(self.arena.child_allocator);
     defer used_ids.deinit();
-    var used: std.StringHashMapUnmanaged(void) = .empty;
-    for (source_groups) |group| try used.put(used_ids.allocator(), cv.idKey(group.id), {});
+    var used: TextTable = .{};
+    for (source_groups) |group| _ = try used.add(used_ids.allocator(), cv.idKey(group.id));
     addExtraGroupIds(used_ids.allocator(), header_copy, &used) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.LimitExceeded => return error.LimitExceeded,
@@ -316,9 +317,9 @@ pub fn reencoding(self: *Builder, source: model.Header, targets: []const model.E
             const id = while (true) {
                 const candidate = std.fmt.bufPrint(&id_buffer, "zmz-reencoded-{d}", .{serial}) catch return error.LimitExceeded;
                 serial = std.math.add(usize, serial, 1) catch return error.LimitExceeded;
-                if (used.contains(candidate)) continue;
+                if (used.find(candidate) != null) continue;
                 const chosen = try copier.text(candidate);
-                try used.put(used_ids.allocator(), chosen, {});
+                _ = try used.add(used_ids.allocator(), chosen);
                 break chosen;
             };
             var node_copy = group_node;
@@ -489,7 +490,7 @@ const GroupReplacement = struct { source_id: []const u8, encoding: GroupEncoding
 fn addExtraGroupIds(
     allocator: std.mem.Allocator,
     header_value: model.Header,
-    used: *std.StringHashMapUnmanaged(void),
+    used: *TextTable,
 ) (xml.InitError || xml.AdvanceError)!void {
     const content = header_value.document.content orelse return;
     for (content.items) |item| {
@@ -507,7 +508,7 @@ fn addExtraGroupIds(
             if (event.data != .start_element or cursor.depth != 2) continue;
             const start = event.data.start_element;
             if (!start.name.eql(header_value.namespace_uri, "referenceableParamGroup")) continue;
-            if (start.attribute(null, "id")) |attribute| try used.put(allocator, try allocator.dupe(u8, cv.idKey(attribute.value)), {});
+            if (start.attribute(null, "id")) |attribute| _ = try used.add(allocator, try allocator.dupe(u8, cv.idKey(attribute.value)));
         }
     }
 }

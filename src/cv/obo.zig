@@ -10,6 +10,7 @@
 //! cycle in `is_a`.
 
 const std = @import("std");
+const TextTable = @import("../text_table.zig").TextTable;
 const Vocabulary = @import("vocabulary.zig");
 
 /// The largest file `parse` accepts.
@@ -50,6 +51,8 @@ const Record = struct {
     fields: []const Vocabulary.Field = &.{},
 };
 
+const Alias = struct { id: []const u8, term: u32 };
+
 const Edge = struct { kind: []const u8, target: []const u8, modifiers: []const u8 };
 
 /// Fills `core` and `parsed` with tables in `allocator`, an arena the caller frees as one.
@@ -66,7 +69,7 @@ pub fn parse(
     var records: std.ArrayList(Record) = .empty;
     var headers: std.ArrayList(Vocabulary.Field) = .empty;
     var fields: std.ArrayList(Vocabulary.Field) = .empty;
-    var reserved: std.StringHashMapUnmanaged(void) = .empty;
+    var reserved: TextTable = .{};
     var stanza: ?[]const u8 = null;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |physical| {
@@ -124,21 +127,18 @@ fn build(
     allocator: std.mem.Allocator,
     records: []const Record,
     headers: []const Vocabulary.Field,
-    reserved: *const std.StringHashMapUnmanaged(void),
+    reserved: *const TextTable,
     core: *Vocabulary.Core,
     parsed: *Vocabulary.Parsed,
 ) Error!void {
-    var positions: std.StringHashMapUnmanaged(u32) = .empty;
-    try positions.ensureTotalCapacity(allocator, @intCast(records.len));
-    for (records, 0..) |record, index| positions.putAssumeCapacity(record.id, @intCast(index));
+    // The terms' IDs at their positions, then the alternate IDs in the order of `aliases`.
+    var positions: TextTable = .{};
+    for (records) |record| _ = try put(allocator, &positions, record.id);
     // An alternate ID stands for its term wherever another term names it, so all are known before
     // the first relation is read.
-    var aliases: std.ArrayList(struct { id: []const u8, term: u32 }) = .empty;
+    var aliases: std.ArrayList(Alias) = .empty;
     for (records, 0..) |record, index| for (record.alternate_ids) |alias| {
-        if (reserved.contains(alias)) return error.DuplicateId;
-        const found = try positions.getOrPut(allocator, alias);
-        if (found.found_existing) return error.DuplicateId;
-        found.value_ptr.* = @intCast(index);
+        if (reserved.find(alias) != null or !(try put(allocator, &positions, alias)).added) return error.DuplicateId;
         try aliases.append(allocator, .{ .id = alias, .term = @intCast(index) });
     };
 
@@ -150,8 +150,7 @@ fn build(
     var parents: ListsBuilder(u32) = .{};
     var relation_kinds: std.ArrayList([]const u8) = .empty;
     var relations: ListsBuilder(Vocabulary.Relation) = .{};
-    var externals: std.ArrayList([]const u8) = .empty;
-    var external_positions: std.StringHashMapUnmanaged(u32) = .empty;
+    var externals: TextTable = .{};
     var modifiers: StringsBuilder = .{};
     var definitions: TextListsBuilder = .{};
     var synonyms: TextListsBuilder = .{};
@@ -180,7 +179,7 @@ fn build(
         }
         try subsets.close(allocator);
         for (record.parents) |parent|
-            try parents.append(allocator, try targetIndex(allocator, parent, &positions, &externals, &external_positions));
+            try parents.append(allocator, try targetIndex(allocator, parent, &positions, aliases.items, &externals));
         try parents.close(allocator);
         for (record.relationships) |edge| {
             const kind = for (relation_kinds.items, 0..) |known, k| {
@@ -194,7 +193,7 @@ fn build(
             };
             try relations.append(allocator, .{
                 .kind = @intCast(kind),
-                .target = try targetIndex(allocator, edge.target, &positions, &externals, &external_positions),
+                .target = try targetIndex(allocator, edge.target, &positions, aliases.items, &externals),
             });
             try modifiers.append(allocator, edge.modifiers);
         }
@@ -247,7 +246,7 @@ fn build(
         .parents = parents.done(),
         .relation_kinds = try strings(allocator, relation_kinds.items),
         .relations = relations.done(),
-        .externals = try strings(allocator, externals.items),
+        .externals = try strings(allocator, externals.texts.items),
     };
     parsed.* = .{
         .closure = try closure(allocator, core.parents),
@@ -272,17 +271,22 @@ fn build(
 fn targetIndex(
     allocator: std.mem.Allocator,
     id: []const u8,
-    positions: *const std.StringHashMapUnmanaged(u32),
-    externals: *std.ArrayList([]const u8),
-    external_positions: *std.StringHashMapUnmanaged(u32),
+    positions: *const TextTable,
+    aliases: []const Alias,
+    externals: *TextTable,
 ) Error!u32 {
-    if (positions.get(id)) |index| return index;
-    const found = try external_positions.getOrPut(allocator, id);
-    if (!found.found_existing) {
-        found.value_ptr.* = @intCast(externals.items.len);
-        try externals.append(allocator, id);
+    if (positions.find(id)) |position| {
+        const terms = positions.texts.items.len - aliases.len;
+        return if (position < terms) position else aliases[position - terms].term;
     }
-    return Vocabulary.EXTERNAL | found.value_ptr.*;
+    return Vocabulary.EXTERNAL | (try put(allocator, externals, id)).position;
+}
+
+fn put(allocator: std.mem.Allocator, table: *TextTable, name: []const u8) Error!TextTable.Added {
+    return table.add(allocator, name) catch |err| switch (err) {
+        error.LimitExceeded => error.TooLarge,
+        error.OutOfMemory => error.OutOfMemory,
+    };
 }
 
 // Every term's ancestors through `is_a`, sorted by position; refuses a cycle.
@@ -573,10 +577,10 @@ fn finishStanza(
     kind: []const u8,
     fields: []const Vocabulary.Field,
     records: *std.ArrayList(Record),
-    reserved: *std.StringHashMapUnmanaged(void),
+    reserved: *TextTable,
 ) Error!void {
     const id = try decode(allocator, (try targetToken(try required(fields, "id"))).value);
-    if ((try reserved.getOrPut(allocator, id)).found_existing) return error.DuplicateId;
+    if (!(try put(allocator, reserved, id)).added) return error.DuplicateId;
     if (!std.mem.eql(u8, kind, "Term")) return;
     var record: Record = .{
         .id = id,

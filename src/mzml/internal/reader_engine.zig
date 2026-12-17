@@ -5,6 +5,8 @@
 
 const std = @import("std");
 const Arena = @import("arena.zig");
+const text_table = @import("../../text_table.zig");
+const TextTable = text_table.TextTable;
 const cv = @import("../../cv/source.zig");
 const encoding = @import("../../binary/encoding.zig");
 const xml = @import("../../xml/mzml_adapter.zig");
@@ -85,7 +87,8 @@ header_ready: bool = false,
 // The groups that references in records resolve against, and each unique ID's position in
 // them (REPEATED_ID for a repeated ID), built once per groups slice.
 reference_groups: []const cv.Group = &.{},
-group_positions: std.StringHashMapUnmanaged(usize) = .empty,
+group_ids: TextTable = .{},
+group_positions: std.ArrayList(usize) = .empty,
 group_positions_of: []const cv.Group = &.{},
 done: bool = false,
 failure: ?Diagnostic = null,
@@ -130,6 +133,7 @@ pub fn deinit(self: *Engine) void {
     self.cursor.deinit();
     self.child_scratch.deinit(self.allocator);
     self.param_scratch.deinit(self.allocator);
+    self.group_ids.deinit(self.allocator);
     self.group_positions.deinit(self.allocator);
     self.header_store.arena.deinit();
     self.record_store.arena.deinit();
@@ -1162,15 +1166,23 @@ fn groupPosition(self: *Engine, ref: ?[]const u8) Error!?usize {
     const id = ref orelse return null;
     if (groups.len == 0) return null;
     if (groups.ptr != self.group_positions_of.ptr or groups.len != self.group_positions_of.len) {
+        self.group_positions_of = &.{};
+        self.group_ids.clear();
         self.group_positions.clearRetainingCapacity();
-        try self.group_positions.ensureTotalCapacity(self.allocator, std.math.cast(u32, groups.len) orelse return error.LimitExceeded);
         for (groups, 0..) |group, position| {
-            const slot = self.group_positions.getOrPutAssumeCapacity(cv.idKey(group.id));
-            slot.value_ptr.* = if (slot.found_existing) REPEATED_ID else position;
+            try self.group_positions.ensureUnusedCapacity(self.allocator, 1);
+            const found = self.group_ids.add(self.allocator, cv.idKey(group.id)) catch |err| switch (err) {
+                error.LimitExceeded => return try self.limitError(.metadata, .id_search, text_table.MAX_STEPS, null),
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            if (found.added) {
+                self.group_positions.appendAssumeCapacity(position);
+            } else self.group_positions.items[found.position] = REPEATED_ID;
         }
         self.group_positions_of = groups;
     }
-    const position = self.group_positions.get(cv.idKey(id)) orelse return null;
+    const found = self.group_ids.find(cv.idKey(id)) orelse return null;
+    const position = self.group_positions.items[found];
     return if (position == REPEATED_ID) null else position;
 }
 

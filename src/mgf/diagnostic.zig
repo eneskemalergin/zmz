@@ -11,7 +11,16 @@ pub const Id = @import("../diagnostic_id.zig").Id;
 /// What was being done when it failed.
 pub const Operation = enum { read, interpret, write, index };
 
-pub const Limit = enum { line_bytes, block_bytes, lines, header_bytes, records, index_bytes };
+pub const Limit = enum {
+    line_bytes,
+    block_bytes,
+    lines,
+    header_bytes,
+    records,
+    index_bytes,
+    /// The fixed number of steps one search for a title takes.
+    id_search,
+};
 
 /// The value an accessor was reading.
 pub const Field = enum { pepmass, charge, rtinseconds, scans, peak };

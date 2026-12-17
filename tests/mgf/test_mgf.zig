@@ -482,7 +482,19 @@ test "[failure] - [MGF index]: bounds records and index bytes and reports a chan
     try std.testing.expectError(error.StaleSource, index.at(std.testing.allocator, 0));
 }
 
-test "[failure] - [MGF index]: charges each title its stored bytes, its hash and map share, and its block" {
+test "[failure] - [MGF index]: refuses titles chosen to share hash slots, once each or repeated" {
+    for ([_]usize{ 1, 2 }) |copies| {
+        var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer source.deinit();
+        for (support.crowdedIds()) |id| for (0..copies) |_|
+            try source.writer.print("BEGIN IONS\nTITLE=scan={d}\nEND IONS\n", .{id});
+        var report: ?mgf.Diagnostic = null;
+        try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = source.written() }, .{}, &report));
+        try std.testing.expectEqual(mgf.Diagnostic.Limit.id_search, report.?.detail.limit.name);
+    }
+}
+
+test "[failure] - [MGF index]: charges each title its stored bytes, its table share, and its block" {
     // Distinct titles of letters only, so each is stored whole: at least its own bytes.
     const count = 64;
     const length = 12;
@@ -494,7 +506,7 @@ test "[failure] - [MGF index]: charges each title its stored bytes, its hash and
         title[1] = 'a' + @as(u8, @intCast(index / 26));
         try source.writer.print("BEGIN IONS\nTITLE={s}\n100 1\nEND IONS\n", .{&title});
     }
-    // 24 bytes an entry, and for each title its bytes, 16 for hash and map, and 4 for its block.
+    // 24 bytes an entry, and for each title its bytes, 16 for the table, and 4 for its block.
     const at_least = count * (24 + length + 16 + 4);
     var report: ?mgf.Diagnostic = null;
     try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = source.written() }, .{ .index_bytes = at_least - 1 }, &report));
