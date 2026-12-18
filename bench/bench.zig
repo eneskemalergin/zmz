@@ -7,7 +7,8 @@
 //! unchanged, so runs on different commits read the same bytes), runs every case once to print its
 //! checksum, then measures. With `zebrac` on the PATH it measures through zebrac (wall time, peak
 //! RSS, and instructions); otherwise it times each case with the monotonic clock and reads the
-//! child's peak RSS. `zmz-bench run CASE FILE` runs one case and prints its checksum.
+//! child's peak RSS. `zmz-bench run CASE FILE` runs one case and prints its checksum; a case that
+//! reads forward takes a gzip file too.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -507,12 +508,34 @@ fn runCase(allocator: std.mem.Allocator, io: std.Io, operation: Operation, path:
     };
 }
 
+// A case's input file, decompressed when it is a gzip file, so that every case that reads forward
+// also runs on one.
+const Input = struct {
+    file: std.Io.File,
+    reader: std.Io.File.Reader,
+    gz: ?mzml.zlib.gzip.Decompressor,
+    buffer: [64 * 1024]u8,
+
+    fn open(self: *Input, allocator: std.mem.Allocator, io: std.Io, path: []const u8) !*std.Io.Reader {
+        self.file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        errdefer self.file.close(io);
+        self.reader = self.file.reader(io, &self.buffer);
+        const plain = &self.reader.interface;
+        self.gz = if (std.mem.eql(u8, plain.peek(2) catch "", "\x1f\x8b")) try .init(allocator) else null;
+        return if (self.gz) |*gz| gz.startReader(plain, .{}) else plain;
+    }
+
+    fn close(self: *Input, io: std.Io) void {
+        if (self.gz) |*gz| gz.deinit();
+        self.file.close(io);
+    }
+};
+
 fn meta(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var buffer: [64 * 1024]u8 = undefined;
-    var input = file.reader(io, &buffer);
-    var reader = try mzml.StreamReader.init(allocator, &input.interface, .{ .payload = .skip });
+    var input: Input = undefined;
+    const source = try input.open(allocator, io, path);
+    defer input.close(io);
+    var reader = try mzml.StreamReader.init(allocator, source, .{ .payload = .skip });
     defer reader.deinit();
     const groups = (try reader.readHeader()).groups;
     var checksum: Checksum = .{};
@@ -531,11 +554,10 @@ fn meta(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
 }
 
 fn full(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var buffer: [64 * 1024]u8 = undefined;
-    var input = file.reader(io, &buffer);
-    var reader = try mzml.StreamReader.init(allocator, &input.interface, .{ .payload = .skip });
+    var input: Input = undefined;
+    const source = try input.open(allocator, io, path);
+    defer input.close(io);
+    var reader = try mzml.StreamReader.init(allocator, source, .{ .payload = .skip });
     defer reader.deinit();
     _ = try reader.readHeader();
     var decoded = mzml.DecodedArrays.init(allocator, .{});
@@ -549,11 +571,10 @@ fn full(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
 }
 
 fn events(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var buffer: [64 * 1024]u8 = undefined;
-    var input = file.reader(io, &buffer);
-    var stream = try mzml.Events.init(allocator, &input.interface, .{});
+    var input: Input = undefined;
+    const source = try input.open(allocator, io, path);
+    defer input.close(io);
+    var stream = try mzml.Events.init(allocator, source, .{});
     defer stream.deinit();
     var checksum: Checksum = .{};
     while (try stream.next()) |event| checksum.number(event.span.start);
@@ -562,11 +583,10 @@ fn events(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
 
 // Writing needs every record's Base64 text, so payloads are retained.
 fn copy(allocator: std.mem.Allocator, io: std.Io, path: []const u8, indexed: bool) !u64 {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var buffer: [64 * 1024]u8 = undefined;
-    var input = file.reader(io, &buffer);
-    var reader = try mzml.StreamReader.init(allocator, &input.interface, .{ .payload = .retain });
+    var input: Input = undefined;
+    const source = try input.open(allocator, io, path);
+    defer input.close(io);
+    var reader = try mzml.StreamReader.init(allocator, source, .{ .payload = .retain });
     defer reader.deinit();
     var output_buffer: [64 * 1024]u8 = undefined;
     var sink: std.Io.Writer.Hashing(std.hash.Wyhash) = .initHasher(.init(0), &output_buffer);
@@ -660,11 +680,10 @@ fn encodeOptionsFor(target: Target, role: ?mzml.model.ArrayRole, comptime T: typ
 
 // Decodes every record and writes it again with each array encoded for `target`.
 fn encode(allocator: std.mem.Allocator, io: std.Io, path: []const u8, target: Target, writer: *mzml.Writer) !void {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var buffer: [64 * 1024]u8 = undefined;
-    var input = file.reader(io, &buffer);
-    var reader = try mzml.StreamReader.init(allocator, &input.interface, .{});
+    var input: Input = undefined;
+    const source = try input.open(allocator, io, path);
+    defer input.close(io);
+    var reader = try mzml.StreamReader.init(allocator, source, .{});
     defer reader.deinit();
     var header_builder = mzml.Builder.init(allocator, .{});
     defer header_builder.deinit();
@@ -770,11 +789,10 @@ fn write(allocator: std.mem.Allocator, path: []const u8) !u64 {
 }
 
 fn mgfScan(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var buffer: [64 * 1024]u8 = undefined;
-    var input = file.reader(io, &buffer);
-    var reader = try mgf.Reader.init(allocator, &input.interface, .{});
+    var input: Input = undefined;
+    const source = try input.open(allocator, io, path);
+    defer input.close(io);
+    var reader = try mgf.Reader.init(allocator, source, .{});
     defer reader.deinit();
     var checksum: Checksum = .{};
     while (try reader.next()) |block| {
@@ -785,11 +803,10 @@ fn mgfScan(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
 }
 
 fn mgfValues(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var buffer: [64 * 1024]u8 = undefined;
-    var input = file.reader(io, &buffer);
-    var reader = try mgf.Reader.init(allocator, &input.interface, .{});
+    var input: Input = undefined;
+    const source = try input.open(allocator, io, path);
+    defer input.close(io);
+    var reader = try mgf.Reader.init(allocator, source, .{});
     defer reader.deinit();
     var mz: std.ArrayList(f64) = .empty;
     defer mz.deinit(allocator);
@@ -823,11 +840,10 @@ fn mgfBlockValues(allocator: std.mem.Allocator, block: *mgf.Block, mz: *std.Arra
 }
 
 fn mgfCopy(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var buffer: [64 * 1024]u8 = undefined;
-    var input = file.reader(io, &buffer);
-    var reader = try mgf.Reader.init(allocator, &input.interface, .{});
+    var input: Input = undefined;
+    const source = try input.open(allocator, io, path);
+    defer input.close(io);
+    var reader = try mgf.Reader.init(allocator, source, .{});
     defer reader.deinit();
     var output_buffer: [64 * 1024]u8 = undefined;
     var sink: std.Io.Writer.Hashing(std.hash.Wyhash) = .initHasher(.init(0), &output_buffer);
