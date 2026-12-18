@@ -1,6 +1,7 @@
 //! Internal shared copier for owned values and the builder.
 
 const std = @import("std");
+const Arena = @import("arena.zig");
 const cv = @import("../../cv/source.zig");
 const model = @import("../model.zig");
 const schema = @import("../schema.zig");
@@ -10,7 +11,7 @@ pub const Error = std.mem.Allocator.Error || error{LimitExceeded};
 pub const HeaderError = Error || error{MissingAttribute};
 
 pub const Copier = struct {
-    allocator: std.mem.Allocator,
+    arena: *Arena,
     remaining: usize,
     // The reader shares one attribute slice (a scope's namespace declarations) across many
     // nodes and parameters; the copy reuses its last copy while the same slice repeats, so a
@@ -21,7 +22,7 @@ pub const Copier = struct {
         const bytes = std.math.mul(usize, @sizeOf(T), count) catch return error.LimitExceeded;
         if (bytes > self.remaining) return error.LimitExceeded;
         self.remaining -= bytes;
-        return self.allocator.alloc(T, count);
+        return self.arena.take(T, count);
     }
 
     pub fn text(self: *Copier, source: []const u8) Error![]const u8 {

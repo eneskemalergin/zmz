@@ -40,7 +40,7 @@ fn Owned(comptime T: type, comptime Failure: type, comptime copyValue: fn (*copy
         pub fn init(allocator: std.mem.Allocator, source: T, limits: Limits) Failure!@This() {
             var arena: Arena = .init(allocator);
             errdefer arena.deinit();
-            var copier: copy.Copier = .{ .allocator = arena.allocator(), .remaining = limits.bytes };
+            var copier: copy.Copier = .{ .arena = &arena, .remaining = limits.bytes };
             const value = try copyValue(&copier, source);
             return .{ .arena = arena, .value = value };
         }

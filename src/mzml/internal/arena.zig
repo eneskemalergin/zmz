@@ -1,7 +1,7 @@
-//! A single-threaded bump arena for the reader's record and header storage. Zig 0.16's
-//! `std.heap.ArenaAllocator` is safe across threads and pays an atomic read-modify-write on every
-//! allocation; the reader allocates every node, parameter, and attribute of a record from one
-//! arena on one thread, so it uses this one instead.
+//! A single-threaded bump arena for records and headers: the reader's storage, owned copies, and the
+//! builder's. Zig 0.16's `std.heap.ArenaAllocator` is safe across threads and pays an atomic
+//! read-modify-write on every allocation; each of these allocates every node, parameter, and
+//! attribute from one arena on one thread, so they use this one instead.
 //!
 //! Memory comes from the child allocator in chunks; each allocation bumps the newest chunk. When
 //! it is full, the child allocator extends it in place if it can, and otherwise a new chunk is

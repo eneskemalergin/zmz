@@ -16,6 +16,7 @@ const model = @import("model.zig");
 const owned = @import("owned.zig");
 const schema = @import("schema.zig");
 const Writer = @import("writer.zig");
+const Arena = @import("internal/arena.zig");
 const copy = @import("internal/owned_copy.zig");
 
 const Builder = @This();
@@ -78,7 +79,7 @@ pub const Reencoding = struct {
     }
 };
 
-arena: std.heap.ArenaAllocator,
+arena: Arena,
 limits: owned.Limits,
 remaining: usize,
 // Counts resets, so arrays and reencodings from before one are refused.
@@ -95,7 +96,7 @@ pub fn deinit(self: *Builder) void {
 
 /// Invalidates all views and releases arena storage, ready for another record or header.
 pub fn reset(self: *Builder) void {
-    _ = self.arena.reset(.free_all);
+    self.arena.reset(0);
     self.remaining = self.limits.bytes;
     self.generation +%= 1;
 }
@@ -295,7 +296,7 @@ pub fn reencoding(self: *Builder, source: model.Header, targets: []const model.E
     const groups = try copier.alloc(cv.Group, total);
     @memcpy(groups[0..source_groups.len], source_groups);
     // Every group ID in use, including those of extra group lists, so each new ID is checked once.
-    var used_ids: std.heap.ArenaAllocator = .init(self.arena.child_allocator);
+    var used_ids: Arena = .init(self.arena.child);
     defer used_ids.deinit();
     var used: TextTable = .{};
     for (source_groups) |group| _ = try used.add(used_ids.allocator(), cv.idKey(group.id));
@@ -626,5 +627,5 @@ fn referencedGroup(ref: cv.GroupRef, id: []const u8, groups: []const cv.Group, w
 }
 
 fn makeCopier(self: *Builder) copy.Copier {
-    return .{ .allocator = self.arena.allocator(), .remaining = self.remaining };
+    return .{ .arena = &self.arena, .remaining = self.remaining };
 }
