@@ -1,4 +1,5 @@
-//! Gzip files: what the decompressor reads and refuses, and the readers and indexes over it.
+//! Gzip files: what the decompressor reads and refuses, what the compressor writes, and the
+//! readers, writers, and indexes over them.
 
 const std = @import("std");
 const zmz = @import("zmz");
@@ -293,4 +294,80 @@ test "[failure] - [gzip]: every index refuses a gzip file, and no reader takes o
         const expected: anyerror = if (route == .blocks) error.UnsupportedEncoding else error.InvalidXml;
         try std.testing.expectError(expected, digest(route, &input, null, &report));
     }
+}
+
+// Copies the indexed document, records and arrays as they are, or the peak list.
+fn copyInto(sink: *std.Io.Writer, which: enum { plain, indexed, blocks }) !void {
+    var input = std.Io.Reader.fixed(if (which == .blocks) PEAKS else INDEXED);
+    if (which == .blocks) {
+        var reader = try mgf.Reader.init(allocator, &input, .{});
+        defer reader.deinit();
+        var writer = mgf.Writer.init(sink);
+        try writer.copy(try reader.header());
+        while (try reader.next()) |block| try writer.copy(block);
+        try writer.copy(reader.trailer());
+        return writer.finish();
+    }
+    var reader = try mzml.StreamReader.init(allocator, &input, .{});
+    defer reader.deinit();
+    var writer = if (which == .indexed)
+        try mzml.Writer.initIndexed(allocator, sink, .{}, .{})
+    else
+        try mzml.Writer.init(allocator, sink, .{});
+    defer writer.deinit();
+    try writer.writeHeader((try reader.readHeader()).*);
+    while (try reader.nextItem()) |item| try writer.writeItem(item);
+    try writer.finish();
+}
+
+test "[integration] - [gzip]: every writer's file decompresses to what it writes plain" {
+    var gz = try gzip.Compressor.init(allocator, .fast);
+    defer gz.deinit();
+    inline for (.{ .plain, .indexed, .blocks }) |which| {
+        var plain: std.Io.Writer.Allocating = .init(allocator);
+        defer plain.deinit();
+        try copyInto(&plain.writer, which);
+        var file: std.Io.Writer.Allocating = .init(allocator);
+        defer file.deinit();
+        try copyInto(try gz.startWriter(&file.writer), which);
+        try gz.finishWriter();
+        // Zig's decoder reads the file, one member with no optional field.
+        try std.testing.expectEqualStrings("\x1f\x8b\x08\x00\x00\x00\x00\x00", file.written()[0..8]);
+        var input = std.Io.Reader.fixed(file.written());
+        var window: [std.compress.flate.max_window_len]u8 = undefined;
+        var std_decoder: std.compress.flate.Decompress = .init(&input, .gzip, &window);
+        const text = try std_decoder.reader.allocRemaining(allocator, .unlimited);
+        defer allocator.free(text);
+        try std.testing.expectEqualStrings(plain.written(), text);
+        try std.testing.expectEqual(plain.written().len, try read(file.written(), .{}));
+    }
+}
+
+test "[failure] - [gzip]: a full sink fails the write, and the storage starts over" {
+    var gz = try gzip.Compressor.init(allocator, .dense);
+    defer gz.deinit();
+    try std.testing.expectError(error.InvalidState, gz.finishWriter());
+    var small: [40]u8 = undefined;
+    for ([_]usize{ 4, small.len }) |room| {
+        var full = std.Io.Writer.fixed(small[0..room]);
+        if (gz.startWriter(&full)) |writer| {
+            try writer.writeAll("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            try std.testing.expectError(error.WriteFailed, gz.finishWriter());
+        } else |err| try std.testing.expectEqual(error.WriteFailed, err);
+        try std.testing.expectError(error.InvalidState, gz.finishWriter());
+    }
+    // More than the compressor holds at once, so a write fails before the end.
+    var noise: [128 * 1024]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(1);
+    prng.random().bytes(&noise);
+    var full = std.Io.Writer.fixed(&small);
+    try std.testing.expectError(error.WriteFailed, (try gz.startWriter(&full)).writeAll(&noise));
+    try std.testing.expectError(error.WriteFailed, gz.finishWriter());
+
+    var file: std.Io.Writer.Allocating = .init(allocator);
+    defer file.deinit();
+    _ = try gz.startWriter(&file.writer);
+    try gz.finishWriter();
+    try std.testing.expectEqual(0, try read(file.written(), .{}));
+    try std.testing.expectError(error.OutOfMemory, gzip.Compressor.init(std.testing.failing_allocator, .fast));
 }

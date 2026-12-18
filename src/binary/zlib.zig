@@ -28,6 +28,14 @@ pub const CompressError = error{ OutputTooSmall, OverlappingBuffers };
 /// between zipir versions; they always decode to the same values.
 pub const Preset = enum { fast, even, dense };
 
+fn presetOf(preset: Preset) zipir.Preset {
+    return switch (preset) {
+        .fast => .fast,
+        .even => .even,
+        .dense => .dense,
+    };
+}
+
 /// Reusable streaming decompression storage with one owner. Do not copy a live instance: a copy and
 /// the original would free the same state on deinit. Each `start` decodes one zlib stream, with the
 /// errors of `decompress`, in caller-sized pieces, so no buffer for the whole decoded stream is
@@ -195,11 +203,7 @@ pub const Compressor = struct {
     /// call this compressor while it writes.
     pub fn startWriter(self: *Compressor, destination: *std.Io.Writer) std.Io.Writer.Error!*std.Io.Writer {
         self.open = .none;
-        try self.state.init(destination, .{ .preset = switch (self.preset) {
-            .fast => .fast,
-            .even => .even,
-            .dense => .dense,
-        } });
+        try self.state.init(destination, .{ .preset = presetOf(self.preset) });
         self.open = .writer;
         return &self.state.writer;
     }
@@ -226,8 +230,8 @@ pub const Compressor = struct {
     }
 };
 
-/// Whole files compressed with gzip, streamed between a file and any reader that takes an
-/// `std.Io.Reader`. Offsets such a reader reports count decompressed bytes.
+/// Whole files compressed with gzip, streamed between a file and any reader or writer that takes an
+/// `std.Io.Reader` or `std.Io.Writer`. Offsets they report or write count decompressed bytes.
 pub const gzip = struct {
     /// `InvalidData` is a file that is not gzip or is damaged, or a member's header past 1 MiB;
     /// `LimitExceeded` more than `output_bytes`; `ReadFailed` a failure of the input itself.
@@ -293,6 +297,45 @@ pub const gzip = struct {
                 error.ReadFailed => error.ReadFailed,
                 else => error.InvalidData,
             };
+        }
+    };
+
+    /// Reusable compression storage, 430 KB, with one owner; as `Decompressor`, not to be copied.
+    pub const Compressor = struct {
+        allocator: std.mem.Allocator,
+        state: *zipir.gzip.Compressor,
+        preset: Preset,
+        // Null when no file is open.
+        destination: ?*std.Io.Writer = null,
+
+        const Self = @This();
+
+        pub fn init(allocator: std.mem.Allocator, preset: Preset) std.mem.Allocator.Error!Self {
+            return .{ .allocator = allocator, .state = try allocator.create(zipir.gzip.Compressor), .preset = preset };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.allocator.destroy(self.state);
+            self.* = undefined;
+        }
+
+        /// Starts one file in destination and returns the writer that takes its plain bytes; both
+        /// stay in use until `finishWriter`. A file left open by a failure is dropped. Write
+        /// errors are destination's.
+        pub fn startWriter(self: *Self, destination: *std.Io.Writer) std.Io.Writer.Error!*std.Io.Writer {
+            self.destination = null;
+            try self.state.init(destination, .{ .preset = presetOf(self.preset) });
+            self.destination = destination;
+            return &self.state.writer;
+        }
+
+        /// Writes the end of the file, its CRC-32 and length included, and flushes destination.
+        /// Without this call the file is cut short.
+        pub fn finishWriter(self: *Self) (std.Io.Writer.Error || error{InvalidState})!void {
+            const destination = self.destination orelse return error.InvalidState;
+            self.destination = null;
+            _ = try self.state.finish();
+            try destination.flush();
         }
     };
 };

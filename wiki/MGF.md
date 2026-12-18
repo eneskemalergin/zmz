@@ -131,7 +131,7 @@ defer block.deinit();
 | UTF-16 or UTF-32 | `UnsupportedEncoding` |
 | gzip, not decompressed | `UnsupportedEncoding` |
 
-- A `.mgf.gz` reads through the decompressor that [Reading](Reading#gzipped-files) shows.
+- A `.mgf.gz` reads through the decompressor that [Reading](Reading#gzipped-files) shows, and writes through the compressor under [Writing](Writing#gzipped-output).
 - A nested `BEGIN IONS` is one inside an open block; a stray `END IONS` is one outside any block.
 
 The reader stops at the first of these, or at an allocation failure, and saves a diagnostic with the line number and byte offset (`reader.diagnostic()`), in the same `[ZMZnnnn]` format as mzML's ([Errors and diagnostics](Errors-and-diagnostics)). For a truncated block the line is the open block's `BEGIN IONS`.

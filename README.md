@@ -157,7 +157,7 @@ zmz is in early development. Until 1.0 the API can change between versions. The 
 Not supported yet:
 
 - formats other than mzML, MGF, and imzML (mzPeak, SDRF, and ProForma are planned);
-- writing whole files as gzip, or looking records up in them; `.mzML.gz` and `.mgf.gz` are read forward;
+- looking records up in a gzip file; `.mzML.gz` and `.mgf.gz` are read and written forward;
 - in imzML, writing compressed arrays, the 8-bit and 16-bit integer types, or chromatograms, all of which are read;
 - the PSI-MS array encodings beyond zlib, Zstandard, and MS-Numpress (16-bit floats, null-terminated text, dictionary-encoded Zstandard, truncation): such a record still reads with its metadata, and decoding the array returns `UnsupportedEncoding`;
 - MGF lookup by `SCANS`;

@@ -30,6 +30,25 @@ stateDiagram-v2
 
 A forward-only sink cannot take anything back, so with `init` and `initIndexed` each list needs its exact record count when it opens, and a wrong count is `CountMismatch`. With `initFile`, the count may be `null`: the writer leaves a fixed-width placeholder and fills it in at `endList`. That is what makes one-pass filtering possible.
 
+### Gzipped output
+
+`zlib.gzip.Compressor` stands between the writer and the file. Give its writer to `init` or `initIndexed`, or to `mgf.Writer`, and end the gzip file after the document:
+
+```zig
+var gz = try mzml.zlib.gzip.Compressor.init(allocator, .fast); // 430 KB, reused from file to file
+defer gz.deinit();
+
+var writer = try mzml.Writer.initIndexed(allocator, try gz.startWriter(&file_writer.interface), .{}, .{});
+defer writer.deinit();
+// Write the document, then:
+try writer.finish();
+try gz.finishWriter(); // ends the gzip file and flushes file_writer
+```
+
+- `initFile` patches what it wrote earlier, which a compressed file does not allow, so it has no gzip form. An [imzML](imzML) pair's document is written that way too.
+- Index offsets and the SHA-1 checksum count the bytes of the document, not of the gzip file. They are right again once the file is decompressed.
+- `.fast`, `.even`, and `.dense` trade time for size, as for [arrays](Binary-arrays). Copying a 79 MB mzML file on one core takes 0.30 s plain, and 0.43, 0.68, or 0.80 s into a gzip file of 26.7, 25.2, or 25.0 MB. Its arrays are zlib already, so the gain is mostly in the metadata, and `.fast` has nearly all of it.
+
 ## Building a document
 
 This writes a complete indexed document with one spectrum. First, the smallest header that makes a valid file:

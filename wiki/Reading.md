@@ -208,4 +208,4 @@ const source = if (compressed) gz.startReader(&input.interface, .{}) else &input
 - Byte offsets in events and diagnostics count decompressed bytes. [Indexed access](Indexed-access) needs to seek in the file, so it refuses gzip (`UnsupportedSource`); decompress it first, [into memory](Indexed-access#a-gzip-file) or into a file.
 - Decompression runs beside the reading, on the same core. A 79 MB mzML file reads with every array in 0.39 s from its 25 MB gzip copy, and in 0.30 s plain.
 
-The same works for `Events`, for [MGF](MGF), and for the document of an [imzML](imzML) pair.
+The same works for `Events`, for [MGF](MGF), and for the document of an [imzML](imzML) pair. Writing one is under [Writing](Writing#gzipped-output).
