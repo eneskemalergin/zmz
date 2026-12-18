@@ -179,6 +179,9 @@ pub const Cursor = struct {
     attribute_ranges: std.ArrayList(AttributeRange) = .empty,
     namespace_declarations: std.ArrayList(NamespaceDeclaration) = .empty,
     attributes: std.ArrayList(Attribute) = .empty,
+    // How the attribute at each place of a tag opened when its name was last read; at first one that
+    // is valid like the rest, so that whatever equals one of them is.
+    openings: [8]Opening = @splat(.of("id=\"            ".*, 4)),
     open_names: std.ArrayList(u8) = .empty,
     namespace_bytes: std.ArrayList(u8) = .empty,
     namespace_bindings: std.ArrayList(NamespaceBinding) = .empty,
@@ -398,7 +401,7 @@ pub const Cursor = struct {
         const opening = whitespaceRun(bytes[0..@min(bytes.len, TEXT_CHUNK_BYTES)]);
         if (opening == bytes.len or bytes[opening] != '<') return null;
         inline for (shapes, 0..) |shape, i| {
-            if (std.mem.startsWith(u8, bytes[opening + 1 ..], shape.name)) {
+            if (bytes.len - opening > shape.name.len and std.mem.eql(u8, bytes[opening + 1 ..][0..shape.name.len], shape.name)) {
                 const taken = plainAttributes(shape.attributes, bytes, opening + 1 + shape.name.len, values) orelse return null;
                 if (taken.count > self.max_attributes or taken.end - opening > self.max_attribute_bytes) return null;
                 if (!self.mzml_is_default) return null;
@@ -897,23 +900,35 @@ pub const Cursor = struct {
             }
             if (position == unspaced or count == room) return false;
             const name_start = position;
-            const name = bufferedName(bytes, name_start) orelse return false;
-            if (std.mem.eql(u8, name, "xmlns")) return false;
+            const name, const quote = opening: {
+                // Tag after tag repeats the attribute it has at each place, so its opening is
+                // compared at once with the one read there last.
+                const last = &self.openings[count % self.openings.len];
+                if (bytes.len - position >= Opening.WIDTH and last.starts(bytes[position..][0..Opening.WIDTH].*)) {
+                    position += last.len;
+                    break :opening .{ bytes[name_start..][0 .. last.len - 2], bytes[position - 1] };
+                }
+                const found = bufferedName(bytes, name_start) orelse return false;
+                if (std.mem.eql(u8, found, "xmlns")) return false;
+                position += found.len;
+                while (position < bytes.len and isXmlWhitespace(bytes[position])) position += 1;
+                if (position == bytes.len or bytes[position] != '=') return false;
+                position += 1;
+                while (position < bytes.len and isXmlWhitespace(bytes[position])) position += 1;
+                if (position == bytes.len) return false;
+                const mark = bytes[position];
+                if (mark != '\'' and mark != '"') return false;
+                position += 1;
+                if (position - name_start == found.len + 2 and found.len + 2 <= Opening.WIDTH and bytes.len - name_start >= Opening.WIDTH)
+                    last.* = .of(bytes[name_start..][0..Opening.WIDTH].*, found.len + 2);
+                break :opening .{ found, mark };
+            };
             // Names of one tag nearly always differ in length or first byte (mzML's `cvRef` and
             // `value`, `accession` and `unitCvRef`), so those two are compared before the bytes.
             for (attributes[0..count]) |*previous| {
                 const other = previous.name.raw;
                 if (other.len == name.len and other[0] == name[0] and std.mem.eql(u8, other, name)) return false;
             }
-            position += name.len;
-            while (position < bytes.len and isXmlWhitespace(bytes[position])) position += 1;
-            if (position == bytes.len or bytes[position] != '=') return false;
-            position += 1;
-            while (position < bytes.len and isXmlWhitespace(bytes[position])) position += 1;
-            if (position == bytes.len) return false;
-            const quote = bytes[position];
-            if (quote != '\'' and quote != '"') return false;
-            position += 1;
             const value_start = position;
             position += ordinaryAttributeRun(bytes[position..], quote);
             if (position != bytes.len and bytes[position] == '&') {
@@ -1772,20 +1787,17 @@ pub inline fn copyShort(destination: [*]u8, source: []const u8) void {
     }
 }
 
-// An attribute's opening as writers write it: a space, its name, `=`, and a quote.
+// What an attribute opens with, up to its value's quote, compared in one step.
 const Opening = struct {
     bytes: @Vector(WIDTH, u8),
     // One bit for each byte past the opening's end, which a comparison leaves out.
     past: u16,
     len: usize,
-    slot: usize,
 
     const WIDTH = 16;
 
-    fn init(comptime attribute: PlainElement.Attribute) Opening {
-        const text = " " ++ attribute.name ++ "=\"";
-        const padding: [WIDTH - text.len]u8 = @splat(0);
-        return .{ .bytes = (text ++ padding).*, .past = @truncate(~@as(u32, 0) << text.len), .len = text.len, .slot = attribute.slot };
+    inline fn of(bytes: @Vector(WIDTH, u8), len: usize) Opening {
+        return .{ .bytes = bytes, .past = @truncate(~@as(u32, 0) << @intCast(len)), .len = len };
     }
 
     inline fn starts(self: *const Opening, bytes: @Vector(WIDTH, u8)) bool {
@@ -1801,13 +1813,17 @@ fn plainAttributes(
     values: []?[]const u8,
 ) ?struct { end: usize, count: usize } {
     // Listed twice, so a search from any of them passes all without starting over.
-    const openings = comptime openings: {
+    const openings, const slots = comptime openings: {
         var result: [2 * attributes.len]Opening = undefined;
+        var places: [attributes.len]usize = undefined;
         for (attributes, 0..) |attribute, i| {
-            result[i] = .init(attribute);
-            result[i + attributes.len] = .init(attribute);
+            const text = " " ++ attribute.name ++ "=\"";
+            const padding: [Opening.WIDTH - text.len]u8 = @splat(0);
+            result[i] = .of((text ++ padding).*, text.len);
+            result[i + attributes.len] = result[i];
+            places[i] = attribute.slot;
         }
-        break :openings result;
+        break :openings .{ result, places };
     };
     @memset(values, null);
     var at = name_end;
@@ -1823,12 +1839,12 @@ fn plainAttributes(
                 if (openings[i].starts(start)) break if (i < attributes.len) i else i - attributes.len;
             } else return null;
         }
-        const opening = &openings[next];
-        if (values[opening.slot] != null) return null;
-        const value_start = at + opening.len;
+        const slot = slots[next];
+        if (values[slot] != null) return null;
+        const value_start = at + openings[next].len;
         at = value_start + ordinaryAttributeRun(bytes[value_start..], '"');
         if (at == bytes.len or bytes[at] != '"') return null;
-        values[opening.slot] = bytes[value_start..at];
+        values[slot] = bytes[value_start..at];
         at += 1;
         count += 1;
         next = if (next + 1 == attributes.len) 0 else next + 1;
@@ -3135,6 +3151,8 @@ test "[property] - [mzML XML cursor]: an element taken in place equals its event
         .{ .text = "<cvParam name='a'/>", .quote = '\'' },
         .{ .text = "<cvParam name='a&amp;b'/>" },
         .{ .text = "<cvParam name='a<b'/>" },
+        .{ .text = "<cvParam name='a& value='1'/>" },
+        .{ .text = "<cvParam name='a< value='1'/>" },
         .{ .text = "<cvParam name='\xc2\xb5'/>" },
         .{ .text = "<cvParam name='a\nb'/>" },
         .{ .text = "<cvParam name='a\x01'/>" },
@@ -3156,7 +3174,7 @@ test "[property] - [mzML XML cursor]: an element taken in place equals its event
         defer std.testing.allocator.free(source);
         std.mem.replaceScalar(u8, source, '\'', case.quote);
         const tag_end = case.root.len + case.text.len;
-        for ([_]struct { usize, usize }{ .{ 64, 1024 }, .{ 2, 1024 }, .{ 64, 70 } }) |limits| for (case.root.len + 1..source.len + 1) |end| {
+        for ([_]struct { usize, usize }{ .{ 64, 1024 }, .{ 2, 1024 }, .{ 64, 70 }, .{ 64, 40 } }) |limits| for (case.root.len + 1..source.len + 1) |end| {
             var input = std.Io.Reader.fixed(source);
             var event_input = std.Io.Reader.fixed(source);
             var cursor = try Cursor.init(std.testing.allocator, &input, limits[0], 1024);
@@ -3199,6 +3217,86 @@ test "[property] - [mzML XML cursor]: an element taken in place equals its event
             try std.testing.expectEqual(reference.offset, cursor.offset);
             try std.testing.expectEqual(reference.xml_rule, cursor.xml_rule);
         };
+    }
+}
+
+test "[property] - [mzML XML cursor]: an attribute reads the same after any other at its place" {
+    // Each tag is read after every other one, whose attributes may open alike, longer, or not at all.
+    // The other comes twice: storage for its attributes grows the first time, outside the buffer.
+    const tags = [_][]const u8{
+        "<a id='1' name=\"2\"/>",    "<a id=\"1\" name='2'/>",                                         "<a id = '1'  name\t=\n\"2\"/>",
+        "<a idx='1' names='2'/>",    "<a i='1' defaultArrayLength='2'/>",                              "<a defaultArrayLen='1' id='2'/>",
+        "<a>",                       "<a a='' b='' c='' d='' e='' f='' g='' h='' i='' id='' name=''>", "<a id='1' id='2'/>",
+        "<a id='1'name='2'/>",       "<a id=1/>",                                                      "<a \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00/>",
+        "<a xmlns='urn:x' id='1'/>", "<a id=\"            \"/>",                                       "<a id = '1' b=/>",
+        "<a id='1' b=/>",
+    };
+    for (tags) |before| for (tags) |tag| {
+        var source: [512]u8 = undefined;
+        const bytes = try std.fmt.bufPrint(&source, "<r>{s}{s}{s}<end  of='the' input='here'/>", .{ before, before, tag });
+        var whole = std.Io.Reader.fixed(bytes);
+        var buffer: [1]u8 = undefined;
+        // Read a byte at a time, a tag is never whole in the buffer.
+        var pieces: std.testing.Reader = .init(&buffer, &.{.{ .buffer = bytes }});
+        var cursor = try Cursor.init(std.testing.allocator, &whole, 64, 1024);
+        defer cursor.deinit();
+        var reference = try Cursor.init(std.testing.allocator, &pieces.interface, 64, 1024);
+        defer reference.deinit();
+        for (0..10) |_| {
+            const expected: ?Error = if (reference.advanceFragment(false)) null else |err| err;
+            const failure: ?Error = if (cursor.advanceFragment(false)) null else |err| err;
+            try std.testing.expectEqual(expected, failure);
+            try std.testing.expectEqualDeep(reference.current, cursor.current);
+            try std.testing.expectEqual(reference.offset, cursor.offset);
+            try std.testing.expectEqual(reference.xml_rule, cursor.xml_rule);
+            if (failure != null) break;
+        }
+    };
+}
+
+test "[edge] - [mzML XML cursor]: a value with a reference is decoded however much longer it is than any before" {
+    var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer source.deinit();
+    const lengths = [_]usize{ 0, 0, 40, 300, 5000, 1, 70_000 };
+    try source.writer.writeAll("<r>");
+    for (lengths) |length| {
+        try source.writer.writeAll("<a v='&lt;");
+        try source.writer.splatByteAll('x', length);
+        try source.writer.writeAll("&#62;'/>");
+    }
+    var input = std.Io.Reader.fixed(source.written());
+    var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024 * 1024);
+    defer cursor.deinit();
+    try cursor.advanceFragment(false);
+    for (lengths) |length| {
+        try cursor.advanceFragment(false);
+        const value = cursor.current.?.data.start_element.attributes[0].value;
+        try std.testing.expectEqual(length + 2, value.len);
+        try std.testing.expect(value[0] == '<' and value[length + 1] == '>' and std.mem.allEqual(u8, value[1..][0..length], 'x'));
+        try cursor.advanceFragment(false);
+    }
+}
+
+test "[edge] - [mzML XML cursor]: an element is taken in place only where markup comes next" {
+    const shapes = [_]PlainElement{.{ .name = "cv", .attributes = &.{.{ .name = "id", .slot = 0 }} }};
+    const State = enum { ready, empty_element, open_cdata, open_text, borrowed_text, deepest, two_byte_characters, peeked };
+    for (std.enums.values(State)) |state| {
+        var input = std.Io.Reader.fixed("<mzML xmlns='" ++ NAMESPACE ++ "'><cv id=\"MS\"/></mzML>                        ");
+        var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+        defer cursor.deinit();
+        try cursor.advance(false);
+        switch (state) {
+            .ready => {},
+            .empty_element => cursor.pending_empty = true,
+            .open_cdata => cursor.in_cdata = true,
+            .open_text => cursor.chunk_used = 1,
+            .borrowed_text => cursor.source.borrowed_len = 1,
+            .deepest => cursor.depth = MAX_DEPTH,
+            .two_byte_characters => cursor.source.encoding = .utf16_le,
+            .peeked => _ = try cursor.source.peekCodepoint(),
+        }
+        var values: [1]?[]const u8 = undefined;
+        try std.testing.expectEqual(@as(?usize, if (state == .ready) 0 else null), cursor.takePlainElement(&shapes, &values));
     }
 }
 
