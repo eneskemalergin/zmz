@@ -104,7 +104,6 @@ pub fn read(self: *Ibd, place: External, output: *DecodedArrays) ReadError!Decod
     errdefer output.reset();
     output.busy = true;
     defer output.busy = false;
-    try self.check(.read_array);
     try self.fill(place, output, 0);
     try self.check(.read_array);
     output.complete();
@@ -167,8 +166,8 @@ const Hasher = union(ChecksumKind) {
     }
 };
 
-/// Fails with `StaleSource` when a file source is not the file that was opened. For the readers
-/// of this namespace, which check once before a record's arrays and once after.
+/// Fails with `StaleSource` when a file source is not the file that was opened, whenever it changed.
+/// For the readers of this namespace, which check once after a record's arrays.
 pub fn check(self: *Ibd, operation: Diagnostic.Operation) (std.Io.File.StatError || error{StaleSource})!void {
     seekable.check(self.source, self.stamp) catch |err| {
         if (self.failure == null) self.failure = Diagnostic.init(err, operation, .binary, .none);
@@ -177,8 +176,20 @@ pub fn check(self: *Ibd, operation: Diagnostic.Operation) (std.Io.File.StatError
 }
 
 /// Adds one array to the results `output` is collecting, at `source_position`. For the readers of
-/// this namespace: the caller has reset `output`, holds it busy, and completes it.
+/// this namespace: the caller has reset `output`, holds it busy, checks the file after the last
+/// array, and completes `output`.
 pub fn fill(self: *Ibd, place: External, output: *DecodedArrays, source_position: usize) ReadError!void {
+    self.readInto(place, output, source_position) catch |err| {
+        // A file that changed is why a read of it fails, whatever the failure looks like.
+        const report = self.failure;
+        self.failure = null;
+        try self.check(.read_array);
+        self.failure = report;
+        return err;
+    };
+}
+
+fn readInto(self: *Ibd, place: External, output: *DecodedArrays, source_position: usize) ReadError!void {
     errdefer |err| if (self.failure == null) {
         self.failure = Diagnostic.init(err, .read_array, .binary, switch (@as(anyerror, err)) {
             error.LimitExceeded => if (output.failure) |failure| switch (failure.detail) {

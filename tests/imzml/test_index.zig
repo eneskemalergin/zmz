@@ -384,7 +384,7 @@ test "[failure] - [imzML index]: an allocator cannot call back into the index it
     try std.testing.expectEqual(null, index.diagnostic());
 }
 
-test "[failure] - [imzML index]: checks the binary file once before a pixel's arrays and once after" {
+test "[failure] - [imzML index]: checks the binary file once after a pixel's arrays, and when reading one fails" {
     var pair = try imagePair(std.testing.allocator);
     defer pair.deinit();
     var directory = std.testing.tmpDir(.{});
@@ -400,23 +400,26 @@ test "[failure] - [imzML index]: checks the binary file once before a pixel's ar
 
     source.restart(null);
     try index.read(0, &decoded);
-    try std.testing.expectEqual(@as(usize, 2), source.calls);
+    try std.testing.expectEqual(@as(usize, 1), source.calls);
     try std.testing.expectEqual(@as(usize, 2), source.reads);
     source.restart(null);
     _ = (try index.readArray(0, .mz, &decoded)).?;
-    try std.testing.expectEqual(@as(usize, 2), source.calls);
+    try std.testing.expectEqual(@as(usize, 1), source.calls);
     try std.testing.expectEqual(@as(usize, 1), source.reads);
     // Looking a pixel up reads nothing.
     source.restart(null);
     _ = index.find(.{ .x = 1, .y = 1 }).?;
     _ = index.place(0, .mz).?;
     try std.testing.expectEqual(@as(usize, 0), source.calls + source.reads);
-    for (1..3) |fail_at| {
-        source.restart(fail_at);
+    // A file that changed, and one cut short, whose first array cannot be read.
+    for ([_]usize{ 2, 1 }) |reads| {
+        source.restart(1);
+        if (reads == 1) try binary.setLength(std.testing.io, 20);
         try std.testing.expectError(error.StaleSource, index.read(0, &decoded));
-        try std.testing.expectEqual(fail_at, source.calls);
-        try std.testing.expectEqual(@as(usize, if (fail_at == 1) 0 else 2), source.reads);
+        try std.testing.expectEqual(@as(usize, 1), source.calls);
+        try std.testing.expectEqual(reads, source.reads);
         try std.testing.expectEqual(@as(usize, 0), decoded.len());
+        try std.testing.expectEqual(imzml.Diagnostic.Id.source_changed, index.diagnostic().?.id);
         try std.testing.expectEqual(@as(usize, 0), index.diagnostic().?.record.?.ordinal);
     }
 }

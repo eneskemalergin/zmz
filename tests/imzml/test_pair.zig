@@ -708,7 +708,7 @@ test "[failure] - [imzML binary file]: refuses a file that changed since it was 
     try std.testing.expectError(error.UnsupportedSource, imzml.Ibd.open(not_a_file));
 }
 
-test "[failure] - [imzML reading]: checks the binary file once before a record's arrays and once after" {
+test "[failure] - [imzML reading]: checks the binary file once after a record's arrays, and when reading one fails" {
     var pair = try processedPair(std.testing.allocator);
     defer pair.deinit();
     var directory = std.testing.tmpDir(.{});
@@ -721,8 +721,9 @@ test "[failure] - [imzML reading]: checks the binary file once before a record's
     var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
     defer decoded.deinit();
 
-    // Two checks around the two arrays of a record, and none for a record read without them.
-    for ([_]?usize{ null, 1, 2 }) |fail_at| {
+    // One check for the two arrays of a record, and none for a record read without them.
+    const Change = enum { none, other_size, cut_short };
+    for ([_]Change{ .none, .other_size, .cut_short }) |change| {
         var input = std.Io.Reader.fixed(pair.document.items);
         var reader = try imzml.Reader.init(std.testing.allocator, &input, .{ .file = .{ .handle = file, .io = io } }, .{});
         defer reader.deinit();
@@ -731,19 +732,21 @@ test "[failure] - [imzML reading]: checks the binary file once before a record's
         source.restart(null);
         _ = (try reader.next(null)).?;
         try std.testing.expectEqual(@as(usize, 0), source.calls + source.reads);
-        source.restart(fail_at);
+        source.restart(if (change == .other_size) 1 else null);
+        // Whenever a file changed, its arrays are refused, as is one that cannot be read for it.
+        if (change == .cut_short) try file.setLength(std.testing.io, 20);
         const result = reader.next(&decoded);
-        if (fail_at) |at| {
-            // A file that changed is refused before anything is read from it, and one that
-            // changes while it is read is refused after.
+        if (change != .none) {
             try std.testing.expectError(error.StaleSource, result);
-            try std.testing.expectEqual(at, source.calls);
-            try std.testing.expectEqual(@as(usize, if (at == 1) 0 else 2), source.reads);
+            try std.testing.expectEqual(@as(usize, 1), source.calls);
+            try std.testing.expectEqual(@as(usize, if (change == .cut_short) 1 else 2), source.reads);
             try std.testing.expectEqual(@as(usize, 0), decoded.len());
-            try std.testing.expectEqual(@as(usize, 1), reader.diagnostic().?.record.?.ordinal);
+            const report = reader.diagnostic().?;
+            try std.testing.expectEqual(imzml.Diagnostic.Id.source_changed, report.id);
+            try std.testing.expectEqual(@as(usize, 1), report.record.?.ordinal);
         } else {
             _ = (try result).?;
-            try std.testing.expectEqual(@as(usize, 2), source.calls);
+            try std.testing.expectEqual(@as(usize, 1), source.calls);
             try std.testing.expectEqual(@as(usize, 2), source.reads);
             try std.testing.expectEqualSlices(f64, &MZ_B, decoded.get(0).?.values.float64);
         }

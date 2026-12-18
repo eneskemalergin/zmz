@@ -341,7 +341,6 @@ fn readRoles(self: *IndexedReader, at: usize, roles: []const Role, output: *Deco
         self.failure.?.operation = .lookup;
         self.failure.?.record = .of(.spectrum, at);
     }
-    try self.binary.check(.lookup);
     for (roles) |role| {
         const found = self.place(at, role) orelse continue;
         errdefer self.binary.failure.?.array_position = @intFromEnum(role);

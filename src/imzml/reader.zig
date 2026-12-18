@@ -174,7 +174,6 @@ fn decode(self: *Reader, record: model.Record, groups: []const cv.Group, output:
         if (node.child(.binary)) |element| if (element.text) |text| {
             if (std.mem.trim(u8, text, cv.XML_WHITESPACE).len != 0) return error.InvalidStructure;
         };
-        if (!external) try binary.check(.read_array);
         external = true;
         try binary.fill(place, output, position);
     };
