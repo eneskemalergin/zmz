@@ -71,6 +71,28 @@ pub fn allocator(self: *Arena) std.mem.Allocator {
     return .{ .ptr = self, .vtable = &vtable };
 }
 
+/// What `allocator().alloc` gives, without the calls through that interface: the reader takes
+/// every node, parameter, and attribute of a record this way.
+pub fn take(self: *Arena, comptime T: type, count: usize) error{OutOfMemory}![]T {
+    comptime std.debug.assert(@alignOf(T) <= 16);
+    if (count == 0) return &.{};
+    const size = std.math.mul(usize, @sizeOf(T), count) catch return error.OutOfMemory;
+    const bytes = place: {
+        if (self.chunks) |chunk| {
+            // Chunks are aligned to 16 bytes, so an aligned offset is an aligned address.
+            const start = std.mem.alignForward(usize, self.end, @alignOf(T));
+            if (start <= chunk.size and size <= chunk.size - start) {
+                self.end = start + size;
+                break :place chunk.bytes() + start;
+            }
+        }
+        break :place self.allocInNewChunk(size, .of(T)) orelse return error.OutOfMemory;
+    };
+    const result = @as([*]T, @ptrCast(@alignCast(bytes)))[0..count];
+    @memset(result, undefined);
+    return result;
+}
+
 const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
 
 fn alloc(context: *anyopaque, len: usize, alignment: Alignment, ret_addr: usize) ?[*]u8 {

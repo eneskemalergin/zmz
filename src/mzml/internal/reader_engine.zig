@@ -316,7 +316,8 @@ fn readHeaderInner(self: *Engine) Error!void {
     if (try self.kind() != .mzml) return error.InvalidStructure;
     self.scopes[self.scope_count] = try self.captureScope();
     self.scope_count += 1;
-    var document = try self.startNodeFor(&self.header_store, .mzml, true);
+    var document: model.Node = .{ .kind = .mzml };
+    try self.startNodeFor(&document, &self.header_store, true);
     try self.cursor.advance(false);
     const sections = schema.children(.mzml);
     var seen = std.EnumSet(model.Kind).initEmpty();
@@ -345,7 +346,7 @@ fn readHeaderInner(self: *Engine) Error!void {
         };
         if (kind_value == .run) break;
         seen.insert(kind_value);
-        try metadata.append(self.allocator, try self.parseNodeFor(&self.header_store, 1, true, self.options.payload, .tree));
+        try self.parseNodeFor(try metadata.addOne(self.allocator), &self.header_store, kind_value, 1, true, self.options.payload, .tree);
         if (content.items.len != 0) try content.append(self.allocator, .{ .children = 1 });
     }
     document.params = try self.header_store.copy(cv.Entry, self.param_scratch.items);
@@ -354,7 +355,8 @@ fn readHeaderInner(self: *Engine) Error!void {
     document.content = try saveContent(&self.header_store, content.items);
     content.clearRetainingCapacity();
     metadata.clearRetainingCapacity();
-    var run = try self.startNodeFor(&self.header_store, .run, true);
+    var run: model.Node = .{ .kind = .run };
+    try self.startNodeFor(&run, &self.header_store, true);
     self.scopes[self.scope_count] = try self.captureScope();
     self.scope_count += 1;
     try self.cursor.advance(false);
@@ -373,7 +375,7 @@ fn readHeaderInner(self: *Engine) Error!void {
         const kind_value = self.childKind(.run);
         if (kind_value != null and kind_value != .source_file_ref_list) break;
         if (kind_value == .source_file_ref_list and metadata.items.len == 0) {
-            try metadata.append(self.allocator, try self.parseNodeFor(&self.header_store, 1, true, self.options.payload, .tree));
+            try self.parseNodeFor(try metadata.addOne(self.allocator), &self.header_store, .source_file_ref_list, 1, true, self.options.payload, .tree);
             if (content.items.len != 0) try content.append(self.allocator, .{ .children = 1 });
         } else {
             if (content.items.len == 0) try self.startContent(&content, param_count, metadata.items.len);
@@ -411,7 +413,8 @@ fn openList(self: *Engine) Error!void {
         .chromatogram_list => if (self.header.chromatogram_list != null) return error.InvalidStructure else &self.header.chromatogram_list,
         else => return error.InvalidStructure,
     };
-    const node = try self.startNodeFor(&self.header_store, kind_value, true);
+    var node: model.Node = .{ .kind = kind_value };
+    try self.startNodeFor(&node, &self.header_store, true);
     slot.* = .{ .attributes = node.attributes, .declared_count = try self.integerAttribute(node, .count) };
     self.active_list = kind_value;
     self.position = .list_start;
@@ -438,7 +441,7 @@ fn nextItemInner(self: *Engine, comptime retention: Retention, comptime retain_x
                 self.position = .run;
                 return .list_end;
             }
-            _ = self.childKind(list_kind) orelse
+            const kind_value = self.childKind(list_kind) orelse
                 return .{ .xml = try self.readXml(&self.record_store, retain_xml) };
             const list = if (list_kind == .spectrum_list) &self.header.spectrum_list.? else &self.header.chromatogram_list.?;
             const ordinal = list.observed_count;
@@ -446,7 +449,8 @@ fn nextItemInner(self: *Engine, comptime retention: Retention, comptime retain_x
                 self.capture(err, .metadata, .none);
                 self.failure.?.record = .{ .kind = if (list_kind == .spectrum_list) .spectrum else .chromatogram, .ordinal = ordinal };
             }
-            const node = try self.parseNodeFor(&self.record_store, 1, false, self.options.payload, retention);
+            var node: model.Node = undefined;
+            try self.parseNodeFor(&node, &self.record_store, kind_value, 1, false, self.options.payload, retention);
             list.observed_count = std.math.add(usize, list.observed_count, 1) catch return error.LimitExceeded;
             return .{ .record = try self.recordOf(node) };
         },
@@ -487,7 +491,7 @@ fn nextItemInner(self: *Engine, comptime retention: Retention, comptime retain_x
     if (self.header.indexed) {
         inline for (.{ model.Kind.index_list, .index_list_offset, .file_checksum }, 0..) |expected, i| {
             if (try self.kind() != expected) return error.InvalidStructure;
-            self.index_trailer[i] = try self.parseNodeFor(&self.header_store, 1, true, self.options.payload, .tree);
+            try self.parseNodeFor(&self.index_trailer[i], &self.header_store, expected, 1, true, self.options.payload, .tree);
         }
         try self.consumeEnd(.indexed_mzml, true);
     }
@@ -497,10 +501,10 @@ fn nextItemInner(self: *Engine, comptime retention: Retention, comptime retain_x
 }
 
 fn consumeEnd(self: *Engine, kind_value: model.Kind, advance: bool) Error!void {
-    const event = self.cursor.current orelse return error.UnexpectedEnd;
-    if (event.data != .end_element or
-        !std.mem.eql(u8, event.data.end_element.name.expanded.local, kind_value.xmlName()))
-        return error.InvalidStructure;
+    const event = if (self.cursor.current) |*current| current else return error.UnexpectedEnd;
+    if (event.data != .end_element) return error.InvalidStructure;
+    // The cursor matches every end tag with its element, and what was inside this one is read.
+    std.debug.assert(std.mem.eql(u8, event.data.end_element.name.expanded.local, kind_value.xmlName()));
     if (kind_value == .run) self.header.run.end_offset = event.span.end;
     if (kind_value == .mzml) self.header.document.end_offset = event.span.end;
     if (advance) try self.cursor.advance(false);
@@ -514,7 +518,7 @@ fn knownKind(self: *Engine) ?model.Kind {
     const event = if (self.cursor.current) |*current| current else return null;
     if (event.data != .start_element) return null;
     const name = &event.data.start_element.name.expanded;
-    if (!std.mem.eql(u8, name.namespace_uri orelse "", self.cursor.mzml_namespace)) return null;
+    if (!self.cursor.isMzml(name)) return null;
     const value = schema.kindOf(name.local) orelse return null;
     self.current_kind = value;
     return value;
@@ -522,7 +526,8 @@ fn knownKind(self: *Engine) ?model.Kind {
 
 fn childKind(self: *Engine, parent: model.Kind) ?model.Kind {
     const value = self.knownKind() orelse return null;
-    return if (schema.CHILD_KINDS.get(parent).allowed.contains(value)) value else null;
+    if (!schema.CHILD_KINDS.get(parent).allowed.contains(value)) return null;
+    return value;
 }
 
 fn firstChildKind(self: *Engine, parent: model.Kind, seen: std.EnumSet(model.Kind)) ?model.Kind {
@@ -583,7 +588,8 @@ pub fn readFragment(
         const id = start.attributeRaw("id") orelse return try self.attributeError(error.MissingAttribute, .id);
         if (!std.mem.eql(u8, id.value, expected.id)) return error.InvalidIndex;
     }
-    var node = try self.parseNodeFor(&self.record_store, 1, complete, self.options.payload, .tree);
+    var node: model.Node = undefined;
+    try self.parseNodeFor(&node, &self.record_store, expected.kind, 1, complete, self.options.payload, .tree);
     if (complete) {
         for (0..ancestors) |_| {
             if ((self.cursor.current orelse return error.UnexpectedEnd).data != .end_element)
@@ -639,7 +645,7 @@ pub fn parseFooter(
     var nodes: [2]model.Node = .{ .{ .kind = .index_list_offset }, .{ .kind = .file_checksum } };
     for (&nodes) |*node| {
         if (try reader.kind() != node.kind) return error.InvalidStructure;
-        node.* = try reader.parseNodeFor(&reader.header_store, 1, true, reader.options.payload, .tree);
+        try reader.parseNodeFor(node, &reader.header_store, node.kind, 1, true, reader.options.payload, .tree);
         try shiftOffsets(node, physical_start - prefix_length);
     }
     try reader.consumeEnd(.indexed_mzml, true);
@@ -728,22 +734,19 @@ fn shiftOffsets(node: *model.Node, delta: u64) Error!void {
 
 // --- Element parsing ---
 
-fn startNodeFor(self: *Engine, storage: *Storage, kind_value: model.Kind, comptime retain: bool) Error!model.Node {
+// Reads the current start tag into a node that has only its kind.
+fn startNodeFor(self: *Engine, node: *model.Node, storage: *Storage, comptime retain: bool) Error!void {
     if (storage.nodes == self.options.limits.nodes) return try self.limitError(.metadata, .nodes, self.options.limits.nodes, null);
     storage.nodes += 1;
     const event = if (self.cursor.current) |*current| current else return error.UnexpectedEnd;
-    const attributes = try self.copyAttributes(
+    node.start_offset = event.span.start;
+    node.content_offset = event.span.end;
+    node.attributes = try self.copyAttributes(
         storage,
         &event.data.start_element,
-        kind_value == .referenceable_param_group or kind_value == .spectrum or kind_value == .chromatogram,
+        node.kind == .referenceable_param_group or node.kind == .spectrum or node.kind == .chromatogram,
         retain,
     );
-    return .{
-        .kind = kind_value,
-        .attributes = attributes,
-        .start_offset = event.span.start,
-        .content_offset = event.span.end,
-    };
 }
 
 // Memory a record's storage and scratch lists keep for the next record. Above a normal record's
@@ -811,33 +814,35 @@ const TextSource = struct {
     }
 };
 
+// Reads into `node` the element whose start is current, of the kind the caller found it to be.
 fn parseNodeFor(
     self: *Engine,
+    node: *model.Node,
     storage: *Storage,
+    kind_value: model.Kind,
     depth: usize,
     advance_after: bool,
     payload: Payload,
     comptime retention: Retention,
-) Error!model.Node {
+) Error!void {
     if (depth > schema.MAX_DEPTH) return try self.limitError(.metadata, .depth, schema.MAX_DEPTH, depth);
-    const kind_value = try self.kind();
     if (kind_value == .binary_data_array) {
         // A hint only: an absent or invalid value gives none, and is never an error here.
         const declared = if (payload == .retain) self.cursor.current.?.data.start_element.attribute(null, "encodedLength") else null;
         self.encoded_length = if (declared) |attribute| cv.parseInteger(usize, attribute.value) catch null else null;
     }
     const array_position = storage.arrays;
-    var node: model.Node = .{ .kind = kind_value };
+    node.* = .{ .kind = kind_value };
     errdefer |err| if (kind_value == .binary_data_array and storage == &self.record_store) {
         self.capture(err, .metadata, .none);
         if (node.end_offset == 0 or self.cursor.offset < node.end_offset)
             self.failure.?.array_position = array_position;
     };
-    node = try self.startNodeFor(storage, kind_value, retention != .none);
+    try self.startNodeFor(node, storage, retention != .none);
     var child_payload = payload;
     if (storage == &self.record_store and depth == 1) {
         if (self.decoded_arrays != null) {
-            self.record_default_length = try self.integerAttribute(node, .default_array_length);
+            self.record_default_length = try self.integerAttribute(node.*, .default_array_length);
             child_payload = .retain;
         }
     }
@@ -899,15 +904,15 @@ fn parseNodeFor(
                 if (self.options.array_selector) |selector|
                     child_payload = try selector.select(
                         selector.user_data,
-                        .{ .node = node, .position = position, .groups = self.header.groups },
+                        .{ .node = node.*, .position = position, .groups = self.header.groups },
                     );
             }
             if (self.decoded_arrays) |output| {
                 decode_array = child_payload == .retain;
-                if (decode_array) output.beginArray(node, self.record_default_length, self.header.groups, position) catch |err| {
+                if (decode_array) output.beginArray(node.*, self.record_default_length, self.header.groups, position) catch |err| {
                     self.capture(err, .array, .none);
                     self.failure.?.element = .binary_data_array;
-                    return @as(Error!model.Node, err);
+                    return @as(Error!void, err);
                 };
                 child_payload = .skip;
             }
@@ -949,14 +954,14 @@ fn parseNodeFor(
                     _ = array_terms.?.add(self.param_scratch.items[run_start..], self.header.groups) catch |err| {
                         self.capture(err, .array, .none);
                         self.failure.?.element = .binary_data_array;
-                        return @as(Error!model.Node, err);
+                        return @as(Error!void, err);
                     };
                     // The array's role is read from all of its parameters, as it is for a record
                     // read first and decoded after.
-                    self.decoded_arrays.?.setRole(model.arrayRole(node, self.header.groups) catch |err| {
+                    self.decoded_arrays.?.setRole(model.arrayRole(node.*, self.header.groups) catch |err| {
                         self.capture(err, .array, .none);
                         self.failure.?.element = .binary_data_array;
-                        return @as(Error!model.Node, err);
+                        return @as(Error!void, err);
                     });
                 }
                 continue;
@@ -975,14 +980,15 @@ fn parseNodeFor(
             if (child_kind == .binary_data_array_list and storage == &self.record_store and child_payload == .retain) {
                 if (self.options.array_selector) |selector| {
                     if (selector.select_record) |select| {
-                        var view = node;
+                        var view = node.*;
                         view.params = self.param_scratch.items[params_start..];
                         view.children = self.child_scratch.items[children_start..];
                         child_payload = try select(selector.user_data, .{ .node = view, .groups = self.header.groups });
                     }
                 }
             }
-            const child = try self.parseNodeFor(storage, depth + 1, true, child_payload, if (retention == .tree) .tree else .none);
+            var child: model.Node = undefined;
+            try self.parseNodeFor(&child, storage, child_kind, depth + 1, true, child_payload, if (retention == .tree) .tree else .none);
             if (retention == .tree) try self.child_scratch.append(self.allocator, child);
             if (retention == .tree and content.items.len != 0) try content.append(self.allocator, .{ .children = 1 });
             child_count += 1;
@@ -1001,35 +1007,48 @@ fn parseNodeFor(
     const end = if (self.cursor.current) |*current| current else return error.UnexpectedEnd;
     node.end_offset = end.span.end;
     try self.consumeEnd(kind_value, advance_after);
-    return node;
 }
 
-const ParamAttributes = struct {
-    ref: ?[]const u8 = null,
-    cv_ref: ?[]const u8 = null,
-    accession: ?[]const u8 = null,
-    name: ?[]const u8 = null,
-    value: ?[]const u8 = null,
-    value_type: ?[]const u8 = null,
-    unit_cv_ref: ?[]const u8 = null,
-    unit_accession: ?[]const u8 = null,
-    unit_name: ?[]const u8 = null,
-};
+const ParamField = enum { cv_ref, accession, name, value, unit_cv_ref, unit_accession, unit_name, value_type, ref };
+const ParamValues = std.EnumArray(ParamField, ?[]const u8);
 const ParamKind = std.meta.Tag(cv.Entry);
 // Compared in order, each against a name of known length, so a match costs one length check per
 // earlier entry and one fixed-size comparison; the common fields come first.
-const PARAM_ATTRIBUTES = [_]struct { []const u8, std.meta.FieldEnum(ParamAttributes) }{
+const PARAM_ATTRIBUTES = [_]struct { []const u8, ParamField }{
     .{ "cvRef", .cv_ref },       .{ "accession", .accession },   .{ "name", .name },
     .{ "value", .value },        .{ "unitCvRef", .unit_cv_ref }, .{ "unitAccession", .unit_accession },
     .{ "unitName", .unit_name }, .{ "type", .value_type },       .{ "ref", .ref },
 };
+// The most common first, for the same reason.
+const PARAM_ELEMENTS = [_]struct { []const u8, ParamKind }{ .{ "cvParam", .cv }, .{ "userParam", .user }, .{ "referenceableParamGroupRef", .group_ref } };
+
+// Whether a kind of parameter has a field. Any other attribute is kept as the parameter's XML.
+fn hasField(kind_value: ParamKind, field: ParamField) bool {
+    return switch (field) {
+        .ref => kind_value == .group_ref,
+        .cv_ref, .accession => kind_value == .cv,
+        .value_type => kind_value == .user,
+        else => kind_value != .group_ref,
+    };
+}
+
+// Each kind of parameter as an element the cursor can read in place, its values by field.
+const PLAIN_PARAMS = blk: {
+    var elements: [PARAM_ELEMENTS.len]xml.PlainElement = undefined;
+    for (PARAM_ELEMENTS, &elements) |param, *element| {
+        var attributes: []const xml.PlainElement.Attribute = &.{};
+        for (PARAM_ATTRIBUTES) |entry| {
+            if (hasField(param[1], entry[1])) attributes = attributes ++ .{xml.PlainElement.Attribute{ .name = entry[0], .slot = @intFromEnum(entry[1]) }};
+        }
+        element.* = .{ .name = param[0], .attributes = attributes };
+    }
+    break :blk elements;
+};
 
 fn paramKind(self: *const Engine, start: *const xml.StartElement) ?ParamKind {
-    if (!std.mem.eql(u8, start.name.expanded.namespace_uri orelse "", self.cursor.mzml_namespace)) return null;
+    if (!self.cursor.isMzml(&start.name.expanded)) return null;
     const local = start.name.expanded.local;
-    if (std.mem.eql(u8, local, "referenceableParamGroupRef")) return .group_ref;
-    if (std.mem.eql(u8, local, "cvParam")) return .cv;
-    if (std.mem.eql(u8, local, "userParam")) return .user;
+    inline for (PARAM_ELEMENTS) |param| if (std.mem.eql(u8, local, param[0])) return param[1];
     return null;
 }
 
@@ -1044,11 +1063,17 @@ fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *
         if (count.* == self.options.limits.list_entries)
             return try self.limitError(.metadata, .list_entries, self.options.limits.list_entries, null);
         var has_extra = retain and self.cursor.hasAdditionalNamespaces();
-        var attrs = paramAttributes(start, selected, &has_extra);
-        if (retain) try copyParamAttributes(storage, &attrs);
+        var values = ParamValues.initFill(null);
+        for (start.attributes) |*attribute| {
+            if (parameterAttribute(&attribute.name.expanded, selected)) |field| values.set(field, attribute.value) else has_extra = true;
+        }
         const has_content = !start.empty_element_syntax;
+        try self.addParam(storage, selected, &values, retain);
+        count.* += 1;
         const extra = if (retain and (has_extra or has_content)) try self.copyParamExtra(storage, start.*, selected) else null;
-        try self.addParam(selected, &attrs, extra, retain, count);
+        if (retain) switch (entries.items[entries.items.len - 1]) {
+            inline else => |*param| param.xml = extra,
+        };
         if (!has_content) {
             // An empty parameter's end event carries nothing, so the cursor closes it in place.
             self.cursor.closeEmpty();
@@ -1095,126 +1120,78 @@ fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *
     }
 }
 
-// Adds a parameter whose attributes are stored, or only counts it.
-fn addParam(self: *Engine, selected: ParamKind, attrs: *const ParamAttributes, extra: ?*cv.ParameterXml, comptime retain: bool, count: *usize) Error!void {
-    const entries = &self.param_scratch;
-    if (retain and count.* == 0) try entries.ensureUnusedCapacity(self.allocator, @min(8, self.options.limits.list_entries));
-    const unit: cv.Unit = .{
-        .cv_ref = attrs.unit_cv_ref,
-        .name = attrs.unit_name,
-        .accession = if (attrs.unit_accession) |value| .{ .raw = value } else null,
+// Adds a parameter to the scratch list, its values moved into storage in one allocation.
+fn addParam(self: *Engine, storage: *Storage, selected: ParamKind, values: *const ParamValues, comptime retain: bool) Error!void {
+    const position = if (selected == .group_ref) try self.groupPosition(values.get(.ref)) else null;
+    if (!retain) return;
+    var length: usize = 0;
+    for (values.values) |value| if (value) |bytes| {
+        length += bytes.len;
     };
-    const entry: cv.Entry = switch (selected) {
-        .group_ref => .{ .group_ref = .{ .ref = attrs.ref, .xml = extra, .position = try self.groupPosition(attrs.ref) } },
+    var kept: KeptBytes = .{ .rest = (try storage.alloc(u8, length)).ptr };
+    const entries = &self.param_scratch;
+    // Written in its place: an entry built elsewhere is copied in wide parts from narrow stores.
+    const entry = try entries.addOne(self.allocator);
+    entry.* = switch (selected) {
+        .group_ref => .{ .group_ref = .{ .ref = kept.add(values.get(.ref)), .position = position } },
         .cv => .{ .cv = .{
-            .cv_ref = attrs.cv_ref,
-            .name = attrs.name,
-            .accession = if (attrs.accession) |value| .{ .raw = value } else null,
-            .value = attrs.value,
-            .unit = unit,
-            .xml = extra,
+            .cv_ref = kept.add(values.get(.cv_ref)),
+            .accession = if (kept.add(values.get(.accession))) |raw| .{ .raw = raw } else null,
+            .name = kept.add(values.get(.name)),
+            .value = kept.add(values.get(.value)),
+            .unit = kept.unit(values),
         } },
         .user => .{ .user = .{
-            .name = attrs.name,
-            .value = attrs.value,
-            .value_type = attrs.value_type,
-            .unit = unit,
-            .xml = extra,
+            .name = kept.add(values.get(.name)),
+            .value = kept.add(values.get(.value)),
+            .value_type = kept.add(values.get(.value_type)),
+            .unit = kept.unit(values),
         } },
     };
-    if (retain) try entries.append(self.allocator, entry);
-    count.* += 1;
 }
+
+// A parameter's values as they are moved into storage, one after the other.
+const KeptBytes = struct {
+    rest: [*]u8,
+
+    inline fn add(self: *KeptBytes, value: ?[]const u8) ?[]const u8 {
+        const bytes = value orelse return null;
+        const result = self.rest[0..bytes.len];
+        xml.copyShort(result.ptr, bytes);
+        self.rest += bytes.len;
+        return result;
+    }
+
+    inline fn unit(self: *KeptBytes, values: *const ParamValues) cv.Unit {
+        return .{
+            .cv_ref = self.add(values.get(.unit_cv_ref)),
+            .accession = if (self.add(values.get(.unit_accession))) |raw| .{ .raw = raw } else null,
+            .name = self.add(values.get(.unit_name)),
+        };
+    }
+};
 
 // The parameters that come next, as long as the cursor can read them in place. It stops before
 // anything else, which the caller reads through the cursor's events, so every limit and fault is
 // found there.
 fn takeParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *usize) Error!void {
     if (retain and self.cursor.hasAdditionalNamespaces()) return;
-    var values: [MAX_PLAIN_FIELDS]?[]const u8 = undefined;
+    var values: ParamValues = undefined;
     while (count.* != self.options.limits.list_entries) {
-        const shape = self.cursor.takePlainElement(&PLAIN_ELEMENTS, &values) orelse return;
-        var attrs: ParamAttributes = .{};
-        switch (shape) {
-            inline 0...PLAIN_PARAMS.len - 1 => |i| inline for (PLAIN_PARAMS[i].fields, 0..) |field, k| {
-                @field(attrs, @tagName(field)) = values[k];
-            },
-            else => unreachable,
-        }
-        if (retain) try copyParamAttributes(storage, &attrs);
-        try self.addParam(PLAIN_PARAMS[shape].kind, &attrs, null, retain, count);
-    }
-}
-
-const ParamField = std.meta.FieldEnum(ParamAttributes);
-// Each kind of parameter with the fields it has, as `parameterAttribute` allows them.
-const PLAIN_PARAMS = [_]struct { kind: ParamKind, name: []const u8, fields: []const ParamField }{
-    .{ .kind = .cv, .name = "cvParam", .fields = &.{ .cv_ref, .accession, .name, .value, .unit_cv_ref, .unit_accession, .unit_name } },
-    .{ .kind = .user, .name = "userParam", .fields = &.{ .name, .value, .value_type, .unit_cv_ref, .unit_accession, .unit_name } },
-    .{ .kind = .group_ref, .name = "referenceableParamGroupRef", .fields = &.{.ref} },
-};
-const MAX_PLAIN_FIELDS = 7;
-const PLAIN_ELEMENTS = blk: {
-    var elements: [PLAIN_PARAMS.len]xml.PlainElement = undefined;
-    for (PLAIN_PARAMS, &elements) |param, *element| {
-        var names: [param.fields.len][]const u8 = undefined;
-        for (param.fields, &names) |field, *name| {
-            name.* = for (PARAM_ATTRIBUTES) |attribute| {
-                if (attribute[1] == field) break attribute[0];
-            } else unreachable;
-        }
-        const final = names;
-        element.* = .{ .name = param.name, .attributes = &final };
-    }
-    break :blk elements;
-};
-
-fn paramAttributes(start: *const xml.StartElement, selected: ParamKind, has_extra: *bool) ParamAttributes {
-    var result: ParamAttributes = .{};
-    for (start.attributes) |*attribute| {
-        const field = parameterAttribute(&attribute.name.expanded, selected) orelse {
-            has_extra.* = true;
-            continue;
-        };
-        switch (field) {
-            inline else => |tag| @field(result, @tagName(tag)) = attribute.value,
-        }
-    }
-    return result;
-}
-
-// Moves a parameter's values into storage, in one allocation.
-fn copyParamAttributes(storage: *Storage, result: *ParamAttributes) Error!void {
-    var length: usize = 0;
-    inline for (std.meta.fields(ParamAttributes)) |field| {
-        if (@field(result, field.name)) |value| length = std.math.add(usize, length, value.len) catch return error.LimitExceeded;
-    }
-    const bytes = try storage.alloc(u8, length);
-    var position: usize = 0;
-    inline for (std.meta.fields(ParamAttributes)) |field| {
-        if (@field(result, field.name)) |value| {
-            const copied = bytes[position..][0..value.len];
-            @memcpy(copied, value);
-            @field(result, field.name) = copied;
-            position += value.len;
-        }
+        const position = self.cursor.takePlainElement(&PLAIN_PARAMS, &values.values) orelse return;
+        try self.addParam(storage, PARAM_ELEMENTS[position][1], &values, retain);
+        count.* += 1;
     }
 }
 
 // Inline: called for every attribute of every parameter, and as a call its optional result went
 // through the stack as two byte stores read back as one word, a store-forwarding stall on each.
-inline fn parameterAttribute(name: *const xml.ExpandedName, selected: ParamKind) ?std.meta.FieldEnum(ParamAttributes) {
+inline fn parameterAttribute(name: *const xml.ExpandedName, selected: ParamKind) ?ParamField {
     if (name.namespace_uri != null) return null;
     const field = inline for (PARAM_ATTRIBUTES) |entry| {
         if (std.mem.eql(u8, name.local, entry[0])) break entry[1];
     } else return null;
-    if (selected == .group_ref) return if (field == .ref) field else null;
-    return switch (field) {
-        .ref => null,
-        .cv_ref, .accession => if (selected == .cv) field else null,
-        .value_type => if (selected == .user) field else null,
-        else => field,
-    };
+    return if (hasField(selected, field)) field else null;
 }
 
 fn copyParamExtra(self: *Engine, storage: *Storage, start: xml.StartElement, selected: ParamKind) Error!*cv.ParameterXml {
@@ -1473,7 +1450,7 @@ const Storage = struct {
 
     fn alloc(self: *Storage, comptime T: type, count: usize) Error![]T {
         try self.charge(T, count);
-        return self.arena.allocator().alloc(T, count);
+        return self.arena.take(T, count);
     }
 
     fn copy(self: *Storage, comptime T: type, values: []const T) Error![]T {

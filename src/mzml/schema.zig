@@ -33,7 +33,8 @@ pub const Error = error{InvalidStructure};
 pub fn kindOf(local_name: []const u8) ?model.Kind {
     if (local_name.len == 0) return null;
     const slot = KIND_SLOTS[kindSlot(local_name, KIND_MULTIPLIER)] orelse return null;
-    return if (std.mem.eql(u8, local_name, KIND_NAMES[@intFromEnum(slot)])) slot else null;
+    if (!std.mem.eql(u8, local_name, KIND_NAMES[@intFromEnum(slot)])) return null;
+    return slot;
 }
 
 pub fn children(kind: model.Kind) []const Rule {
