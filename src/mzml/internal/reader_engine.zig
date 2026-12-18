@@ -846,8 +846,8 @@ fn parseNodeFor(
     // Skipped binary text is only counted, so it may come in pieces.
     if (has_text) self.cursor.text_pieces = !retain_text and !self.decode_binary;
     errdefer self.cursor.text_pieces = false;
-    try self.cursor.advance(has_text);
     if (has_text) {
+        try self.cursor.advance(true);
         var source: TextSource = .{ .reader = self, .storage = storage, .retain = retain_text };
         if (kind_value == .binary) {
             const hint = self.encoded_length;
@@ -875,6 +875,8 @@ fn parseNodeFor(
         var param_count: usize = 0;
         var content: std.ArrayList(model.Content.Item) = .empty;
         defer content.deinit(self.allocator);
+        try self.takeParams(storage, retention == .tree, &param_count);
+        try self.cursor.advance(false);
         try self.parseParams(storage, retention == .tree, &param_count);
         if (kind_value == .binary_data_array) {
             while (self.cursor.current) |event| {
@@ -1041,39 +1043,16 @@ fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *
         const selected = self.paramKind(start) orelse break;
         if (count.* == self.options.limits.list_entries)
             return try self.limitError(.metadata, .list_entries, self.options.limits.list_entries, null);
-        if (retain and count.* == 0) try entries.ensureUnusedCapacity(self.allocator, @min(8, self.options.limits.list_entries));
         var has_extra = retain and self.cursor.hasAdditionalNamespaces();
-        const attrs = try copyParamAttributes(storage, start, selected, retain, &has_extra);
+        var attrs = paramAttributes(start, selected, &has_extra);
+        if (retain) try copyParamAttributes(storage, &attrs);
         const has_content = !start.empty_element_syntax;
         const extra = if (retain and (has_extra or has_content)) try self.copyParamExtra(storage, start.*, selected) else null;
-        const unit: cv.Unit = .{
-            .cv_ref = attrs.unit_cv_ref,
-            .name = attrs.unit_name,
-            .accession = if (attrs.unit_accession) |value| .{ .raw = value } else null,
-        };
-        const entry: cv.Entry = switch (selected) {
-            .group_ref => .{ .group_ref = .{ .ref = attrs.ref, .xml = extra, .position = try self.groupPosition(attrs.ref) } },
-            .cv => .{ .cv = .{
-                .cv_ref = attrs.cv_ref,
-                .name = attrs.name,
-                .accession = if (attrs.accession) |value| .{ .raw = value } else null,
-                .value = attrs.value,
-                .unit = unit,
-                .xml = extra,
-            } },
-            .user => .{ .user = .{
-                .name = attrs.name,
-                .value = attrs.value,
-                .value_type = attrs.value_type,
-                .unit = unit,
-                .xml = extra,
-            } },
-        };
-        if (retain) try entries.append(self.allocator, entry);
-        count.* += 1;
+        try self.addParam(selected, &attrs, extra, retain, count);
         if (!has_content) {
             // An empty parameter's end event carries nothing, so the cursor closes it in place.
             self.cursor.closeEmpty();
+            try self.takeParams(storage, retain, count);
             try self.cursor.advance(false);
             continue;
         }
@@ -1116,13 +1095,81 @@ fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *
     }
 }
 
-fn copyParamAttributes(
-    storage: *Storage,
-    start: *const xml.StartElement,
-    selected: ParamKind,
-    comptime retain: bool,
-    has_extra: *bool,
-) Error!ParamAttributes {
+// Adds a parameter whose attributes are stored, or only counts it.
+fn addParam(self: *Engine, selected: ParamKind, attrs: *const ParamAttributes, extra: ?*cv.ParameterXml, comptime retain: bool, count: *usize) Error!void {
+    const entries = &self.param_scratch;
+    if (retain and count.* == 0) try entries.ensureUnusedCapacity(self.allocator, @min(8, self.options.limits.list_entries));
+    const unit: cv.Unit = .{
+        .cv_ref = attrs.unit_cv_ref,
+        .name = attrs.unit_name,
+        .accession = if (attrs.unit_accession) |value| .{ .raw = value } else null,
+    };
+    const entry: cv.Entry = switch (selected) {
+        .group_ref => .{ .group_ref = .{ .ref = attrs.ref, .xml = extra, .position = try self.groupPosition(attrs.ref) } },
+        .cv => .{ .cv = .{
+            .cv_ref = attrs.cv_ref,
+            .name = attrs.name,
+            .accession = if (attrs.accession) |value| .{ .raw = value } else null,
+            .value = attrs.value,
+            .unit = unit,
+            .xml = extra,
+        } },
+        .user => .{ .user = .{
+            .name = attrs.name,
+            .value = attrs.value,
+            .value_type = attrs.value_type,
+            .unit = unit,
+            .xml = extra,
+        } },
+    };
+    if (retain) try entries.append(self.allocator, entry);
+    count.* += 1;
+}
+
+// The parameters that come next, as long as the cursor can read them in place. It stops before
+// anything else, which the caller reads through the cursor's events, so every limit and fault is
+// found there.
+fn takeParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *usize) Error!void {
+    if (retain and self.cursor.hasAdditionalNamespaces()) return;
+    var values: [MAX_PLAIN_FIELDS]?[]const u8 = undefined;
+    while (count.* != self.options.limits.list_entries) {
+        const shape = self.cursor.takePlainElement(&PLAIN_ELEMENTS, &values) orelse return;
+        var attrs: ParamAttributes = .{};
+        switch (shape) {
+            inline 0...PLAIN_PARAMS.len - 1 => |i| inline for (PLAIN_PARAMS[i].fields, 0..) |field, k| {
+                @field(attrs, @tagName(field)) = values[k];
+            },
+            else => unreachable,
+        }
+        if (retain) try copyParamAttributes(storage, &attrs);
+        try self.addParam(PLAIN_PARAMS[shape].kind, &attrs, null, retain, count);
+    }
+}
+
+const ParamField = std.meta.FieldEnum(ParamAttributes);
+// Each kind of parameter with the fields it has, as `parameterAttribute` allows them.
+const PLAIN_PARAMS = [_]struct { kind: ParamKind, name: []const u8, fields: []const ParamField }{
+    .{ .kind = .cv, .name = "cvParam", .fields = &.{ .cv_ref, .accession, .name, .value, .unit_cv_ref, .unit_accession, .unit_name } },
+    .{ .kind = .user, .name = "userParam", .fields = &.{ .name, .value, .value_type, .unit_cv_ref, .unit_accession, .unit_name } },
+    .{ .kind = .group_ref, .name = "referenceableParamGroupRef", .fields = &.{.ref} },
+};
+const MAX_PLAIN_FIELDS = 7;
+const PLAIN_ELEMENTS = blk: {
+    var elements: [PLAIN_PARAMS.len]xml.PlainElement = undefined;
+    for (PLAIN_PARAMS, &elements) |param, *element| {
+        var names: [param.fields.len][]const u8 = undefined;
+        for (param.fields, &names) |field, *name| {
+            name.* = for (PARAM_ATTRIBUTES) |attribute| {
+                if (attribute[1] == field) break attribute[0];
+            } else unreachable;
+        }
+        const final = names;
+        element.* = .{ .name = param.name, .attributes = &final };
+    }
+    break :blk elements;
+};
+
+fn paramAttributes(start: *const xml.StartElement, selected: ParamKind, has_extra: *bool) ParamAttributes {
     var result: ParamAttributes = .{};
     for (start.attributes) |*attribute| {
         const field = parameterAttribute(&attribute.name.expanded, selected) orelse {
@@ -1133,7 +1180,11 @@ fn copyParamAttributes(
             inline else => |tag| @field(result, @tagName(tag)) = attribute.value,
         }
     }
-    if (!retain) return result;
+    return result;
+}
+
+// Moves a parameter's values into storage, in one allocation.
+fn copyParamAttributes(storage: *Storage, result: *ParamAttributes) Error!void {
     var length: usize = 0;
     inline for (std.meta.fields(ParamAttributes)) |field| {
         if (@field(result, field.name)) |value| length = std.math.add(usize, length, value.len) catch return error.LimitExceeded;
@@ -1148,7 +1199,6 @@ fn copyParamAttributes(
             position += value.len;
         }
     }
-    return result;
 }
 
 // Inline: called for every attribute of every parameter, and as a call its optional result went

@@ -144,6 +144,9 @@ pub const Ancestors = struct {
     pending_empty: bool,
 };
 
+/// An empty element `Cursor.takePlainElement` reads: its name, and the attributes it may have.
+pub const PlainElement = struct { name: []const u8, attributes: []const []const u8 };
+
 pub const Cursor = struct {
     pub const Namespace = struct { prefix: []const u8, uri: []const u8 };
 
@@ -174,6 +177,8 @@ pub const Cursor = struct {
     namespace_bytes: std.ArrayList(u8) = .empty,
     namespace_bindings: std.ArrayList(NamespaceBinding) = .empty,
     additional_namespaces: ?bool = null,
+    // Whether an unprefixed element is in the mzML namespace, known until the scope changes.
+    mzml_is_default: ?bool = null,
     // Changes whenever the in-scope bindings do, so a reader can reuse what it built for a scope.
     namespace_scope: u64 = 0,
     // Requested text still leaves out whitespace-only runs, through the readers' buffered skip.
@@ -364,6 +369,36 @@ pub const Cursor = struct {
         std.debug.assert(self.pending_empty and self.depth != 0);
         self.pending_empty = false;
         self.popFrame(self.frames[self.depth - 1]);
+    }
+
+    // Reads the next element in place, with no event, when it is plain: one of `shapes`, whole in the
+    // buffer, empty, in the mzML namespace without a prefix, and with no attribute but the shape's,
+    // each once and without a reference in its value. The values, one for each of the shape's
+    // attributes, are borrowed until the cursor moves on. Null leaves the input where it was, for
+    // `advance` to read what is there or to find its fault.
+    pub fn takePlainElement(self: *Cursor, comptime shapes: []const PlainElement, values: []?[]const u8) ?usize {
+        if (self.pending_empty or self.in_cdata or self.chunk_used != 0 or self.source.borrowed_len != 0) return null;
+        if (self.depth == 0 or self.depth == MAX_DEPTH or !self.source.bytesAreCharacters()) return null;
+        const reader = self.source.reader orelse return null;
+        const bytes = reader.buffered();
+        const opening = whitespaceRun(bytes[0..@min(bytes.len, TEXT_CHUNK_BYTES)]);
+        if (bytes.len - opening < 2 * NAME_BYTES or bytes[opening] != '<') return null;
+        inline for (shapes, 0..) |shape, i| {
+            comptime std.debug.assert(shape.name.len < 2 * NAME_BYTES);
+            if (std.mem.startsWith(u8, bytes[opening + 1 ..], shape.name)) {
+                const taken = plainAttributes(shape.attributes, bytes, opening + 1 + shape.name.len, values) orelse return null;
+                if (taken.count > self.max_attributes or taken.end - opening > self.max_attribute_bytes) return null;
+                if (!self.mzmlIsDefault()) return null;
+                const end = std.math.add(u64, self.source.position, taken.end) catch return null;
+                self.current = null;
+                self.offset = self.source.position + opening;
+                self.normal_text_brackets = 0;
+                reader.toss(taken.end);
+                self.source.position = end;
+                return i;
+            }
+        }
+        return null;
     }
 
     // Starts at a current start element and leaves the subtree's end event current.
@@ -1136,6 +1171,13 @@ pub const Cursor = struct {
         return if (uri.len == 0) null else uri;
     }
 
+    fn mzmlIsDefault(self: *Cursor) bool {
+        if (self.mzml_is_default) |value| return value;
+        const value = std.mem.eql(u8, self.defaultNamespace() orelse "", self.mzml_namespace);
+        self.mzml_is_default = value;
+        return value;
+    }
+
     fn bindingIndex(self: *const Cursor, prefix: []const u8) ?usize {
         var index = self.namespace_bindings.items.len;
         while (index != 0) {
@@ -1179,6 +1221,7 @@ pub const Cursor = struct {
 
     fn scopeChanged(self: *Cursor) void {
         self.additional_namespaces = null;
+        self.mzml_is_default = null;
         self.namespace_scope +%= 1;
     }
 
@@ -1767,6 +1810,61 @@ inline fn copyShort(destination: [*]u8, source: []const u8) void {
         destination[0] = source[0];
         destination[n / 2] = source[n / 2];
         destination[n - 1] = source[n - 1];
+    }
+}
+
+// The bytes compared at once for an attribute's name and its `=`.
+const NAME_BYTES = 16;
+
+// The attributes and the end of a plain element's tag, from the end of its name on.
+fn plainAttributes(
+    comptime names: []const []const u8,
+    bytes: []const u8,
+    name_end: usize,
+    values: []?[]const u8,
+) ?struct { end: usize, count: usize } {
+    const Word = std.meta.Int(.unsigned, 8 * NAME_BYTES);
+    // Each name with its `=`, the bytes of a word they take, and their number.
+    const table = comptime table: {
+        var entries: [names.len]struct { word: Word, mask: Word, len: usize } = undefined;
+        for (names, &entries) |name, *entry| {
+            std.debug.assert(name.len < NAME_BYTES - 1);
+            var word: [NAME_BYTES]u8 = @splat(0);
+            var mask: [NAME_BYTES]u8 = @splat(0);
+            for (name ++ "=", 0..) |byte, i| {
+                word[i] = byte;
+                mask[i] = 0xff;
+            }
+            entry.* = .{ .word = std.mem.readInt(Word, &word, .little), .mask = std.mem.readInt(Word, &mask, .little), .len = name.len + 1 };
+        }
+        break :table entries;
+    };
+    for (values[0..names.len]) |*value| value.* = null;
+    var at = name_end;
+    var count: usize = 0;
+    // Writers keep one order, so each search starts after the attribute found last.
+    var expected: usize = 0;
+    while (true) {
+        const unspaced = at;
+        while (at < bytes.len and isXmlWhitespace(bytes[at])) at += 1;
+        if (bytes.len - at < NAME_BYTES) return null;
+        if (bytes[at] == '/') return if (bytes[at + 1] == '>') .{ .end = at + 2, .count = count } else null;
+        if (at == unspaced) return null;
+        const word = std.mem.readInt(Word, bytes[at..][0..NAME_BYTES], .little);
+        const found = for (0..names.len) |_| {
+            const i = expected;
+            expected = if (i + 1 == names.len) 0 else i + 1;
+            if ((word ^ table[i].word) & table[i].mask == 0) break i;
+        } else return null;
+        at += table[found].len;
+        const quote = bytes[at];
+        if (values[found] != null or (quote != '"' and quote != '\'')) return null;
+        const start = at + 1;
+        at = start + ordinaryAttributeRun(bytes[start..], quote);
+        if (at == bytes.len or bytes[at] != quote) return null;
+        values[found] = bytes[start..at];
+        at += 1;
+        count += 1;
     }
 }
 
@@ -3037,6 +3135,87 @@ test "[property] - [mzML XML cursor]: buffered opening tags match incremental pa
                 }
             }
         }
+    }
+}
+
+test "[property] - [mzML XML cursor]: an element taken in place equals its event, and a declined one stays unread" {
+    const shapes = [_]PlainElement{
+        .{ .name = "cvParam", .attributes = &.{ "cvRef", "accession", "name", "value" } },
+        .{ .name = "cv", .attributes = &.{"id"} },
+    };
+    const mzml = "<mzML xmlns='" ++ NAMESPACE ++ "' xmlns:m='" ++ NAMESPACE ++ "'>";
+    const Case = struct { text: []const u8, taken: bool = false, root: []const u8 = mzml };
+    for ([_]Case{
+        .{ .text = "<cvParam cvRef='MS' accession='MS:1' name='a' value='1'/>", .taken = true },
+        .{ .text = "<cvParam value='' name='an \"x\"' accession='MS:1' cvRef='MS' />", .taken = true },
+        .{ .text = " \r\n\t<cvParam\r\n\tname=\"it's longer than one vector\"\n value=\"1>0/\" />", .taken = true },
+        .{ .text = "<cvParam/>", .taken = true },
+        .{ .text = "<cv id='MS' />", .taken = true },
+        .{ .text = "<cvParam name='a'></cvParam>" },
+        .{ .text = "<cvParam name='a' value='1' name='b'/>" },
+        .{ .text = "<cvParam name='a' other='b'/>" },
+        .{ .text = "<cvParam names='a'/>" },
+        .{ .text = "<cvParam nam='a'/>" },
+        .{ .text = "<cvParam name = 'a'/>" },
+        .{ .text = "<cvParam name='a&amp;b'/>" },
+        .{ .text = "<cvParam name='a<b'/>" },
+        .{ .text = "<cvParam name='\xc2\xb5'/>" },
+        .{ .text = "<cvParam name='a\nb'/>" },
+        .{ .text = "<cvParam name='a\x01'/>" },
+        .{ .text = "<cvParam name='a'value='1'/>" },
+        .{ .text = "<cvParam name=a/>" },
+        .{ .text = "<cvParam name='a' / >" },
+        .{ .text = "<cvParam m:name='a'/>" },
+        .{ .text = "<cvParam xmlns='urn:other'/>" },
+        .{ .text = "<m:cvParam name='a'/>" },
+        .{ .text = "<cvParams name='a'/>" },
+        .{ .text = "<cvPara name='a'/>" },
+        .{ .text = "</mzML>" },
+        .{ .text = "<!-- no element --><cvParam name='a'/>" },
+        .{ .text = "text<cvParam name='a'/>" },
+        .{ .text = "<cvParam name='a'/>", .root = "<m:mzML xmlns:m='" ++ NAMESPACE ++ "'>" },
+        .{ .text = "<cvParam name='a'/>", .root = "<m:mzML xmlns:m='" ++ NAMESPACE ++ "' xmlns='urn:other'>" },
+    }) |case| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ case.root, case.text, "<next one='1' two='2' three='3'/>" });
+        defer std.testing.allocator.free(source);
+        const tag_end = case.root.len + case.text.len;
+        for ([_]struct { usize, usize }{ .{ 64, 1024 }, .{ 2, 1024 }, .{ 64, 70 } }) |limits| for (case.root.len + 1..source.len + 1) |end| {
+            var input = std.Io.Reader.fixed(source);
+            var event_input = std.Io.Reader.fixed(source);
+            var cursor = try Cursor.init(std.testing.allocator, &input, limits[0], 1024);
+            defer cursor.deinit();
+            var reference = try Cursor.init(std.testing.allocator, &event_input, limits[0], 1024);
+            defer reference.deinit();
+            try cursor.advance(false);
+            try reference.advance(false);
+            cursor.max_attribute_bytes = limits[1];
+            reference.max_attribute_bytes = limits[1];
+            input.end = end;
+            const position = cursor.source.position;
+            var values: [4]?[]const u8 = undefined;
+            const taken = cursor.takePlainElement(&shapes, &values);
+            // It needs the whole tag and may need up to 32 bytes past it.
+            if (!case.taken or end < tag_end) try std.testing.expectEqual(null, taken);
+            if (case.taken and end >= tag_end + 32 and limits[0] == 64 and limits[1] == 1024) try std.testing.expect(taken != null);
+            input.end = source.len;
+            if (taken) |i| {
+                try reference.advance(false);
+                const start = reference.current.?.data.start_element;
+                try std.testing.expectEqualStrings(shapes[i].name, start.name.raw);
+                for (shapes[i].attributes, values[0..shapes[i].attributes.len]) |name, value|
+                    try std.testing.expectEqualDeep(if (start.attributeRaw(name)) |attribute| attribute.value else null, value);
+                reference.closeEmpty();
+                try std.testing.expectEqual(reference.offset, cursor.offset);
+                try std.testing.expectEqual(reference.depth, cursor.depth);
+            } else try std.testing.expectEqual(position, cursor.source.position);
+            try std.testing.expectEqual(reference.source.position, cursor.source.position);
+            const expected: ?Error = if (reference.advance(false)) null else |err| err;
+            const failure: ?Error = if (cursor.advance(false)) null else |err| err;
+            try std.testing.expectEqual(expected, failure);
+            try std.testing.expectEqualDeep(reference.current, cursor.current);
+            try std.testing.expectEqual(reference.offset, cursor.offset);
+            try std.testing.expectEqual(reference.xml_rule, cursor.xml_rule);
+        };
     }
 }
 

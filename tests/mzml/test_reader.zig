@@ -1301,6 +1301,92 @@ test "[integration] - [mzML parameters]: preserves source order and absent field
     for (0..output.len()) |i| try std.testing.expectEqualSlices(f64, &.{1}, output.get(i).?.values.float64);
 }
 
+test "[property] - [mzML parameters]: read the same, with the same failure, at every input buffer size" {
+    const Case = struct { params: []const u8, root: []const u8 = "", limits: mzml.StreamReader.Limits = .{} };
+    const full = "<cvParam cvRef='MS' accession='MS:1' name='a' value='1' unitCvRef='UO' unitAccession='UO:1' unitName='u'/>";
+    for ([_]Case{
+        .{ .params = full ++ "<userParam name='n' value='v' type='xsd:int' unitCvRef='UO' unitAccession='UO:1' unitName='u'/>" },
+        .{ .params = "<cvParam unitName=\"u\" value='' name='it\"s' accession='MS:1' />\r\n  <referenceableParamGroupRef ref='g' />\n<cvParam/>" },
+        .{ .params = full ++ "<cvParam accession='MS:2' type='x'/>" ++ full },
+        .{ .params = full ++ "<userParam name='n' ref='g' other='1'/>" ++ full },
+        .{ .params = full ++ "<cvParam name='a&lt;b&#x41;' value='\xc2\xb5'/><userParam name='two\nlines'/>" ++ full },
+        .{ .params = full ++ "<cvParam name='a'></cvParam><userParam name='b'>text<x/></userParam>" ++ full },
+        .{ .params = full ++ "<!-- between --><cvParams name='a'/><cvParam name = 'a'/>" ++ full },
+        .{ .params = full ++ "<cvParam xmlns:x='urn:x' x:name='a'/>" ++ full },
+        .{ .params = full ++ "<other xmlns='urn:x'><cvParam name='a'/></other>" ++ full },
+        .{ .params = full ++ "<m:cvParam name='a'/>" ++ full, .root = "xmlns:m='http://psi.hupo.org/ms/mzml'" },
+        .{ .params = full, .root = "xmlns:x='urn:x'" },
+        .{ .params = full, .root = "xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance' xsi:schemaLocation='a b'" },
+        .{ .params = full ++ "<cvParam name='a' name='b'/>" },
+        .{ .params = full ++ "<cvParam name='a'value='b'/>" },
+        .{ .params = full ++ "<cvParam name='a<b'/>" },
+        .{ .params = full ++ "<cvParam name='\x01'/>" },
+        .{ .params = full ++ "<cvParam name='a'" },
+        .{ .params = full ++ "<x:cvParam name='a'/>" },
+        .{ .params = full ++ full, .limits = .{ .attributes = 6 } },
+        .{ .params = "<cvParam name='" ++ "x" ** 60 ++ "'/>", .limits = .{ .attribute_bytes = 70 } },
+        .{ .params = "<cvParam name='" ++ "x" ** 60 ++ "'/>", .limits = .{ .attribute_bytes = 71 } },
+        .{ .params = full ++ full, .limits = .{ .list_entries = 1 } },
+        .{ .params = full ++ full, .limits = .{ .list_entries = 2 } },
+        .{ .params = full ++ full, .limits = .{ .record_bytes = 700 } },
+    }) |case| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{
+            "<mzML xmlns='http://psi.hupo.org/ms/mzml' ",                                      case.root,
+            "><referenceableParamGroupList count='1'><referenceableParamGroup id='g'>",        case.params,
+            "</referenceableParamGroup></referenceableParamGroupList><run id='r'>",            case.params,
+            "<spectrumList count='1'><spectrum id='s' index='0' defaultArrayLength='0'>",      case.params,
+            "<scanList count='1'><scan>",                                                      case.params,
+            "</scan></scanList><precursorList count='1'><precursor><activation/></precursor>", case.params,
+            "</precursorList></spectrum></spectrumList></run></mzML>",
+        });
+        defer std.testing.allocator.free(source);
+        const buffer = try std.testing.allocator.alloc(u8, source.len);
+        defer std.testing.allocator.free(buffer);
+        // Double quotes, as writers use, are read in place where the tag is whole in the buffer.
+        for ("'\"") |quote| {
+            std.mem.replaceScalar(u8, source, '\'', quote);
+            var whole = std.Io.Reader.fixed(source);
+            var expected = try mzml.StreamReader.init(std.testing.allocator, &whole, .{ .limits = case.limits });
+            defer expected.deinit();
+            const header: ?mzml.model.Header = if (expected.readHeader()) |value| value.* else |_| null;
+            const record: ?mzml.model.Record = if (expected.nextRecord()) |value| value.? else |_| null;
+            for ([_]usize{ 1, 15, 32, 33, 64, 150, 400 }) |size| {
+                var input: std.testing.Reader = .init(buffer[0..size], &.{.{ .buffer = source }});
+                input.artificial_limit = .limited(size);
+                var reader = try mzml.StreamReader.init(std.testing.allocator, &input.interface, .{ .limits = case.limits });
+                defer reader.deinit();
+                if (reader.readHeader()) |value| try std.testing.expectEqualDeep(header.?, value.*) else |_| try std.testing.expect(header == null);
+                if (reader.nextRecord()) |value| try std.testing.expectEqualDeep(record.?, value.?) else |_| try std.testing.expect(record == null);
+                try std.testing.expectEqualDeep(expected.diagnostic(), reader.diagnostic());
+            }
+        }
+    }
+}
+
+test "[integration] - [mzML parameters]: an attribute of another kind of parameter is kept as the parameter's own XML" {
+    var source = ("<mzML xmlns='http://psi.hupo.org/ms/mzml'><run id='r'><spectrumList count='1'><spectrum id='s'>" ++
+        "<cvParam cvRef='MS' accession='MS:1' name='n' value='v' type='t' ref='r'/>" ++
+        "<userParam name='n' value='v' type='t' cvRef='MS' accession='MS:1' ref='r'/>" ++
+        "<referenceableParamGroupRef ref='r' name='n' value='v' type='t' unitName='u'/>" ++
+        "</spectrum></spectrumList></run></mzML>").*;
+    for ("'\"") |quote| {
+        std.mem.replaceScalar(u8, &source, '\'', quote);
+        var input = std.Io.Reader.fixed(&source);
+        var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+        defer reader.deinit();
+        const params = (try reader.nextRecord()).?.node.params;
+        const kept = [_][]const []const u8{ &.{ "type", "ref" }, &.{ "cvRef", "accession", "ref" }, &.{ "name", "value", "type", "unitName" } };
+        const extras = [_]*const mzml.cv.ParameterXml{ params[0].cv.xml.?, params[1].user.xml.?, params[2].group_ref.xml.? };
+        for (kept, extras) |names, extra| {
+            // The declaration of the default namespace comes first.
+            try std.testing.expectEqual(names.len + 1, extra.attributes.len);
+            for (names, extra.attributes[1..]) |name, attribute| try std.testing.expectEqualStrings(name, attribute.name);
+        }
+        try std.testing.expectEqualStrings("t", params[1].user.value_type.?);
+        try std.testing.expectEqualStrings("r", params[2].group_ref.ref.?);
+    }
+}
+
 test "[integration] - [mzML parameters]: preserves parent parameters between child elements" {
     const source = support.HEADER ++ "<spectrumList count='1'><spectrum id='s' index='0' defaultArrayLength='1'>" ++
         "<userParam name='first'/><scanList><scan><userParam name='scan-first'/><scanWindowList/>" ++
