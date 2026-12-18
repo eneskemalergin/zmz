@@ -119,7 +119,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .strip = strip,
-        .imports = &.{.{ .name = "check_test_options", .module = check_test_options.createModule() }},
+        .imports = &.{ .{ .name = "check_test_options", .module = check_test_options.createModule() }, .{ .name = "zmz", .module = zmz } },
     }) });
     if (tool_tests) test_step.dependOn(&b.addRunArtifact(check_cli_tests).step);
 
@@ -145,7 +145,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .strip = strip,
-        .imports = &.{.{ .name = "check_test_options", .module = check_mgf_options.createModule() }},
+        .imports = &.{ .{ .name = "check_test_options", .module = check_mgf_options.createModule() }, .{ .name = "zmz", .module = zmz } },
     }) });
     if (tool_tests) test_step.dependOn(&b.addRunArtifact(check_mgf_tests).step);
 

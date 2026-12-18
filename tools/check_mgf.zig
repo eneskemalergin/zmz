@@ -3,16 +3,18 @@
 //!
 //! For each file it builds the index, streams every block and reads every value (precursors,
 //! charges, retention times, scans, and peaks with their fragment charges), copies every part
-//! through the writer and compares the copy's hash with the file's, compares the first, middle,
-//! and last block with their indexed lookups, and prints the totals. A value that does not parse is
+//! through the writer and compares the copy's hash with the file's, compares the first, middle, and
+//! last block with their indexed lookups, and prints the totals. A value that does not parse is
 //! counted in `invalid_values`, the first one in the file named with its line and field, and the
 //! rest of the file is still checked. A peak's third column is read as a fragment charge; one that
 //! is not a charge may be an annotation or a malformed charge, which cannot be told apart, so its
-//! block is counted in `unread_third_columns`, not as an invalid value. Any other failure stops at
-//! that file, prints the file, its error, and the saved diagnostic, and exits with status 1.
+//! block is counted in `unread_third_columns`, not as an invalid value. No offset leads into a gzip
+//! file, so one is neither indexed nor looked up, and the rest is checked. Any other failure stops
+//! at that file, prints the file, its error, and the saved diagnostic, and exits with status 1.
 
 const std = @import("std");
 const mgf = @import("zmz").mgf;
+const gzip = @import("zmz").zlib.gzip;
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -76,22 +78,33 @@ const Totals = struct {
 fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, report: *?mgf.Diagnostic) !Totals {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
-    var index = try mgf.IndexedReader.buildWithDiagnostic(allocator, .{ .file = .{ .handle = file, .io = io } }, .{}, report);
-    defer index.deinit();
-
     var buffer: [64 * 1024]u8 = undefined;
     var input = file.reader(io, &buffer);
-    var reader = try mgf.Reader.init(allocator, &input.interface, .{});
+    var decompressor: ?gzip.Decompressor =
+        if (std.mem.eql(u8, input.interface.peek(2) catch "", "\x1f\x8b")) try .init(allocator) else null;
+    defer if (decompressor) |*gz| gz.deinit();
+    var built: ?mgf.IndexedReader = if (decompressor != null)
+        null
+    else
+        try mgf.IndexedReader.buildWithDiagnostic(allocator, .{ .file = .{ .handle = file, .io = io } }, .{}, report);
+    defer if (built) |*index| index.deinit();
+
+    const source = if (decompressor) |*gz| gz.startReader(&input.interface, .{}) else &input.interface;
+    var reader = try mgf.Reader.init(allocator, source, .{ .gzip = if (decompressor) |*gz| gz else null });
     defer reader.deinit();
     errdefer if (report.* == null) {
-        report.* = reader.diagnostic() orelse index.diagnostic();
+        report.* = reader.diagnostic() orelse if (built) |*index| index.diagnostic() else null;
+    };
+    // Damage can break the text before the reader meets the checksum that proves it.
+    errdefer if (decompressor) |*gz| if (gz.failure() == null) {
+        gz.finish() catch |cause| std.debug.print("the gzip file is damaged: {s}\n", .{@errorName(cause)});
     };
     var copy_buffer: [64 * 1024]u8 = undefined;
     var copy: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .initHasher(.init(.{}), &copy_buffer);
     var writer = mgf.Writer.init(&copy.writer);
     try writer.copy(try reader.header());
 
-    const count = index.entryCount();
+    const count = if (built) |*index| index.entryCount() else 0;
     const probes = [_]usize{ 0, count / 2, count -| 1 };
     var totals: Totals = .{};
     var mz: std.ArrayList(f64) = .empty;
@@ -105,29 +118,30 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, report:
     while (try reader.next()) |block| : (totals.blocks += 1) {
         try writer.copy(block);
         try readValues(allocator, block, &totals, &mz, &intensity, &charge, &charges);
-        if (count != 0 and std.mem.indexOfScalar(usize, &probes, totals.blocks) != null) {
+        if (built) |*index| if (std.mem.indexOfScalar(usize, &probes, totals.blocks) != null) {
             var found = (try index.at(allocator, totals.blocks)) orelse return error.IndexMismatch;
             defer found.deinit();
             if (!std.mem.eql(u8, found.block.bytes, block.bytes) or found.block.first_line != block.first_line or
                 found.block.peakCount() != block.peakCount()) return error.IndexMismatch;
             totals.lookups += 1;
-        }
+        };
     }
-    if (totals.blocks != count) return error.IndexMismatch;
+    if (built != null and totals.blocks != count) return error.IndexMismatch;
     try writer.copy(reader.trailer());
     try writer.finish();
 
-    // The copy's bytes hash like the file's.
+    // The copy's bytes hash like the file's, decompressed.
     var file_hash: std.crypto.hash.sha2.Sha256 = .init(.{});
     var read_buffer: [64 * 1024]u8 = undefined;
     var again = file.reader(io, &read_buffer);
+    const bytes = if (decompressor) |*gz| gz.startReader(&again.interface, .{}) else &again.interface;
     while (true) {
-        const chunk = again.interface.peekGreedy(1) catch |err| switch (err) {
+        const chunk = bytes.peekGreedy(1) catch |err| switch (err) {
             error.EndOfStream => break,
-            error.ReadFailed => return again.err.?,
+            error.ReadFailed => return again.err orelse err,
         };
         file_hash.update(chunk);
-        again.interface.toss(chunk.len);
+        bytes.toss(chunk.len);
     }
     if (!std.mem.eql(u8, &file_hash.finalResult(), &copy.hasher.finalResult())) return error.CopyMismatch;
     return totals;

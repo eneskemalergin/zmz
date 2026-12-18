@@ -118,6 +118,16 @@ test "[cli] - [mzML examples]: streams all codecs and retains group-based metada
     defer std.testing.allocator.free(decoded);
     try std.testing.expect(std.mem.indexOf(u8, decoded, "spectra: declared=1 observed=8\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, decoded, "retained: scan=none ms_level=1\nrecords=16 values=96\n"));
+    var compressed: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer compressed.deinit();
+    var gz = try mzml.zlib.gzip.Compressor.init(std.testing.allocator, .fast);
+    defer gz.deinit();
+    try (try gz.startWriter(&compressed.writer)).writeAll(source);
+    try gz.finishWriter();
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzML.gz", .data = compressed.written() });
+    const from_gzip = try run(dir.dir, options.stream, &.{"input.mzML.gz"});
+    defer std.testing.allocator.free(from_gzip);
+    try std.testing.expectEqualStrings(decoded, from_gzip);
     const metadata = try run(dir.dir, options.stream, &.{ "input.mzML", "--metadata" });
     defer std.testing.allocator.free(metadata);
     try std.testing.expect(std.mem.indexOf(u8, metadata, "  array=") == null);

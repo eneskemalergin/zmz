@@ -1,15 +1,16 @@
 //! Exercises metadata access, array decoding, and indexed lookups on explicit mzML files.
 //!
 //! For each file it rebuilds the index (policy `rebuild`); when the file has an embedded index, it
-//! also opens that one as readers do by default (policy `open_embedded`), compares every entry
-//! with the rebuilt index, and compares the first, middle, and last records looked up through both.
-//! It then streams every record, resolving its metadata and decoding its arrays, compares the
-//! first, middle, and last record with their indexed lookups, and prints the totals. Selected-ion
-//! and isolation-window fields are read one at a time, so a malformed field (a bad value, or a
-//! group reference that does not resolve) is counted in `invalid_fields` and the rest of the file
-//! is still checked. Any other failure stops at that file, prints the record it stopped in (kind,
-//! position within the kind, and ID) when it was in one, then the file and its error, and exits
-//! with status 1.
+//! also opens that one as readers do by default (policy `open_embedded`), compares every entry with
+//! the rebuilt index, and compares the first, middle, and last records looked up through both. It
+//! then streams every record, resolving its metadata and decoding its arrays, compares the first,
+//! middle, and last record with their indexed lookups, and prints the totals. Selected-ion and
+//! isolation-window fields are read one at a time, so a malformed field (a bad value, or a group
+//! reference that does not resolve) is counted in `invalid_fields` and the rest of the file is
+//! still checked. A gzip file is read forward to its last checksum, but no offset leads into it, so
+//! it is neither indexed nor looked up. Any other failure stops at that file, prints the record it
+//! stopped in (kind, position within the kind, and ID) when it was in one, then the file and its
+//! error, and exits with status 1.
 
 const std = @import("std");
 const mzml = @import("zmz").mzml;
@@ -65,19 +66,31 @@ const Totals = struct {
 fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Totals {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
-    var failure: ?mzml.Diagnostic = null;
-    var index = mzml.IndexedReader.buildWithDiagnostic(allocator, .{ .file = .{ .handle = file, .io = io } }, .{ .policy = .rebuild }, &failure) catch |err| {
-        if (failure) |report| std.debug.print("index diagnostic: {f}\n", .{report});
-        return err;
-    };
-    defer index.deinit();
-    errdefer if (index.diagnostic()) |report| std.debug.print("index diagnostic: {f}\n", .{report});
-    var totals: Totals = .{};
-    totals.embedded_index = try checkEmbedded(allocator, io, file, &index);
     var buffer: [64 * 1024]u8 = undefined;
     var input = file.reader(io, &buffer);
-    var reader = try mzml.StreamReader.init(allocator, &input.interface, .{});
+    var decompressor: ?mzml.zlib.gzip.Decompressor =
+        if (std.mem.eql(u8, input.interface.peek(2) catch "", "\x1f\x8b")) try .init(allocator) else null;
+    defer if (decompressor) |*gz| gz.deinit();
+    const gzip = if (decompressor) |*gz| gz else null;
+    var failure: ?mzml.Diagnostic = null;
+    var rebuilt: ?mzml.IndexedReader = if (gzip != null)
+        null
+    else
+        mzml.IndexedReader.buildWithDiagnostic(allocator, .{ .file = .{ .handle = file, .io = io } }, .{ .policy = .rebuild }, &failure) catch |err| {
+            if (failure) |report| std.debug.print("index diagnostic: {f}\n", .{report});
+            return err;
+        };
+    defer if (rebuilt) |*index| index.deinit();
+    errdefer if (rebuilt) |*index| if (index.diagnostic()) |report| std.debug.print("index diagnostic: {f}\n", .{report});
+    var totals: Totals = .{};
+    totals.embedded_index = if (rebuilt) |*index| try checkEmbedded(allocator, io, file, index) else .skipped;
+    const source = if (gzip) |gz| gz.startReader(&input.interface, .{}) else &input.interface;
+    var reader = try mzml.StreamReader.init(allocator, source, .{ .gzip = gzip });
     defer reader.deinit();
+    // Damage can break the document before the reader meets the checksum that proves it.
+    errdefer if (gzip) |gz| if (gz.failure() == null) {
+        gz.finish() catch |cause| std.debug.print("the gzip file is damaged: {s}\n", .{@errorName(cause)});
+    };
     const header = reader.readHeader() catch |err| {
         reportReaderFailure(&reader, err);
         return err;
@@ -85,7 +98,7 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Totals
     const declarations = try header.cvDeclarations(allocator);
     defer allocator.free(declarations);
     const resolver = mzml.cv.Resolver.init(declarations);
-    const count = index.entryCount();
+    const count = if (rebuilt) |*index| index.entryCount() else 0;
     var decoded = mzml.DecodedArrays.init(allocator, .{});
     defer decoded.deinit();
     var ordinals = [_]usize{ 0, 0 };
@@ -99,12 +112,12 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Totals
         const ordinal = ordinals[k];
         ordinals[k] += 1;
         errdefer std.debug.print("record: {t} {d} '{s}'\n", .{ record.node.kind, ordinal, record.id });
-        if (totals.records == 0 or totals.records == count / 2 or totals.records == count -| 1) {
+        if (rebuilt) |*index| if (totals.records == 0 or totals.records == count / 2 or totals.records == count -| 1) {
             var found = (try index.at(allocator, record.node.kind, ordinal)) orelse return error.MissingIndexedRecord;
             defer found.deinit();
             if (!same(record.node, found.value.node)) return error.IndexedRecordMismatch;
             totals.lookups += 1;
-        }
+        };
         totals.records += 1;
         try checkMetadata(record, header.groups, resolver, &totals);
         decoded.decodeRecord(record, header.groups) catch |err| {
@@ -119,7 +132,7 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Totals
         }
         totals.arrays = std.math.add(usize, totals.arrays, decoded.len()) catch return error.LimitExceeded;
     }
-    if (totals.records != count) {
+    if (rebuilt != null and totals.records != count) {
         std.debug.print("records read: {d}, rebuilt index: {d}\n", .{ totals.records, count });
         return error.RecordCountMismatch;
     }
@@ -178,7 +191,7 @@ fn checkEmbedded(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, re
     return .matches;
 }
 
-const Embedded = enum { none, matches, refused };
+const Embedded = enum { none, matches, refused, skipped };
 
 // Whether the bytes from `start` up to `end` are all XML whitespace (a short gap at most).
 fn onlyWhitespace(io: std.Io, file: std.Io.File, start: u64, end: u64) !bool {

@@ -12,6 +12,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
   - It holds 175 KB, allocated once and reused from file to file. Members read as one file, each checked against its CRC-32 and length. `Options.output_bytes` bounds what a file may decompress to.
   - A damaged file fails the read with `ReadFailed`. With the new option `gzip` of `StreamReader`, `Events`, and `mgf.Reader`, the whole file is checked by the end of the records, also behind the index of an mzML file, and the diagnostic names the cause, under the new ID `ZMZ0034` (`input_decompression_failed`). `finish` checks the rest for a caller that stops earlier.
 - **Writing gzip:** `zlib.gzip.Compressor` writes them, at one of the three `zlib.Preset`s: `startWriter` takes the file's writer and returns the sink for `Writer.init`, `Writer.initIndexed`, or `mgf.Writer`, and `finishWriter` ends the file. Index offsets and `fileChecksum` count the document's own bytes, as in a plain file. `Writer.initFile` goes back to patch what it wrote, so it cannot write gzip.
+- **Gzip in the tools:** `check-mzml`, `check-mgf`, and the `mzml-stream` example read `.gz` files.
 
 ### Changed
 

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const options = @import("check_test_options");
+const gzip = @import("zmz").zlib.gzip;
 
 // Two blocks: the first with a malformed charge and a peak annotated in its third column, the
 // second with a reversed scan range; the trailer has no final line break.
@@ -85,4 +86,34 @@ test "[cli] - [check-mgf]: stops at a file it cannot read, names it with the lin
     defer std.testing.allocator.free(usage.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, usage.term);
     try std.testing.expectEqualStrings("usage: zig build check-mgf -- FILE.mgf [FILE.mgf ...]\n", usage.stderr);
+}
+fn gzipped(bytes: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var gz = try gzip.Compressor.init(std.testing.allocator, .fast);
+    defer gz.deinit();
+    try (try gz.startWriter(&out.writer)).writeAll(bytes);
+    try gz.finishWriter();
+    return out.toOwnedSlice();
+}
+
+test "[cli] - [check-mgf]: reads a gzip file without an index, and names a cut one's line" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const file = try gzipped(MALFORMED_VALUES);
+    defer std.testing.allocator.free(file);
+    const executable = try executablePath();
+    defer std.testing.allocator.free(executable);
+    for ([_][3][]const u8{
+        .{ file, "a.gz: blocks=2 peaks=3 lookups=0 copy=exact\n", "" },
+        .{ file[0 .. file.len - 8], "", "a.gz: ReadFailed\n[ZMZ0034] read: compressed input is damaged (TruncatedInput); line=" },
+    }) |case| {
+        try dir.dir.writeFile(std.testing.io, .{ .sub_path = "a.gz", .data = case[0] });
+        const result = try run(dir.dir, &.{ executable, "a.gz" });
+        defer std.testing.allocator.free(result.stdout);
+        defer std.testing.allocator.free(result.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = @intFromBool(case[2].len != 0) }, result.term);
+        try std.testing.expectStringStartsWith(result.stdout, case[1]);
+        try std.testing.expectStringStartsWith(result.stderr, case[2]);
+    }
 }

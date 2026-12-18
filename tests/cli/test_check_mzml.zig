@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const options = @import("check_test_options");
+const gzip = @import("zmz").zlib.gzip;
 
 // A document up to its run's opening tag.
 const HEAD =
@@ -165,4 +166,52 @@ test "[cli] - [check-mzml]: stops at an embedded index that disagrees with the r
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, cut.term);
     try std.testing.expectEqualStrings("", cut.stdout);
     try std.testing.expect(std.mem.endsWith(u8, cut.stderr, "xml_rule=unexpected_end\ncut.mzML: InvalidXml\n"));
+}
+fn gzipped(bytes: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var gz = try gzip.Compressor.init(std.testing.allocator, .fast);
+    defer gz.deinit();
+    try (try gz.startWriter(&out.writer)).writeAll(bytes);
+    try gz.finishWriter();
+    return out.toOwnedSlice();
+}
+
+test "[cli] - [check-mzml]: reads a gzip file forward to its last checksum, without an index" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const plain = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "tests/mzml/data/writer_indexed.mzML", std.testing.allocator, .limited(64 * 1024));
+    defer std.testing.allocator.free(plain);
+    const file = try gzipped(plain);
+    defer std.testing.allocator.free(file);
+    const damaged = try std.testing.allocator.dupe(u8, file);
+    defer std.testing.allocator.free(damaged);
+    damaged[damaged.len - 8] ^= 1;
+    // A byte of the text itself, changed in stored blocks: the document breaks before the checksum.
+    var stored: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stored.deinit();
+    const length: u16 = @intCast(plain.len);
+    try stored.writer.writeAll("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x01");
+    try stored.writer.writeInt(u16, length, .little);
+    try stored.writer.writeInt(u16, ~length, .little);
+    try stored.writer.writeAll(plain);
+    try stored.writer.writeInt(u32, std.hash.Crc32.hash(plain), .little);
+    try stored.writer.writeInt(u32, length, .little);
+    stored.written()[60] = '<';
+    for ([_][3][]const u8{
+        .{ file, "a.gz: records=16 arrays=32 values=96 lookups=0 embedded_index=skipped\n" ++ NO_METADATA, "" },
+        .{ damaged, "", "diagnostic: [ZMZ0034] read_record: compressed input is damaged (ChecksumMismatch); stage=input;" },
+        .{ stored.written(), "", "diagnostic: [ZMZ0011] read_header: XML cannot be processed (InvalidXml); stage=xml;" },
+        .{ file[0..200], "", "diagnostic: [ZMZ0034] read_header: compressed input is damaged (TruncatedInput); stage=input;" },
+    }) |case| {
+        try dir.dir.writeFile(std.testing.io, .{ .sub_path = "a.gz", .data = case[0] });
+        const result = try runChecker(dir.dir, "a.gz");
+        defer std.testing.allocator.free(result.stdout);
+        defer std.testing.allocator.free(result.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = @intFromBool(case[2].len != 0) }, result.term);
+        try std.testing.expectEqualStrings(case[1], result.stdout);
+        try std.testing.expectStringStartsWith(result.stderr, case[2]);
+        const hidden = std.mem.indexOf(u8, result.stderr, "\nthe gzip file is damaged: ChecksumMismatch\n") != null;
+        try std.testing.expectEqual(case[0].ptr == stored.written().ptr, hidden);
+    }
 }
