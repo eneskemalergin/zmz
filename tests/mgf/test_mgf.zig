@@ -898,7 +898,14 @@ fn expectSameThroughBufferWith(source: []const u8, buffer_len: usize, directory:
 fn expectSameReport(expected: mgf.Diagnostic, actual: mgf.Diagnostic) !void {
     try std.testing.expectEqual(expected.line, actual.line);
     try std.testing.expectEqual(expected.offset, actual.offset);
-    try std.testing.expectEqual(expected.detail, actual.detail);
+    var detail = actual.detail;
+    // A line read in pieces is refused at the piece that makes it too long.
+    if (detail == .limit and detail.limit.name == .line_bytes) {
+        const needed = &detail.limit.needed.?;
+        try std.testing.expect(needed.* > detail.limit.maximum and needed.* <= expected.detail.limit.needed.?);
+        needed.* = expected.detail.limit.needed.?;
+    }
+    try std.testing.expectEqual(expected.detail, detail);
 }
 
 fn expectSameBlock(expected: *const mgf.Block, actual: *const mgf.Block) !void {
@@ -908,6 +915,7 @@ fn expectSameBlock(expected: *const mgf.Block, actual: *const mgf.Block) !void {
     try std.testing.expectEqual(expected.peak_count, actual.peak_count);
     try std.testing.expectEqual(expected.peak_start, actual.peak_start);
     try std.testing.expectEqual(expected.peak_end, actual.peak_end);
+    try std.testing.expectEqual(expected.peak_line, actual.peak_line);
     try std.testing.expectEqual(expected.peaks_mixed, actual.peaks_mixed);
     try std.testing.expectEqual(expected.first_line, actual.first_line);
     try std.testing.expectEqual(expected.offset, actual.offset);
@@ -916,6 +924,72 @@ fn expectSameBlock(expected: *const mgf.Block, actual: *const mgf.Block) !void {
 const LINE_ENDINGS =
     "\xEF\xBB\xBFCOM=bom\r\n" ++ "BEGIN IONS\r\nTITLE=crlf\r\n100 1\r\nEND IONS\r\n" ++
     "\rBEGIN IONS\rTITLE=cr\r200 2\rEND IONS\r" ++ "BEGIN IONS\nTITLE=lf\n300 3\nKEY=late\n# c\n301 4\nEND IONS";
+
+test "[property] - [MGF reading]: long runs of peaks read and fail alike whole, in pieces, and through the index" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const source = "BEGIN IONS\nTITLE=a\n" ++ "100.25 7\n" ** 12 ++ "101.5 8.25\r\n" ** 12 ++ "102 9\r" ** 15 ++ "KEY=late\n" ++
+        "200.125 1e3 2+\n" ** 9 ++ "\n-5 3\n" ++ "300 1\n" ** 40 ++ "END IONS\nBEGIN IONS\nTITLE=b\n" ++ "1 2\n" ** 40 ++
+        "400" ++ " " ** 100 ++ "5\n" ++ "3 4\n" ** 40 ++ "END IONS\n";
+    for ([_]usize{ 1, 7, 40, 64 }) |buffer_len| try expectSameThroughBuffer(source, buffer_len, directory.dir);
+    for (1..100) |limit| try expectSameThroughBufferWith(source, 40, directory.dir, .{ .lines = limit });
+    for (1..130) |limit| try expectSameThroughBufferWith(source, 40, directory.dir, .{ .line_bytes = limit });
+    for (0..source.len / 5) |i| try expectSameThroughBufferWith(source, 40, directory.dir, .{ .block_bytes = 5 * i });
+
+    var input = std.Io.Reader.fixed(source);
+    var reader = try mgf.Reader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    var index = try mgf.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{});
+    defer index.deinit();
+    for (0..2) |position| {
+        var found = (try index.at(std.testing.allocator, position)).?;
+        defer found.deinit();
+        try expectSameBlock((try reader.next()).?, &found.block);
+    }
+}
+
+test "[property] - [MGF values]: peaks read the same however their line is written" {
+    var prng = std.Random.DefaultPrng.init(0x6d67_6602);
+    const random = prng.random();
+    // A number of more than 19 digits has its line read by tokens, and any other in one pass.
+    const forms = [_][]const u8{ "# #\n", "# # \n", "#\t#\n", "# \x0b #\n", "\t # #\n", "# #\r\n", "# #\r", "# # 0\n", "+# #\t0 more\n", "#e0 #E+00\n", "#e-0 #e00000\r\n" };
+    for (0..300) |_| {
+        var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer source.deinit();
+        try source.writer.writeAll("BEGIN IONS\n");
+        var expected: [2]f64 = undefined;
+        var numbers: [2][32]u8 = undefined;
+        var texts: [2][]const u8 = undefined;
+        for (&expected, &numbers, &texts) |*value, *number, *text| {
+            // Up to 21 digits with a point anywhere: more than one pass takes.
+            const len = random.intRangeAtMost(usize, 1, 21);
+            for (number[0 .. len + 1]) |*byte| byte.* = '0' + random.uintLessThan(u8, 10);
+            const point = random.uintAtMost(usize, len);
+            if (random.uintLessThan(u8, 4) != 0) number[point] = '.';
+            text.* = number[0 .. len + 1];
+            value.* = try std.fmt.parseFloat(f64, text.*);
+        }
+        // A line that starts with its point is a peak too.
+        for (forms) |form| {
+            var next: usize = 0;
+            for (form) |byte| if (byte == '#') {
+                try source.writer.writeAll(texts[next]);
+                next += 1;
+            } else try source.writer.writeByte(byte);
+        }
+        try source.writer.writeAll("END IONS");
+        var input = std.Io.Reader.fixed(source.written());
+        var reader = try mgf.Reader.init(std.testing.allocator, &input, .{});
+        defer reader.deinit();
+        const block = (try reader.next()).?;
+        var mz: [forms.len]f64 = undefined;
+        var intensity: [forms.len]f64 = undefined;
+        var charge: [forms.len]i32 = undefined;
+        try std.testing.expectEqual(forms.len, try block.readPeaks(.{ .mz = &mz, .intensity = &intensity, .charge = &charge }));
+        const wanted: [2]u64 = @bitCast(expected);
+        for (mz, intensity, charge) |m, i, c| try std.testing.expectEqual([3]u64{ wanted[0], wanted[1], 0 }, [3]u64{ @bitCast(m), @bitCast(i), @intCast(c) });
+    }
+}
 
 test "[property] - [MGF reading]: lines and line breaks split across every refill read the same" {
     var directory = std.testing.tmpDir(.{});

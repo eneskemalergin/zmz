@@ -4,7 +4,9 @@
 //! exponent, a leading sign, `INF`, `-INF`, `NaN`) and also `nan`, `inf`, and `infinity` in any
 //! case with an optional sign, the spellings C, Python, and Rust print. A value whose digits fit
 //! 53 bits and whose power of ten is at most 22 is converted exactly with one correctly rounded
-//! operation (Clinger's fast path); every other value goes to `std.fmt.parseFloat`.
+//! operation (Clinger's fast path). A longer one of at most 19 digits, such as an m/z written with
+//! every digit of its double, is converted with one or two integer products (Eisel and Lemire's
+//! algorithm); every other value goes to `std.fmt.parseFloat`.
 //!
 //! Formatting writes the shortest decimal that reads back to the same value, the digits Ryu gives,
 //! without an exponent from 1e-5 to below 1e16 and in Ryu's scientific form otherwise. A value with
@@ -29,84 +31,158 @@ const POW10 = blk: {
     break :blk table;
 };
 const MAX_EXACT: u64 = 1 << 53;
+/// Digits a `u64` always holds.
+const MAX_DIGITS = 19;
+
 /// Fraction digits the fast path tries before Ryu: instruments write m/z and intensities with at
 /// most six, and a value converted from `f32` has more and goes straight to Ryu.
 const MAX_FAST_FRACTION = 6;
 
+/// The number at `start`, read in one pass: its value, as `parse` gives it, and where it ends. Null
+/// when there is none, or one that only `parse` reads: a word, more than 19 digits, or a power of
+/// ten too large for the exact conversions.
+pub fn scan(bytes: []const u8, start: usize) ?struct { value: f64, end: usize } {
+    var at = start;
+    // Both signs, and little else, come before the point and the digits.
+    const signed = at < bytes.len and bytes[at] < '.' and (bytes[at] == '-' or bytes[at] == '+');
+    if (signed) at += 1;
+    var number: u64 = 0;
+    const first = at;
+    at = takeDigits(bytes, first, &number);
+    var digits = at - first;
+    var fraction: usize = 0;
+    if (at < bytes.len and bytes[at] == '.') {
+        const point = at;
+        at = takeDigits(bytes, point + 1, &number);
+        fraction = at - point - 1;
+        digits += fraction;
+    }
+    if (digits == 0 or digits > MAX_DIGITS) return null;
+    const value = if (at < bytes.len and bytes[at] | 0x20 == 'e') scaled: {
+        var exponent: u64 = 0;
+        const sign = at + 1;
+        const negative = sign < bytes.len and bytes[sign] == '-';
+        const from = sign + @intFromBool(negative or (sign < bytes.len and bytes[sign] == '+'));
+        at = takeDigits(bytes, from, &exponent);
+        if (at == from or at - from > 4) return null;
+        const power = if (negative) -@as(i32, @intCast(exponent)) else @as(i32, @intCast(exponent));
+        break :scaled timesPowerOfTen(number, power - @as(i32, @intCast(fraction))) orelse return null;
+    } else quotient(number, fraction);
+    return .{ .value = if (signed and bytes[start] == '-') -value else value, .end = at };
+}
+
+/// `number` times 10^`power`, correctly rounded, where one exact conversion gives it.
+fn timesPowerOfTen(number: u64, power: i32) ?f64 {
+    if (power <= 0 and power >= -MAX_DIGITS) return quotient(number, @intCast(-power));
+    if (number > MAX_EXACT or @abs(power) >= POW10.len) return null;
+    const value: f64 = @floatFromInt(number);
+    return if (power < 0) value / POW10[@intCast(-power)] else value * POW10[@intCast(power)];
+}
+
+/// Adds the digits at `start` to `number`, up to eight a step, and returns where they end. A number
+/// of more than 19 digits wraps.
+fn takeDigits(bytes: []const u8, start: usize, number: *u64) usize {
+    const powers = comptime powers: {
+        var table: [9]u64 = undefined;
+        for (&table, 0..) |*entry, i| entry.* = std.math.pow(u64, 10, i);
+        break :powers table;
+    };
+    var at = start;
+    while (bytes.len - at >= 8) {
+        const word = std.mem.readInt(u64, bytes[at..][0..8], .little);
+        // Sets the high bit of the first byte that is not a digit and of none before it.
+        const other = ((word +% 0x4646464646464646) | (word -% 0x3030303030303030)) & 0x8080808080808080;
+        const count = @ctz(other) / 8;
+        if (count == 0) return at;
+        // Shifted to the word's end, the digits have zeros before them. Neighbours then join into
+        // pairs, fours, and the whole.
+        var value = (word & 0x0f0f0f0f0f0f0f0f) << @intCast(64 - 8 * @as(u7, count));
+        value = (value *% (10 << 8 | 1) >> 8) & 0x00ff00ff00ff00ff;
+        value = (value *% (100 << 16 | 1) >> 16) & 0x0000ffff0000ffff;
+        value = value *% (10_000 << 32 | 1) >> 32;
+        number.* = number.* *% powers[count] +% value;
+        at += count;
+        if (count < 8) return at;
+    }
+    while (at < bytes.len and isDigit(bytes[at])) : (at += 1) number.* = number.* *% 10 +% (bytes[at] - '0');
+    return at;
+}
+
+/// `number` over 10^`fraction`, correctly rounded; `fraction` is at most 19.
+fn quotient(number: u64, fraction: usize) f64 {
+    if (number <= MAX_EXACT) return @as(f64, @floatFromInt(number)) / POW10[fraction];
+    // The number, its highest bit moved to bit 63, times the first 64 bits of the power's
+    // reciprocal, gives the 53 bits of the result and more. When the bits below them are all set, a
+    // carry from the reciprocal's next 64 bits could still reach them, so those are multiplied too.
+    const shift: u6 = @intCast(@clz(number));
+    const reciprocal = RECIPROCALS[fraction];
+    const first = @as(u128, number << shift) * @as(u64, @truncate(reciprocal >> 64));
+    var high: u64 = @truncate(first >> 64);
+    var low: u64 = @truncate(first);
+    if (high & 0x1ff == 0x1ff) {
+        const second: u64 = @truncate((@as(u128, number << shift) * @as(u64, @truncate(reciprocal))) >> 64);
+        low, const carry = @addWithOverflow(low, second);
+        high += carry;
+    }
+    const top: u6 = @intCast(high >> 63);
+    // 54 bits: the result's and the one that rounds it.
+    const drop = top + 9;
+    var bits = high >> drop;
+    // A value halfway between two doubles, which only a fraction of at most four digits can be, goes
+    // to the even one.
+    if (low <= 1 and fraction <= 4 and bits & 3 == 1 and bits << drop == high) bits -= 1;
+    bits = (bits + (bits & 1)) >> 1;
+    const exponent = @as(u64, 1023 + 63) + top - shift - (fraction * 217706 + 0xffff) / 0x10000;
+    // The sum carries a result rounded up to a power of two into the exponent.
+    return @bitCast(((exponent - 1) << 52) + bits);
+}
+
+/// The first 128 bits of 1 / 5^n, rounded up, the highest one set.
+const RECIPROCALS = blk: {
+    @setEvalBranchQuota(10_000);
+    var table: [MAX_DIGITS + 1]u128 = undefined;
+    for (&table, 0..) |*entry, n| {
+        const power = std.math.pow(u128, 5, n);
+        const bits = 128 - @clz(power - 1);
+        entry.* = if (n == 0) 1 << 127 else @intCast((@as(u256, 1) << (127 + bits)) / power + 1);
+    }
+    break :blk table;
+};
+
 /// Parses one whole token; white space is not trimmed.
 pub fn parse(token: []const u8) Error!f64 {
-    if (token.len == 0) return error.InvalidValue;
-    var position: usize = 0;
-    var negative = false;
-    if (token[0] == '+' or token[0] == '-') {
-        negative = token[0] == '-';
-        position = 1;
-    }
-    var mantissa: u64 = 0;
-    var digits: usize = 0; // significant digits kept in `mantissa`
-    var seen: usize = 0; // digits of any kind
-    var exponent: i32 = 0;
-    var truncated = false;
-    while (position < token.len and isDigit(token[position])) : (position += 1) {
-        seen += 1;
-        const digit = token[position] - '0';
-        if (digits == 0 and digit == 0) continue;
-        if (digits < 19) {
-            mantissa = mantissa * 10 + digit;
-            digits += 1;
-        } else {
-            exponent += 1;
-            truncated = truncated or digit != 0;
-        }
-    }
-    if (position < token.len and token[position] == '.') {
-        position += 1;
-        while (position < token.len and isDigit(token[position])) : (position += 1) {
-            seen += 1;
-            const digit = token[position] - '0';
-            if (digits == 0 and digit == 0) {
-                exponent -= 1;
-                continue;
-            }
-            if (digits < 19) {
-                mantissa = mantissa * 10 + digit;
-                digits += 1;
-                exponent -= 1;
-            } else truncated = truncated or digit != 0;
-        }
-    }
-    if (seen == 0) return special(token, negative);
-    if (position < token.len and (token[position] == 'e' or token[position] == 'E')) {
-        position += 1;
-        var exponent_negative = false;
-        if (position < token.len and (token[position] == '+' or token[position] == '-')) {
-            exponent_negative = token[position] == '-';
-            position += 1;
-        }
-        const start = position;
-        var written: i32 = 0;
-        while (position < token.len and isDigit(token[position])) : (position += 1) {
-            if (written < 100_000) written = written * 10 + (token[position] - '0') else truncated = true;
-        }
-        if (position == start) return error.InvalidValue;
-        exponent += if (exponent_negative) -written else written;
-    }
-    if (position != token.len) return error.InvalidValue;
-    if (!truncated and mantissa <= MAX_EXACT and exponent >= -22 and exponent <= 22) {
-        var value: f64 = @floatFromInt(mantissa);
-        value = if (exponent < 0) value / POW10[@intCast(-exponent)] else value * POW10[@intCast(exponent)];
-        return if (negative) -value else value;
-    }
+    if (scan(token, 0)) |number| if (number.end == token.len) return number.value;
+    if (!isDecimal(token)) return special(token);
     const value = std.fmt.parseFloat(f64, token) catch return error.InvalidValue;
     if (!std.math.isFinite(value)) return error.Overflow;
     return value;
 }
 
-fn special(token: []const u8, negative: bool) Error!f64 {
-    const word = if (token[0] == '+' or token[0] == '-') token[1..] else token;
+/// Whether a token is digits with an optional sign, point, and exponent, of any length.
+fn isDecimal(token: []const u8) bool {
+    var ignored: u64 = 0;
+    const first = @intFromBool(token.len != 0 and (token[0] == '+' or token[0] == '-'));
+    var at = takeDigits(token, first, &ignored);
+    var digits = at - first;
+    if (at < token.len and token[at] == '.') {
+        const point = at;
+        at = takeDigits(token, point + 1, &ignored);
+        digits += at - point - 1;
+    }
+    if (digits == 0) return false;
+    if (at < token.len and token[at] | 0x20 == 'e') {
+        const from = at + 1 + @intFromBool(at + 1 < token.len and (token[at + 1] == '+' or token[at + 1] == '-'));
+        at = takeDigits(token, from, &ignored);
+        if (at == from) return false;
+    }
+    return at == token.len;
+}
+
+fn special(token: []const u8) Error!f64 {
+    const word = if (token.len != 0 and (token[0] == '+' or token[0] == '-')) token[1..] else token;
     if (std.ascii.eqlIgnoreCase(word, "nan")) return std.math.nan(f64);
     if (std.ascii.eqlIgnoreCase(word, "inf") or std.ascii.eqlIgnoreCase(word, "infinity"))
-        return if (negative) -std.math.inf(f64) else std.math.inf(f64);
+        return if (token[0] == '-') -std.math.inf(f64) else std.math.inf(f64);
     return error.InvalidValue;
 }
 
@@ -213,17 +289,20 @@ fn expectSameAsStd(value: f64) !void {
 test "[edge] - [MGF decimal]: the fast path's edges read as std.fmt.parseFloat reads them" {
     // The exact-integer bound (2^53 and one past it), the exact powers of ten (22 and 23, both
     // signs), 19 kept digits with a nonzero digit dropped and with only zeros dropped.
-    const tokens = [_][]const u8{
+    const exact = [_][]const u8{
         "9007199254740992",        "9007199254740993",       "1e22",                "1e23",
         "1e-22",                   "1e-23",                  "4.5e22",              "123456789012345678901",
         "123456789012345678900",   "1234567890123456789000", "0.1",                 "-0",
-        "0.000000000000000000001", "9007199254740991e-22",   "9007199254740991e22",
-        // One past the exact bound, and powers of ten one past the exact ones, where a fast path
-        // would round twice.
-        "9007199254740993e-16",
-        "9007199254740993e-22",    "3e23",                   "7e-23",
+        "0.000000000000000000001", "9007199254740991e-22",   "9007199254740991e22", "1e00005",
+        "12E-00003",               "+0e99999",               "-1.5e+3",             "15e-1",
     };
-    for (tokens) |token| {
+    // One past the exact bound, and powers of ten one past the exact ones, where a fast path would
+    // round twice.
+    const rounded_once = [_][]const u8{ "9007199254740993e-16", "9007199254740993e-22", "3e23", "7e-23" };
+    // Halfway between two doubles, one of them even, and values whose second product carries.
+    const halfway = [_][]const u8{ "11434813401807437", "4662160845133608.5", "3345816927885109.25", "2004542639311943.125", "802310500377625.5625" };
+    const carried = [_][]const u8{ "51547528168350668.00", "347756220217675232.0", "33141291687781558.0" };
+    for (exact ++ rounded_once ++ halfway ++ carried) |token| {
         const expected = try std.fmt.parseFloat(f64, token);
         try std.testing.expectEqual(@as(u64, @bitCast(expected)), @as(u64, @bitCast(try parse(token))));
     }
@@ -297,7 +376,7 @@ test "[unit] - [MGF decimal]: parses the special spellings and refuses others" {
     try std.testing.expectEqual(@as(f64, 5), try parse("5."));
     try std.testing.expectEqual(@as(f64, 100), try parse("+1e2"));
     try std.testing.expect(std.math.signbit(try parse("-0")));
-    for ([_][]const u8{ "", "+", ".", "e5", "1e", "1e+", "100,5", "1_000", "0x10", "1.2.3", "nanx", "in", "--1", "1 " }) |token|
+    for ([_][]const u8{ "", "+", ".", "+.", "e5", "1e", "1e+", "1e5.", "1ee5", "100,5", "1_000", "0x10", "1.2.3", "nanx", "in", "--1", "1 " }) |token|
         try std.testing.expectError(error.InvalidValue, parse(token));
     try std.testing.expectError(error.Overflow, parse("1e400"));
     // An exponent too long to hold, after many fraction zeros, still overflows.

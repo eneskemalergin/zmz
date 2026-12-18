@@ -202,6 +202,11 @@ fn load(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry) Error!
     var builder: Block.Builder = .init(false);
     var position: usize = 0;
     while (position < bytes.len) {
+        if (builder.in_block and std.ascii.isDigit(bytes[position])) {
+            const run = Block.peakRun(bytes, position, std.math.maxInt(usize), std.math.maxInt(u32));
+            builder.addPeaks(@intCast(run.lines), @intCast(position), @intCast(run.end));
+            position = run.end;
+        }
         const start = position;
         const end = Block.nextLine(bytes, start);
         position = end.next;

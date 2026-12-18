@@ -92,8 +92,7 @@ const MAX_LINE_BYTES = 1 << 30;
 /// Call deinit even after a failure.
 pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader, options: Options) error{InvalidOptions}!Reader {
     const limits = options.limits;
-    // Offsets in a part and line indexes are 32 bits; a line, and so a number in it, is at most
-    // MAX_LINE_BYTES, which keeps the number parser's 32-bit exponent count from overflowing.
+    // Offsets in a part, line indexes, and the lengths in a line are 32 bits.
     if (limits.block_bytes > std.math.maxInt(u32) or limits.header_bytes > std.math.maxInt(u32) or
         limits.line_bytes > MAX_LINE_BYTES or limits.lines > std.math.maxInt(u32) or limits.line_bytes == 0 or
         limits.lines == 0) return error.InvalidOptions;
@@ -197,6 +196,10 @@ fn run(self: *Reader, start_which: Which) Error!bool {
         };
         var position: usize = 0;
         while (position < available.len) {
+            if (self.stage == .in_block and std.ascii.isDigit(available[position])) {
+                position = self.addPeaks(available, position);
+                if (position == available.len) break;
+            }
             const found = Block.findBreak(available, position);
             const at = found orelse break;
             // A CR that ends the buffer may be followed by an LF in the next one.
@@ -241,6 +244,21 @@ fn run(self: *Reader, start_which: Which) Error!bool {
         }
         self.input.toss(available.len);
     }
+}
+
+// Adds the run of peak lines at `position` to the current block and returns where it ends. The line
+// after it is read on its own, which also reports a limit that one crosses.
+fn addPeaks(self: *Reader, available: []const u8, position: usize) usize {
+    const limits = self.options.limits;
+    const part = &self.current;
+    const room = limits.block_bytes -| part.bytes.items.len;
+    if (position >= room) return position;
+    const peaks = Block.peakRun(available[0..@min(available.len, room)], position, limits.line_bytes, limits.lines - part.builder.lines);
+    const start = part.bytes.items.len + position;
+    part.builder.addPeaks(@intCast(peaks.lines), @intCast(start), @intCast(start + (peaks.end - position)));
+    self.line_number += peaks.lines;
+    self.offset += peaks.end - position;
+    return peaks.end;
 }
 
 const RawLine = struct {

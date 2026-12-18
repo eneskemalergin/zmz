@@ -285,6 +285,18 @@ pub fn readPeaks(self: *Block, output: PeakOutput) PeakError!usize {
     var filled: usize = 0;
     while (position < bytes.len) : (index += 1) {
         const start = position;
+        if (scanPeak(bytes, start)) |peak| {
+            output.mz[filled] = peak.mz;
+            output.intensity[filled] = peak.intensity;
+            const end = if (peak.end < bytes.len and bytes[peak.end] == '\n') LineEnd{ .text_end = peak.end, .next = peak.end + 1 } else nextLine(bytes, peak.end);
+            if (output.charge) |charge| {
+                var cursor: usize = 0;
+                charge[filled] = if (nextToken(bytes[peak.end..end.text_end], &cursor)) |text| parseCharge(text) catch |err| return self.failLine(index, start, err) else 0;
+            }
+            filled += 1;
+            position = end.next;
+            continue;
+        }
         const end = nextLine(bytes, start);
         position = end.next;
         const text = bytes[start..end.text_end];
@@ -303,6 +315,25 @@ pub fn readPeaks(self: *Block, output: PeakOutput) PeakError!usize {
     }
     std.debug.assert(filled == count);
     return filled;
+}
+
+// The two numbers of the peak line at `start`, read in one pass, and where the second one ends. Null
+// for a blank line, one that is no peak or is faulty, and one with a number that only
+// `decimal.parse` reads; such a line is read by its tokens.
+fn scanPeak(bytes: []const u8, start: usize) ?struct { mz: f64, intensity: f64, end: usize } {
+    const mz = decimal.scan(bytes, skipGap(bytes, start)) orelse return null;
+    const gap = skipGap(bytes, mz.end);
+    if (gap == mz.end) return null;
+    const intensity = decimal.scan(bytes, gap) orelse return null;
+    if (intensity.end < bytes.len and bytes[intensity.end] != '\n' and !isSpace(bytes[intensity.end])) return null;
+    return .{ .mz = mz.value, .intensity = intensity.value, .end = intensity.end };
+}
+
+// Past the white space at `start` that does not end the line.
+fn skipGap(bytes: []const u8, start: usize) usize {
+    var at = start;
+    while (at < bytes.len and bytes[at] <= ' ' and isSpace(bytes[at]) and bytes[at] != '\r') at += 1;
+    return at;
 }
 
 fn failLine(self: *Block, index: usize, start: usize, err: anytype) @TypeOf(err) {
@@ -348,6 +379,12 @@ pub const BOM = "\xEF\xBB\xBF";
 /// param is a peak, so no line there is passed over; outside one, such a line (a peptide mass
 /// fingerprint or sequence query, or stray text) is `other`, kept and never read as a peak.
 pub fn classify(text: []const u8, in_block: bool) Kind {
+    var equals: usize = undefined;
+    return classifyParam(text, in_block, &equals);
+}
+
+/// As `classify`, and for a param gives the position of its `=`.
+fn classifyParam(text: []const u8, in_block: bool, equals: *usize) Kind {
     var first: usize = 0;
     while (first < text.len and isSpace(text[first])) first += 1;
     if (first == text.len) return .blank;
@@ -361,8 +398,8 @@ pub fn classify(text: []const u8, in_block: bool) Kind {
         },
         else => {},
     }
-    if (std.mem.indexOfScalar(u8, text[first..], '=') != null) return .param;
-    return if (in_block) .peak else .other;
+    equals.* = std.mem.indexOfScalarPos(u8, text, first, '=') orelse return if (in_block) .peak else .other;
+    return .param;
 }
 
 pub const LineEnd = struct { text_end: usize, next: usize };
@@ -375,22 +412,54 @@ pub fn nextLine(bytes: []const u8, start: usize) LineEnd {
     return .{ .text_end = at, .next = at + 1 };
 }
 
-/// The first LF or CR at or after `start`, eight bytes a step.
+/// The first LF or CR at or after `start`, 16 bytes a step.
 pub fn findBreak(bytes: []const u8, start: usize) ?usize {
-    const ones: u64 = 0x0101010101010101;
-    const highs: u64 = 0x8080808080808080;
+    const Bytes = @Vector(16, u8);
     var position = start;
-    while (position + 8 <= bytes.len) : (position += 8) {
-        const word = std.mem.readInt(u64, bytes[position..][0..8], .little);
-        const lf = word ^ (ones * '\n');
-        const cr = word ^ (ones * '\r');
-        const found = ((lf -% ones) & ~lf | (cr -% ones) & ~cr) & highs;
-        if (found != 0) return position + @ctz(found) / 8;
+    while (bytes.len - position >= 16) : (position += 16) {
+        const step: Bytes = bytes[position..][0..16].*;
+        const found: u16 = @bitCast((step == @as(Bytes, @splat('\n'))) | (step == @as(Bytes, @splat('\r'))));
+        if (found != 0) return position + @ctz(found);
     }
     while (position < bytes.len) : (position += 1) {
         if (bytes[position] == '\n' or bytes[position] == '\r') return position;
     }
     return null;
+}
+
+/// Whole lines that each begin with a digit, which makes them peaks inside a block: their number, and
+/// where the last one ends.
+pub const PeakRun = struct { lines: usize, end: usize };
+
+/// The peak lines from `start`, where a line begins, 64 bytes a step. The run stops early, before a
+/// line that might be longer than `line_bytes` or one past `max_lines`, and near the end of
+/// `bytes`; the lines after it are for the caller to read one at a time.
+pub fn peakRun(bytes: []const u8, start: usize, line_bytes: usize, max_lines: usize) PeakRun {
+    const STEP = 64;
+    const Bytes = @Vector(STEP, u8);
+    var run: PeakRun = .{ .lines = 0, .end = start };
+    var position = start;
+    // Whether a line begins at the step's first byte.
+    var begins: u64 = 1;
+    // One byte past the step tells whether a CR at its end is half of a CR LF.
+    while (bytes.len - position > STEP and position + STEP - run.end <= line_bytes) : (position += STEP) {
+        const step: Bytes = bytes[position..][0..STEP].*;
+        const lf: u64 = @bitCast(step == @as(Bytes, @splat('\n')));
+        const cr: u64 = @bitCast(step == @as(Bytes, @splat('\r')));
+        const digits: u64 = @bitCast(step -% @as(Bytes, @splat('0')) < @as(Bytes, @splat(10)));
+        const before_lf = lf >> 1 | @as(u64, @intFromBool(bytes[position + STEP] == '\n')) << 63;
+        const ends = lf | (cr & ~before_lf);
+        // The first line that begins with anything else is where the run stops.
+        const other = (ends << 1 | begins) & ~digits;
+        const whole = ends & ((other & -%other) -% 1);
+        const count = @popCount(whole);
+        if (count > max_lines - run.lines) break;
+        run.lines += count;
+        if (whole != 0) run.end = position + STEP - @clz(whole);
+        if (other != 0) break;
+        begins = ends >> 63;
+    }
+    return run;
 }
 
 /// Builds a block's param table and peak range one line at a time; the reader and the index feed it
@@ -415,7 +484,12 @@ pub const Builder = struct {
     /// Classifies one line whose text starts at `text_start` in the block's bytes and whose bytes
     /// end at `line_end`, adding a param to `params`.
     pub fn add(self: *Builder, allocator: std.mem.Allocator, params: *std.ArrayList(Param), text: []const u8, text_start: u32, line_end: u32) error{OutOfMemory}!Kind {
-        const kind = classify(text, self.in_block);
+        var at: usize = undefined;
+        const kind = classifyParam(text, self.in_block, &at);
+        if (kind == .peak) {
+            self.addPeaks(1, text_start, line_end);
+            return kind;
+        }
         const index = self.lines;
         self.lines += 1;
         switch (kind) {
@@ -425,17 +499,9 @@ pub const Builder = struct {
                 self.begin_line = index;
                 self.begin_start = text_start;
             },
-            .peak => {
-                if (self.peaks == 0) {
-                    self.peak_start = text_start;
-                    self.peak_line = index;
-                }
-                self.peaks += 1;
-                self.peak_end = line_end;
-            },
+            .peak => unreachable,
             .blank, .end => {},
             .param => {
-                const at = std.mem.indexOfScalar(u8, text, '=').?;
                 const key = trimRange(text, 0, at);
                 const value = trimRange(text, at + 1, text.len);
                 try params.append(allocator, .{
@@ -454,6 +520,18 @@ pub const Builder = struct {
             },
         }
         return kind;
+    }
+
+    /// Adds peak lines that follow one another from `start` to `end` in the block's bytes.
+    pub fn addPeaks(self: *Builder, count: u32, start: u32, end: u32) void {
+        if (count == 0) return;
+        if (self.peaks == 0) {
+            self.peak_start = start;
+            self.peak_line = self.lines;
+        }
+        self.lines += count;
+        self.peaks += count;
+        self.peak_end = end;
     }
 
     pub fn block(self: *const Builder, bytes: []const u8, params: []const Param, first_line: u64, offset: u64) Block {
@@ -560,6 +638,41 @@ test "[property] - [MGF block]: finds line breaks across word boundaries" {
             };
             try std.testing.expectEqual(expected, findBreak(&bytes, start));
         }
+    }
+}
+
+test "[property] - [MGF block]: a run of peak lines ends where reading them one at a time would, within the limits" {
+    var prng = std.Random.DefaultPrng.init(11);
+    const random = prng.random();
+    var bytes: [600]u8 = undefined;
+    for (0..4000) |_| {
+        // Lines of digits, a few longer than a step, with every line ending, and rarely another line.
+        const longest: usize = if (random.uintLessThan(u8, 4) == 0) 150 else 20;
+        for (&bytes) |*byte| byte.* = '0' + random.uintLessThan(u8, 10);
+        var at: usize = random.uintLessThan(usize, 20);
+        while (at + 2 < bytes.len) : (at += 2 + random.uintLessThan(usize, longest)) {
+            const ending = ([_][2]u8{ "\n1".*, "\r\n".*, "\r1".*, "\n\n".* })[if (random.uintLessThan(u8, 40) == 0) 3 else random.uintLessThan(usize, 3)];
+            bytes[at..][0..2].* = ending;
+        }
+        const text = bytes[0..random.uintAtMost(usize, bytes.len)];
+        const line_bytes = random.intRangeAtMost(usize, 1, 200);
+        const max_lines = random.uintAtMost(usize, 60);
+        const run = peakRun(text, 0, line_bytes, max_lines);
+        var count: usize = 0;
+        var position: usize = 0;
+        while (position < run.end) : (count += 1) {
+            try std.testing.expect(std.ascii.isDigit(text[position]));
+            const end = nextLine(text, position);
+            try std.testing.expect(end.text_end != text.len and end.next - position <= line_bytes);
+            position = end.next;
+        }
+        try std.testing.expectEqual(run, PeakRun{ .lines = count, .end = position });
+        try std.testing.expect(count <= max_lines);
+        // It stops only at another line, at a line or a step that might cross a limit, or near the end.
+        const next = nextLine(text, position);
+        const stopped = position == text.len or !std.ascii.isDigit(text[position]) or text.len - position <= 2 * 64 + (next.next - position) or
+            next.next - position + 64 > line_bytes or count + 64 > max_lines;
+        try std.testing.expect(stopped);
     }
 }
 
