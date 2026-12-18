@@ -1020,63 +1020,70 @@ fn checkParts(self: *Writer, parts: anytype) !void {
 }
 
 fn writeParams(self: *Writer, params: []const cv.Entry, budget: *usize) Error!void {
-    for (params) |entry| {
-        // Each parameter is an element, so it counts against `Limits.nodes` as children do.
-        if (budget.* == 0) return try self.limitError(.metadata, .nodes, self.limits.nodes, null);
-        budget.* -= 1;
-        const extra = switch (entry) {
-            .group_ref => |ref| ref.xml,
-            .cv => |param| param.xml,
-            .user => |param| param.xml,
-        };
-        if (extra) |value| try self.checkParts(.{ std.mem.asBytes(value), value.attributes, value.content });
-        const attrs = if (extra) |value| value.attributes else &.{};
-        const record = attrs.len != 0;
-        switch (entry) {
-            .group_ref => |ref| {
-                try self.startKnown("referenceableParamGroupRef", attrs, false);
-                try self.optionalAttribute("ref", ref.ref, record);
-            },
-            .cv => |param| {
-                try self.startKnown("cvParam", attrs, false);
-                try self.optionalAttribute("cvRef", param.cv_ref, record);
-                try self.optionalAttribute("accession", if (param.accession) |accession| accession.raw else null, record);
-                try self.optionalAttribute("name", param.name, record);
-                if (self.value_mark) |*mark| try self.markValue(mark, param);
-                try self.optionalAttribute("value", param.value, record);
-                try self.writeUnit(param.unit, record);
-            },
-            .user => |param| {
-                try self.startKnown("userParam", attrs, false);
-                try self.optionalAttribute("name", param.name, record);
-                try self.optionalAttribute("value", param.value, record);
-                try self.optionalAttribute("type", param.value_type, record);
-                try self.writeUnit(param.unit, record);
-            },
-        }
-        try self.writeAttributes(attrs);
-        if (extra) |value| for (value.content) |part| switch (part) {
-            .xml => |bytes| try self.writeXml(bytes, budget),
-            .text => |bytes| {
-                if (bytes.len > self.limits.text_bytes)
-                    return try self.limitError(.metadata, .text_bytes, self.limits.text_bytes, bytes.len);
-                try self.engine.text(bytes);
-            },
-        };
-        try self.engine.endElement();
+    for (params) |*entry| switch (entry.*) {
+        .group_ref => |*ref| try self.writeParam("referenceableParamGroupRef", &.{"ref"}, .{ref.ref}, ref.xml, null, budget),
+        .cv => |*param| try self.writeParam(
+            "cvParam",
+            &.{ "cvRef", "accession", "name", "value", "unitCvRef", "unitAccession", "unitName" },
+            .{ param.cv_ref, rawAccession(param.accession), param.name, param.value } ++ unitValues(&param.unit),
+            param.xml,
+            param,
+            budget,
+        ),
+        .user => |*param| try self.writeParam(
+            "userParam",
+            &.{ "name", "value", "type", "unitCvRef", "unitAccession", "unitName" },
+            .{ param.name, param.value, param.value_type } ++ unitValues(&param.unit),
+            param.xml,
+            null,
+            budget,
+        ),
+    };
+}
+
+inline fn unitValues(unit: *const cv.Unit) [3]?[]const u8 {
+    return .{ unit.cv_ref, rawAccession(unit.accession), unit.name };
+}
+
+inline fn rawAccession(accession: ?cv.Accession) ?[]const u8 {
+    return if (accession) |value| value.raw else null;
+}
+
+// Writes a parameter's fixed fields that are present, then any XML attributes and content of its
+// own; `markable` is the cv parameter whose value may be marked.
+fn writeParam(
+    self: *Writer,
+    comptime name: []const u8,
+    comptime fields: []const []const u8,
+    values: [fields.len]?[]const u8,
+    extra: ?*const cv.ParameterXml,
+    markable: ?*const cv.Param,
+    budget: *usize,
+) Error!void {
+    // Each parameter is an element, so it counts against `Limits.nodes` as children do.
+    if (budget.* == 0) return try self.limitError(.metadata, .nodes, self.limits.nodes, null);
+    budget.* -= 1;
+    const may_be_marked = markable != null and self.value_mark != null and self.value_mark.?.offset == null;
+    if (extra == null and !may_be_marked and self.root_bindings == self.engine.namespace_bindings.items.len and
+        self.engine.emptyElementTrusted(name, fields, &values)) return;
+    if (extra) |value| try self.checkParts(.{ std.mem.asBytes(value), value.attributes, value.content });
+    const attrs = if (extra) |value| value.attributes else &.{};
+    try self.startKnown(name, attrs, false);
+    inline for (fields, values) |field, value| {
+        if (markable) |param| if (comptime std.mem.eql(u8, field, "value")) if (self.value_mark) |*mark| try self.markValue(mark, param.*);
+        // Recorded when the parameter's own attributes follow, so a repeated name is a duplicate.
+        if (value) |text| try self.engine.attributeTrusted(field, text, attrs.len != 0);
     }
-}
-
-fn writeUnit(self: *Writer, unit: cv.Unit, record: bool) Error!void {
-    try self.optionalAttribute("unitCvRef", unit.cv_ref, record);
-    try self.optionalAttribute("unitAccession", if (unit.accession) |a| a.raw else null, record);
-    try self.optionalAttribute("unitName", unit.name, record);
-}
-
-// The fixed fields of parameters and units, written before any of the parameter's own XML
-// attributes; record when such attributes follow, so a repeated name is a duplicate.
-fn optionalAttribute(self: *Writer, name: []const u8, value: ?[]const u8, record: bool) Error!void {
-    if (value) |text| try self.engine.attributeTrusted(name, text, record);
+    try self.writeAttributes(attrs);
+    if (extra) |value| for (value.content) |part| switch (part) {
+        .xml => |bytes| try self.writeXml(bytes, budget),
+        .text => |bytes| {
+            if (bytes.len > self.limits.text_bytes)
+                return try self.limitError(.metadata, .text_bytes, self.limits.text_bytes, bytes.len);
+            try self.engine.text(bytes);
+        },
+    };
+    try self.engine.endElement();
 }
 
 // --- Indexed output ---
@@ -1124,8 +1131,8 @@ fn writeIndex(self: *Writer, state: *Index) Error!void {
                 try self.engine.startElement("offset");
                 try self.engine.attribute("idRef", ids.get(ordinal));
                 if (state.historical) {
-                    try self.optionalAttribute("nativeID", state.historical_ids.items[i].native_id, false);
-                    try self.optionalAttribute("spotID", state.historical_ids.items[i].spot_id, false);
+                    if (state.historical_ids.items[i].native_id) |id| try self.engine.attributeTrusted("nativeID", id, false);
+                    if (state.historical_ids.items[i].spot_id) |id| try self.engine.attributeTrusted("spotID", id, false);
                 }
                 var text: [32]u8 = undefined;
                 try self.engine.text(text[0..std.fmt.printInt(&text, entry_offset, 10, .lower, .{})]);

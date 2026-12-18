@@ -1856,17 +1856,42 @@ fn ordinaryAttributeRun(bytes: []const u8, quote: u8) usize {
     return ordinaryRun(16, bytes, .{ quote, '&', '<' });
 }
 
+// Whether an attribute value is written as it is: printable ASCII without `"`, `&`, or `<`. A value
+// shorter than a vector is read as words that overlap, not through a padded copy, whose load would
+// wait for the copy's stores.
+fn needsNoEscape(value: []const u8) bool {
+    const stops = .{ '"', '&', '<' };
+    const n = value.len;
+    if (n >= 16) {
+        var at: usize = 0;
+        while (n - at > 16) : (at += 16) if (exceptionalBytes(16, value[at..][0..16].*, stops) != 0) return false;
+        return exceptionalBytes(16, value[n - 16 ..][0..16].*, stops) == 0;
+    }
+    const words: [2]u64 = if (n >= 8)
+        .{ std.mem.readInt(u64, value[0..8], .little), std.mem.readInt(u64, value[n - 8 ..][0..8], .little) }
+    else if (n >= 4)
+        @splat(@as(u64, std.mem.readInt(u32, value[0..4], .little)) | @as(u64, std.mem.readInt(u32, value[n - 4 ..][0..4], .little)) << 32)
+    else if (n != 0)
+        @splat((value[0] | @as(u64, value[n / 2]) << 8 | @as(u64, value[n - 1]) << 16 | @as(u64, value[0]) << 24) * 0x100000001)
+    else
+        return true;
+    return exceptionalBytes(16, @bitCast(@as(@Vector(2, u64), words)), stops) == 0;
+}
+
+// The bytes that end an ordinary run, one bit each: control bytes, bytes from 0x80, and the stops. A
+// lane mask finds the first with one bit count, where std.simd.firstTrue takes a horizontal minimum.
+inline fn exceptionalBytes(comptime width: usize, run: @Vector(width, u8), stops: [3]u8) std.meta.Int(.unsigned, width) {
+    const Vector = @Vector(width, u8);
+    var exceptional = (run < @as(Vector, @splat(0x20))) | (run >= @as(Vector, @splat(0x80)));
+    inline for (stops) |stop| exceptional |= run == @as(Vector, @splat(stop));
+    return @bitCast(exceptional);
+}
+
 fn ordinaryRun(comptime max_width: usize, bytes: []const u8, stops: [3]u8) usize {
     const width = @min(max_width, std.simd.suggestVectorLength(u8) orelse 16);
-    const Vector = @Vector(width, u8);
     var length: usize = 0;
     while (bytes.len - length >= width) {
-        const run: Vector = bytes[length..][0..width].*;
-        var exceptional = (run < @as(Vector, @splat(0x20))) | (run >= @as(Vector, @splat(0x80)));
-        inline for (stops) |stop| exceptional |= run == @as(Vector, @splat(stop));
-        // A lane mask finds the first exceptional byte with one bit count, where std.simd.firstTrue
-        // takes a horizontal minimum.
-        const mask: std.meta.Int(.unsigned, width) = @bitCast(exceptional);
+        const mask = exceptionalBytes(width, bytes[length..][0..width].*, stops);
         if (mask != 0) return length + @ctz(mask);
         length += width;
     }
@@ -1876,10 +1901,7 @@ fn ordinaryRun(comptime max_width: usize, bytes: []const u8, stops: [3]u8) usize
     const tail = bytes[length..];
     var padded: [width]u8 = @splat('a');
     @memcpy(padded[0..tail.len], tail);
-    const run: Vector = padded;
-    var exceptional = (run < @as(Vector, @splat(0x20))) | (run >= @as(Vector, @splat(0x80)));
-    inline for (stops) |stop| exceptional |= run == @as(Vector, @splat(stop));
-    const mask: std.meta.Int(.unsigned, width) = @bitCast(exceptional);
+    const mask = exceptionalBytes(width, padded, stops);
     return if (mask != 0) length + @ctz(mask) else bytes.len;
 }
 
@@ -2390,6 +2412,50 @@ pub const Writer = struct {
         try self.writeAttribute(name, value, true);
     }
 
+    // Writes an empty element from the mzML writer's own tables in one step, as `startElementTrusted`,
+    // `attributeTrusted` for each value that is present, and `endElement` would. False when a value
+    // needs escaping, the sink has too little room, or one of those calls would fail; the element is
+    // then for the caller to write with them.
+    pub fn emptyElementTrusted(
+        self: *Writer,
+        comptime name: []const u8,
+        comptime attributes: []const []const u8,
+        values: *const [attributes.len]?[]const u8,
+    ) bool {
+        if (self.failure != null or self.binary_carry_len != 0 or self.frame_count == MAX_DEPTH) return false;
+        if (self.state != .content) {
+            if (self.state != .start_tag) return false;
+            self.enterContent() catch return false;
+        }
+        var total: usize = "<".len + name.len + "/>".len;
+        inline for (attributes, values) |attribute_name, value| if (value) |bytes| {
+            total +|= bytes.len +| comptime (attribute_name.len + " =\"\"".len);
+        };
+        const available = self.sink.unusedCapacitySlice();
+        if (available.len < total) return false;
+        for (values) |value| if (value) |bytes| {
+            if (self.overlapsOutput(bytes) or !needsNoEscape(bytes)) return false;
+        };
+        const next = std.math.add(u64, self.logical_offset, total) catch return false;
+        var out = available.ptr;
+        out = put(out, "<" ++ name);
+        inline for (attributes, values) |attribute_name, value| if (value) |bytes| {
+            out = put(out, " " ++ attribute_name ++ "=\"");
+            copyShort(out, bytes);
+            out = put(out + bytes.len, "\"");
+        };
+        _ = put(out, "/>");
+        self.sink.advance(total);
+        self.logical_offset = next;
+        self.text_brackets = 0;
+        return true;
+    }
+
+    inline fn put(out: [*]u8, comptime bytes: []const u8) [*]u8 {
+        out[0..bytes.len].* = bytes[0..bytes.len].*;
+        return out + bytes.len;
+    }
+
     pub fn text(self: *Writer, value: []const u8) WriterError!void {
         try self.checkContent();
         try self.checkInput(value);
@@ -2543,7 +2609,7 @@ pub const Writer = struct {
             self.attribute_names.appendSlice(self.allocator, name) catch return self.fail(error.OutOfMemory);
         }
         // A value with nothing to escape is written with its name in one step.
-        if (ordinaryAttributeRun(value, '"') == value.len) return self.writeParts(.{ " ", name, "=\"", value, "\"" });
+        if (needsNoEscape(value)) return self.writeParts(.{ " ", name, "=\"", value, "\"" });
         try self.writeByte(' ');
         try self.writeBytes(name);
         try self.writeBytes("=\"");
@@ -3742,6 +3808,67 @@ test "[property] - [mzML XML writer]: gives the same bytes and offsets at every 
         try collect.writer.flush();
         try std.testing.expectEqualStrings(whole.written(), collect.bytes.items);
     }
+}
+
+// Writes `before`, the element, and text that a wrong state would change, then closes everything.
+fn writeEmptyCase(writer: *Writer, before: enum { start_tag, text, brackets, carry, unbound, deep }, values: [3]?[]const u8, one_step: bool) WriterError!void {
+    try writer.startDocument();
+    try writer.startElement(if (before == .unbound) "p:root" else "root");
+    switch (before) {
+        .start_tag, .unbound => {},
+        .text => try writer.text("a"),
+        .brackets => try writer.text("]]"),
+        .carry => try writer.binaryPart("a"),
+        .deep => for (1..MAX_DEPTH) |_| try writer.startElement("e"),
+    }
+    const names = [_][]const u8{ "a", "value", "unitAccession" };
+    if (!one_step or !writer.emptyElementTrusted("cvParam", &names, &values)) {
+        try writer.startElementTrusted("cvParam");
+        for (names, values) |name, value| if (value) |bytes| try writer.attributeTrusted(name, bytes, false);
+        try writer.endElement();
+    }
+    try writer.text(">");
+    while (writer.state == .content) try writer.endElement();
+    try writer.endDocument();
+}
+
+test "[property] - [mzML XML writer]: an empty element written in one step equals the same calls one at a time" {
+    const long = "MS:1000511 and more than one vector";
+    const cases = [_][3]?[]const u8{
+        .{ "MS", "1", "UO:0000031" }, .{ null, null, null },        .{ "", null, "" },      .{ "a", long, "b" },
+        .{ "a&b", "1", null },        .{ "a", long ++ "\"", null }, .{ "a", "\t", "\r\n" }, .{ "\xc2\xb5", "1", null },
+        .{ "a", "\x01", "b" },        .{ "a", "\xff", "b" },        .{ long, long, long },
+    };
+    var output: [2][512]u8 = undefined;
+    for (cases) |values| for (std.enums.values(@typeInfo(@TypeOf(writeEmptyCase)).@"fn".params[1].type.?)) |before| for (0..output[0].len / 4) |i| {
+        var lengths: [2]usize = undefined;
+        var offsets: [2]?u64 = undefined;
+        var failures: [2]?WriterError = .{ null, null };
+        for (0..2) |step| {
+            var sink = std.Io.Writer.fixed(output[step][0 .. 4 * i]);
+            var writer = Writer.init(std.testing.allocator, &sink, .{});
+            defer writer.deinit();
+            writeEmptyCase(&writer, before, values, step == 1) catch |err| {
+                failures[step] = err;
+            };
+            lengths[step] = sink.end;
+            offsets[step] = writer.byteOffset();
+        }
+        try std.testing.expectEqual(failures[0], failures[1]);
+        try std.testing.expectEqual(offsets[0], offsets[1]);
+        try std.testing.expectEqualStrings(output[0][0..lengths[0]], output[1][0..lengths[1]]);
+    };
+
+    // A value in the sink's own buffer is refused as ever, and a plain one takes the step.
+    var sink = std.Io.Writer.fixed(&output[0]);
+    var writer = Writer.init(std.testing.allocator, &sink, .{});
+    defer writer.deinit();
+    try writer.startDocument();
+    try writer.startElement("root");
+    const names = [_][]const u8{"value"};
+    try std.testing.expectEqualStrings("xml", output[0][2..5]);
+    try std.testing.expect(!writer.emptyElementTrusted("cvParam", &names, &.{output[0][2..5]}));
+    try std.testing.expect(writer.emptyElementTrusted("cvParam", &names, &.{"1"}));
 }
 
 test "[property] - [mzML XML writer]: copies attribute names and permits reuse on child and sibling tags" {

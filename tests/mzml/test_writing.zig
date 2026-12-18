@@ -360,6 +360,47 @@ test "[integration] - [mzML extensions]: retains a foreign default namespace for
     }
 }
 
+test "[integration] - [parameter namespaces]: a caller's parameter stays mzML's below another default namespace" {
+    const DECLARATION = "http://www.w3.org/2000/xmlns/";
+    const param: mzml.cv.Entry = .{ .cv = .{ .cv_ref = "MS", .accession = .{ .raw = "MS:1000511" }, .name = "ms level", .value = "2" } };
+    const scan: mzml.model.Node = .{ .kind = .scan, .params = &.{param} };
+    const node: mzml.model.Node = .{
+        .kind = .spectrum,
+        .attributes = &.{
+            .{ .name = "xmlns", .namespace_uri = DECLARATION, .value = "urn:values" },
+            .{ .name = "xmlns:m", .namespace_uri = DECLARATION, .value = "http://psi.hupo.org/ms/mzml" },
+            .{ .name = "id", .value = "s" },
+            .{ .name = "index", .value = "0" },
+            .{ .name = "defaultArrayLength", .value = "0" },
+        },
+        .params = &.{param},
+        .children = &.{.{ .kind = .scan_list, .params = &.{param}, .children = &.{scan} }},
+    };
+    var header_input = std.Io.Reader.fixed(support.DOCUMENT);
+    var header_reader = try mzml.StreamReader.init(std.testing.allocator, &header_input, .{});
+    defer header_reader.deinit();
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+    var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+    defer writer.deinit();
+    try writer.writeHeader((try header_reader.readHeader()).*);
+    try writer.beginList(.spectrum_list, 1, "dp");
+    try writer.writeRecord(node);
+    try writer.endList();
+    try writer.finish();
+
+    var input = std.Io.Reader.fixed(sink.written());
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    const record = (try reader.nextRecord()).?;
+    const list = record.node.child(.scan_list).?;
+    for ([_]mzml.model.Node{ record.node, list, list.children[0] }) |read| {
+        try std.testing.expectEqual(@as(usize, 1), read.params.len);
+        try std.testing.expectEqualStrings("MS:1000511", read.params[0].cv.accession.?.raw);
+        try std.testing.expectEqualStrings("2", read.params[0].cv.value.?);
+    }
+}
+
 test "[integration] - [parameter namespaces]: retains bindings without extra attributes or content" {
     const Check = struct {
         fn params(entries: []const mzml.cv.Entry, name: []const u8, uri: ?[]const u8, value_type: []const u8) !void {
