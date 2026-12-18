@@ -42,6 +42,20 @@ pub const Accession = struct {
     }
 };
 
+// The number of an accession that is `prefix`, a colon, and seven digits, as every PSI term is, so
+// that one accession is told apart from many terms without comparing its text with each. Null for
+// any other text.
+pub fn termNumber(comptime prefix: []const u8, accession: []const u8) ?u32 {
+    if (accession.len != prefix.len + 8 or !std.mem.eql(u8, accession[0..prefix.len], prefix)) return null;
+    // The colon and the digits, each as its distance from what it should be.
+    var value = std.mem.readInt(u64, accession[prefix.len..][0..8], .little) ^ std.mem.readInt(u64, ":0000000", .little);
+    if (((value +% 0x7676767676767676) | value) & 0x8080808080808080 != 0 or value & 0xff != 0) return null;
+    // Neighbours join into pairs, fours, and the whole.
+    value = (value *% (10 << 8 | 1) >> 8) & 0x00ff00ff00ff00ff;
+    value = (value *% (100 << 16 | 1) >> 16) & 0x0000ffff0000ffff;
+    return @intCast(value *% (10_000 << 32 | 1) >> 32);
+}
+
 /// An accession's prefix and local part; the local part need not be numeric.
 pub const Curie = struct {
     prefix: []const u8,
@@ -148,11 +162,8 @@ pub const EffectiveIterator = struct {
 
     /// Returns the next effective parameter; failures are sticky.
     pub fn next(self: *EffectiveIterator) ExpansionError!?Entry {
-        if (self.failed) |failure| return failure;
-        return self.advance() catch |failure| {
-            self.failed = failure;
-            return failure;
-        };
+        const entry = try nextEntry(self) orelse return null;
+        return entry.*;
     }
 
     fn charge(self: *EffectiveIterator) ExpansionError!void {
@@ -160,20 +171,20 @@ pub const EffectiveIterator = struct {
         self.remaining_work -= 1;
     }
 
-    fn advance(self: *EffectiveIterator) ExpansionError!?Entry {
+    fn advance(self: *EffectiveIterator) ExpansionError!?*const Entry {
         while (true) {
             if (self.expanded_position < self.expanded.len) {
                 try self.charge();
-                const entry = self.expanded[self.expanded_position];
+                const entry = &self.expanded[self.expanded_position];
                 self.expanded_position += 1;
-                if (entry == .group_ref) return error.NestedGroup;
+                if (entry.* == .group_ref) return error.NestedGroup;
                 return entry;
             }
             if (self.position == self.entries.len) return null;
             try self.charge();
-            const entry = self.entries[self.position];
+            const entry = &self.entries[self.position];
             self.position += 1;
-            if (entry != .group_ref) return entry;
+            if (entry.* != .group_ref) return entry;
             const id = entry.group_ref.ref orelse return error.MissingGroup;
             if (entry.group_ref.position) |position| if (position < self.groups.len and sameId(id, self.groups[position].id)) {
                 self.expanded = self.groups[position].entries;
@@ -193,6 +204,16 @@ pub const EffectiveIterator = struct {
         }
     }
 };
+
+// The iterator's next parameter where it lies in the inputs: internal, for the library's own
+// passes, which read a few of its fields.
+pub fn nextEntry(iterator: *EffectiveIterator) ExpansionError!?*const Entry {
+    if (iterator.failed) |failure| return failure;
+    return iterator.advance() catch |failure| {
+        iterator.failed = failure;
+        return failure;
+    };
+}
 
 /// The matches for one accession: none, one, or repeated.
 pub const Match = union(enum) { missing, one: Param, repeated };
@@ -215,12 +236,38 @@ pub fn idKey(id: []const u8) []const u8 {
 /// Searches an effective sequence by exact accession bytes with bounded expansion.
 pub fn findOne(entries: []const Entry, groups: []const Group, accession: Accession) ExpansionError!Match {
     var iterator: EffectiveIterator = .{ .entries = entries, .groups = groups };
-    var result: Match = .missing;
-    while (try iterator.next()) |entry| {
-        if (entry != .cv) continue;
+    var found: ?*const Param = null;
+    var repeated = false;
+    while (try nextEntry(&iterator)) |entry| {
+        if (entry.* != .cv) continue;
         const candidate = entry.cv.accession orelse continue;
         if (!candidate.eql(accession)) continue;
-        result = if (result == .missing) .{ .one = entry.cv } else .repeated;
+        repeated = found != null;
+        found = &entry.cv;
     }
-    return result;
+    if (repeated) return .repeated;
+    return if (found) |param| .{ .one = param.* } else .missing;
+}
+
+// --- Tests ---
+
+test "[property] - [CV accessions]: a term's number is read from exactly its prefix, a colon, and seven digits" {
+    try std.testing.expectEqual(1000523, termNumber("MS", "MS:1000523"));
+    try std.testing.expectEqual(1000102, termNumber("IMS", "IMS:1000102"));
+    try std.testing.expectEqual(9999999, termNumber("MS", "MS:9999999"));
+    try std.testing.expectEqual(0, termNumber("MS", "MS:0000000"));
+    for ([_][]const u8{ "", "MS", "MS:", "MS:100052", "MS:10005230", "IMS:1000523", "S:1000523", " MS:1000523" }) |text|
+        try std.testing.expectEqual(null, termNumber("MS", text));
+    // Any byte anywhere else than its digit gives no number, and a digit its own.
+    var text = "MS:1000523".*;
+    for (&text, 0..) |*byte, i| {
+        const original = byte.*;
+        for (0..256) |value| {
+            byte.* = @intCast(value);
+            var expected: ?u32 = null;
+            if (if (i < 3) value == original else std.ascii.isDigit(byte.*)) expected = try std.fmt.parseInt(u32, text[3..], 10);
+            try std.testing.expectEqual(expected, termNumber("MS", &text));
+        }
+        byte.* = original;
+    }
 }

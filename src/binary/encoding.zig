@@ -143,8 +143,8 @@ pub const Terms = struct {
 
     pub fn add(self: *Terms, params: []const cv.Entry, groups: []const cv.Group) Error!Encoding {
         var iterator: cv.EffectiveIterator = .{ .entries = params, .groups = groups };
-        while (try iterator.next()) |entry| {
-            if (entry != .cv) continue;
+        while (try cv.nextEntry(&iterator)) |entry| {
+            if (entry.* != .cv) continue;
             const accession = entry.cv.accession orelse continue;
             switch (encodingTerm(accession.raw) orelse {
                 if (std.mem.eql(u8, accession.raw, EXTERNAL_OFFSET)) return error.UnsupportedEncoding;
@@ -178,9 +178,11 @@ pub fn primitiveTerm(primitive: Primitive) Term {
 }
 
 pub fn primitiveFromAccession(accession: []const u8) ?Primitive {
-    inline for (std.meta.tags(Primitive)) |primitive| {
-        if (std.mem.eql(u8, accession, primitiveTerm(primitive).accession)) return primitive;
-    }
+    return primitiveOf(cv.termNumber("MS", accession) orelse return null);
+}
+
+inline fn primitiveOf(number: u32) ?Primitive {
+    inline for (comptime std.enums.values(Primitive), PRIMITIVE_NUMBERS) |primitive, known| if (number == known) return primitive;
     return null;
 }
 
@@ -203,10 +205,24 @@ pub fn codecTerm(pipeline: Pipeline) Term {
 }
 
 pub fn codecFromAccession(accession: []const u8) ?Pipeline {
-    inline for (std.meta.tags(Pipeline)) |pipeline| {
-        if (std.mem.eql(u8, accession, codecTerm(pipeline).accession)) return pipeline;
-    }
+    return codecOf(cv.termNumber("MS", accession) orelse return null);
+}
+
+inline fn codecOf(number: u32) ?Pipeline {
+    inline for (comptime std.enums.values(Pipeline), CODEC_NUMBERS) |pipeline, known| if (number == known) return pipeline;
     return null;
+}
+
+// Worked out here once: `encodingTerm` is inline, so what it computes at compile time counts
+// against the branch quota of every function that calls it.
+const PRIMITIVE_NUMBERS = termNumbers(Primitive, primitiveTerm);
+const CODEC_NUMBERS = termNumbers(Pipeline, codecTerm);
+
+fn termNumbers(comptime T: type, comptime term: fn (T) Term) [std.enums.values(T).len]u32 {
+    @setEvalBranchQuota(10_000);
+    var numbers: [std.enums.values(T).len]u32 = undefined;
+    for (std.enums.values(T), &numbers) |value, *number| number.* = cv.termNumber("MS", term(value).accession).?;
+    return numbers;
 }
 
 /// Returns the encoding meaning of one accession, or null when it says nothing about encoding.
@@ -216,16 +232,14 @@ pub fn codecFromAccession(accession: []const u8) ?Pipeline {
 /// Inline, so that classifying an array's parameters makes no call for each one, however many
 /// other callers a program has.
 pub inline fn encodingTerm(accession: []const u8) ?EncodingTerm {
-    if (primitiveFromAccession(accession)) |primitive| return .{ .primitive = primitive };
-    if (codecFromAccession(accession)) |pipeline| return .{ .compression = pipeline };
-    if (std.mem.eql(u8, accession, "MS:1000520") or std.mem.eql(u8, accession, "MS:1001479"))
-        return .{ .unsupported = .primitive };
-    inline for (.{
-        "MS:1003088", "MS:1003089", "MS:1003090", "MS:1003782", "MS:1003826",
-    }) |unsupported| {
-        if (std.mem.eql(u8, accession, unsupported)) return .{ .unsupported = .compression };
-    }
-    return null;
+    const number = cv.termNumber("MS", accession) orelse return null;
+    if (primitiveOf(number)) |primitive| return .{ .primitive = primitive };
+    if (codecOf(number)) |pipeline| return .{ .compression = pipeline };
+    return switch (number) {
+        1000520, 1001479 => .{ .unsupported = .primitive },
+        1003088, 1003089, 1003090, 1003782, 1003826 => .{ .unsupported = .compression },
+        else => null,
+    };
 }
 
 // A missing term is an error, repeated terms must agree, and an array whose values lie in another

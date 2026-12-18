@@ -115,17 +115,20 @@ pub fn parse(
     if (identity.source_version.len != 0 and !std.mem.eql(u8, version, identity.source_version))
         return error.SourceVersionMismatch;
     if (records.items.len == 0) return error.MissingTerms;
-    std.mem.sort(Record, records.items, {}, struct {
-        fn less(_: void, a: Record, b: Record) bool {
+    // Sorted by reference, since a sort of the records themselves would move each many times.
+    const sorted = try allocator.alloc(*const Record, records.items.len);
+    for (sorted, records.items) |*reference, *record| reference.* = record;
+    std.mem.sort(*const Record, sorted, {}, struct {
+        fn less(_: void, a: *const Record, b: *const Record) bool {
             return std.mem.lessThan(u8, a.id, b.id);
         }
     }.less);
-    try build(allocator, records.items, headers.items, &reserved, core, parsed);
+    try build(allocator, sorted, headers.items, &reserved, core, parsed);
 }
 
 fn build(
     allocator: std.mem.Allocator,
-    records: []const Record,
+    records: []const *const Record,
     headers: []const Vocabulary.Field,
     reserved: *const TextTable,
     core: *Vocabulary.Core,

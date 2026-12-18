@@ -29,6 +29,7 @@ test {
     _ = @import("binary/core.zig");
     _ = @import("binary/zlib.zig");
     _ = @import("binary/zstd.zig");
+    _ = @import("cv/source.zig");
     _ = @import("mzml/decoded_arrays.zig");
     _ = @import("id_index.zig");
     _ = @import("text_table.zig");

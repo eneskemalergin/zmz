@@ -106,19 +106,18 @@ pub fn declared(array: model.Node, groups: []const cv.Group) Error!Declared {
     var result: Declared = .{};
     var roles: [3]bool = @splat(false);
     var iterator: cv.EffectiveIterator = .{ .entries = array.params, .groups = groups };
-    while (try iterator.next()) |entry| {
-        if (entry != .cv) continue;
+    while (try cv.nextEntry(&iterator)) |entry| {
+        if (entry.* != .cv) continue;
         const accession = entry.cv.accession orelse continue;
-        inline for (.{
-            .{ Terms.EXTERNAL_OFFSET, "offset" },
-            .{ Terms.EXTERNAL_ARRAY_LENGTH, "count" },
-            .{ Terms.EXTERNAL_ENCODED_LENGTH, "encoded_length" },
-        }) |term| if (accession.eql(term[0])) {
-            if (@field(result, term[1]) != null) return error.RepeatedParameter;
-            @field(result, term[1]) = entry.cv;
-        };
-        if (accession.eql(Terms.EXTERNAL_DATA) and result.external_data == null) result.external_data = entry.cv;
-        inline for (.{ model.Terms.MZ_ARRAY, model.Terms.INTENSITY_ARRAY, model.Terms.TIME_ARRAY }, 0..) |term, i| {
+        if (cv.termNumber("IMS", accession.raw)) |number| switch (number) {
+            imaging(Terms.EXTERNAL_OFFSET) => try setOnce(&result.offset, &entry.cv),
+            imaging(Terms.EXTERNAL_ARRAY_LENGTH) => try setOnce(&result.count, &entry.cv),
+            imaging(Terms.EXTERNAL_ENCODED_LENGTH) => try setOnce(&result.encoded_length, &entry.cv),
+            imaging(Terms.EXTERNAL_DATA) => if (result.external_data == null) {
+                result.external_data = entry.cv;
+            },
+            else => {},
+        } else inline for (.{ model.Terms.MZ_ARRAY, model.Terms.INTENSITY_ARRAY, model.Terms.TIME_ARRAY }, 0..) |term, i| {
             if (accession.eql(term)) roles[i] = true;
         }
         if (result.failure != null) continue;
@@ -139,6 +138,15 @@ pub fn declared(array: model.Node, groups: []const cv.Group) Error!Declared {
     return result;
 }
 
+fn imaging(comptime accession: cv.Accession) u32 {
+    return cv.termNumber("IMS", accession.raw).?;
+}
+
+fn setOnce(field: *?cv.Param, param: *const cv.Param) error{RepeatedParameter}!void {
+    if (field.* != null) return error.RepeatedParameter;
+    field.* = param.*;
+}
+
 /// The bytes the array takes in the binary file: the encoded length for a zlib array
 /// (`MissingValue` without one), otherwise `count` times the stored size (`LengthOverflow` when
 /// that does not fit).
@@ -152,8 +160,11 @@ pub fn byteLength(self: External) error{ MissingValue, LengthOverflow }!u64 {
 const Term = union(enum) { other, storage: Storage, compression: Compression, unsupported };
 
 fn termOf(accession: cv.Accession) Term {
-    if (accession.eql(Terms.INT8)) return .{ .storage = .int8 };
-    if (accession.eql(Terms.INT16)) return .{ .storage = .int16 };
+    if (cv.termNumber("IMS", accession.raw)) |number| return switch (number) {
+        imaging(Terms.INT8) => .{ .storage = .int8 },
+        imaging(Terms.INT16) => .{ .storage = .int16 },
+        else => .other,
+    };
     return switch (encoding.encodingTerm(accession.raw) orelse return .other) {
         .primitive => |primitive| .{ .storage = switch (primitive) {
             .float32 => .float32,
