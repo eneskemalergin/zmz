@@ -20,7 +20,7 @@ pub const Source = seekable.Source;
 pub const Options = struct {
     /// Blocks in the index.
     records: usize = 16_000_000,
-    /// Bytes for block spans (24 each) and titles: each distinct title's stored bytes, 16 for its
+    /// Bytes for block spans (16 each) and titles: each distinct title's stored bytes, 16 for its
     /// share of the table that finds it, and 4 for its block.
     index_bytes: usize = 1024 * 1024 * 1024,
     /// The limits of reading the source, and of each block a lookup returns.
@@ -30,7 +30,11 @@ pub const Options = struct {
 pub const Error = Reader.Error || std.Io.File.StatError || std.Io.File.ReadPositionalError ||
     error{ InvalidOptions, UnsupportedSource, StaleSource, AmbiguousId };
 
-const Entry = struct { offset: u64, first_line: u64, len: u32 };
+// Input buffer size for a source file.
+const BUFFER_BYTES = 64 * 1024;
+
+// Offsets and line numbers take 48 bits, which `buildReporting` checks the source's size against.
+const Entry = packed struct(u128) { offset: u48, first_line: u48, len: u32 };
 
 /// A block a lookup returned, owning its bytes and line table; call deinit.
 pub const OwnedBlock = struct {
@@ -51,7 +55,8 @@ size: u64,
 stamp: ?std.Io.File.Stat,
 entries: std.ArrayList(Entry) = .empty,
 titles: IdIndex = .{},
-/// The block position of each title in `titles`, by the title's position.
+/// The block position of each title in `titles`, by the title's position. Empty while each block
+/// so far has had a title of its own, since the two positions are then the same.
 title_blocks: std.ArrayList(u32) = .empty,
 repeated: text_table.TextTable = .{},
 repeated_bytes: std.heap.ArenaAllocator,
@@ -90,8 +95,9 @@ fn buildReporting(allocator: std.mem.Allocator, source: Source, options: Options
     };
     errdefer self.deinit();
     errdefer failure.* = self.failure;
+    if (self.size > std.math.maxInt(u48)) return error.LimitExceeded;
 
-    const buffer = try allocator.alloc(u8, 64 * 1024);
+    const buffer: []u8 = if (source == .file) try allocator.alloc(u8, BUFFER_BYTES) else &.{};
     defer allocator.free(buffer);
     var fixed = std.Io.Reader.fixed(if (source == .bytes) source.bytes else &.{});
     var file_reader: std.Io.File.Reader = undefined;
@@ -109,6 +115,9 @@ fn buildReporting(allocator: std.mem.Allocator, source: Source, options: Options
         self.failure = reader.diagnostic();
     };
     while (try reader.next()) |block| try self.add(block);
+    self.entries.shrinkAndFree(allocator, self.entries.items.len);
+    self.title_blocks.shrinkAndFree(allocator, self.title_blocks.items.len);
+    self.titles.trim(allocator) catch return self.crowded();
     return self;
 }
 
@@ -147,7 +156,8 @@ pub fn byTitle(self: *IndexedReader, allocator: std.mem.Allocator, title: []cons
     self.failure = null;
     if (self.repeated.find(title) != null) return self.fail(error.AmbiguousId, .none);
     const found = self.titles.find(title) orelse return null;
-    return self.load(allocator, self.entries.items[self.title_blocks.items[found]]) catch |err| self.fail(err, .none);
+    const position = if (self.title_blocks.items.len == 0) found else self.title_blocks.items[found];
+    return self.load(allocator, self.entries.items[position]) catch |err| self.fail(err, .none);
 }
 
 fn enter(self: *IndexedReader) error{InvalidState}!void {
@@ -161,7 +171,8 @@ fn add(self: *IndexedReader, block: *const Block) Error!void {
         return self.fail(error.LimitExceeded, .{ .limit = .{ .name = .records, .maximum = limit, .needed = limit + 1 } });
     const position: u32 = @intCast(self.entries.items.len);
     try self.charge(@sizeOf(Entry));
-    try self.entries.append(self.allocator, .{ .offset = block.offset, .first_line = block.first_line, .len = @intCast(block.bytes.len) });
+    if (position == self.entries.capacity) try self.makeRoom(block);
+    self.entries.appendAssumeCapacity(.{ .offset = @intCast(block.offset), .first_line = @intCast(block.first_line), .len = @intCast(block.bytes.len) });
     const title = block.title() orelse return;
     if (self.repeated.find(title) != null) return;
     const prepared = self.titles.prepare(title);
@@ -181,7 +192,29 @@ fn add(self: *IndexedReader, block: *const Block) Error!void {
             return;
         },
     };
+    const before = self.titles.count() - 1;
+    if (self.title_blocks.items.len == 0) {
+        if (before == position) return;
+        // The first title out of step: those before it are at their own positions.
+        try self.title_blocks.ensureTotalCapacity(self.allocator, before + 1);
+        for (0..before) |earlier| self.title_blocks.appendAssumeCapacity(@intCast(earlier));
+    }
     try self.title_blocks.append(self.allocator, position);
+}
+
+// Makes room for `block` and more once the list is full. Titles get theirs too while every block has
+// had its own.
+fn makeRoom(self: *IndexedReader, block: *const Block) Error!void {
+    const count = self.entries.items.len;
+    const first = if (count == 0) block.offset else self.entries.items[0].offset;
+    const end = block.offset + block.bytes.len;
+    const wanted = IdIndex.roomFor(count, seekable.recordsToCome(count + 1, null, end - first, self.size -| end));
+    const more = @min(wanted, self.options.records - count, self.remaining / (@sizeOf(Entry) + 16) + 1);
+    try self.entries.ensureTotalCapacityPrecise(self.allocator, count + more);
+    if (self.titles.count() == count) self.titles.expect(self.allocator, more) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.LimitExceeded => return self.crowded(),
+    };
 }
 
 fn crowded(self: *IndexedReader) Error {

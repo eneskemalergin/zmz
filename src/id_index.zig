@@ -89,7 +89,7 @@ pub const IdIndex = struct {
         if (self.encoded.capacity - self.encoded.items.len < prepared.length)
             try self.encoded.ensureUnusedCapacity(allocator, prepared.length);
         if (position % BLOCK == 0) try self.blocks.ensureUnusedCapacity(allocator, 1);
-        try self.table.reserve(allocator, 1);
+        try self.table.reserve(allocator);
         if (self.previous.capacity < id.len) try self.previous.ensureTotalCapacity(allocator, id.len);
         const longest = @max(self.longest, id.len);
         if (self.scratch.capacity < 2 * longest) {
@@ -136,7 +136,7 @@ pub const IdIndex = struct {
     /// are not moved again and again as the table grows. The failures are as in `add`.
     pub fn expect(self: *IdIndex, allocator: std.mem.Allocator, more: usize) error{ OutOfMemory, LimitExceeded }!void {
         try self.blocks.ensureTotalCapacityPrecise(allocator, (self.count() + more) / BLOCK + 1);
-        try self.table.reserve(allocator, more);
+        try self.table.expect(allocator, self.count() + more);
     }
 
     /// Gives back the room left for more IDs, once all are added. `LimitExceeded` is as in `add`.

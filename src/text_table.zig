@@ -35,18 +35,24 @@ pub const PositionTable = struct {
         self.* = undefined;
     }
 
-    // Makes room for `added` more keys. OutOfMemory leaves the table as it was; after
-    // LimitExceeded, for keys that crowd the longer one, it can only be cleared or freed.
-    pub inline fn reserve(self: *PositionTable, allocator: std.mem.Allocator, added: usize) error{ OutOfMemory, LimitExceeded }!void {
-        const needed = self.count + added;
-        if (needed <= self.len / 5 * 4) return;
-        try self.grow(allocator, @max(lengthFor(needed), self.len / 2 * 3));
+    // Makes room for one more key, and for half as many again when there is none. OutOfMemory
+    // leaves the table as it was; after LimitExceeded, for keys that crowd the longer one, it can
+    // only be cleared or freed.
+    pub inline fn reserve(self: *PositionTable, allocator: std.mem.Allocator) error{ OutOfMemory, LimitExceeded }!void {
+        if (self.count >= self.len / 5 * 4) try self.grow(allocator, self.count + self.count / 2 + 1);
     }
 
-    // Moves the keys to a table of `len` slots, at least half again as long, within one buffer: it
-    // is never held twice where the allocator can grow it. Out of line, since `reserve` is on the
-    // path of every key and growing is rare.
-    noinline fn grow(self: *PositionTable, allocator: std.mem.Allocator, len: usize) error{ OutOfMemory, LimitExceeded }!void {
+    // Makes room for `keys` keys in all, when the caller can tell about how many are coming. The
+    // failures are as in `reserve`.
+    pub fn expect(self: *PositionTable, allocator: std.mem.Allocator, keys: usize) error{ OutOfMemory, LimitExceeded }!void {
+        if (keys > self.len / 5 * 4) try self.grow(allocator, keys);
+    }
+
+    // Moves the keys to a longer table, for `keys` keys, within one buffer: it is never held twice
+    // where the allocator can grow it. Out of line, since `reserve` is on the path of every key and
+    // growing is rare.
+    noinline fn grow(self: *PositionTable, allocator: std.mem.Allocator, keys: usize) error{ OutOfMemory, LimitExceeded }!void {
+        const len = lengthFor(keys);
         const aside = try allocator.alloc(u64, self.wrapped());
         defer allocator.free(aside);
         // The old slots go to the end of the new ones, whose keys then move toward the start.
@@ -208,7 +214,7 @@ pub const TextTable = struct {
 
     // Adds a text unless it is there; `added` says which.
     pub fn add(self: *TextTable, allocator: std.mem.Allocator, text: []const u8) error{ OutOfMemory, LimitExceeded }!Added {
-        try self.table.reserve(allocator, 1);
+        try self.table.reserve(allocator);
         try self.texts.ensureUnusedCapacity(allocator, 1);
         const hash = hashOf(text);
         switch (self.table.search(hash, Context{ .texts = self.texts.items, .text = text })) {
@@ -284,7 +290,7 @@ test "[property] - [text table]: every key is found at every length, wherever th
             for (&hashes, 0..) |*hash, position| {
                 hash.* = if (shape == 3 and position % 2 == 0) random.random().int(u16) else random.random().intRangeAtMost(u32, range[0], range[1]);
                 const before = table.len;
-                try table.reserve(allocator, 1);
+                try table.reserve(allocator);
                 if (table.len != before) try expectEveryKey(&table, hashes[0..position]);
                 const room = table.search(hash.*, Numbered{ .wanted = @intCast(position) }).room;
                 table.take(room, hash.*, @intCast(position));
@@ -311,7 +317,7 @@ test "[failure] - [text table]: a table that cannot be made shorter keeps its ke
         const allocator = limited.allocator();
         var table: PositionTable = .{};
         defer table.deinit(allocator);
-        try table.reserve(allocator, 8 * hashes.len);
+        try table.expect(allocator, 8 * hashes.len);
         const long = table.len;
         // The keys of the crowded case have room in 4,000 of the long table's slots, which are 500
         // of the shorter one's. In the others one key in four is in the last slots, so some wrap to
@@ -337,7 +343,7 @@ test "[failure] - [text table]: a table that cannot be made shorter keeps its ke
         try std.testing.expectEqual(long, table.slots.len);
         try expectEveryKey(&table, &hashes);
         limited.fail_index = std.math.maxInt(usize);
-        try table.reserve(allocator, long);
+        try table.expect(allocator, table.count + long);
         try expectEveryKey(&table, &hashes);
     }
 }

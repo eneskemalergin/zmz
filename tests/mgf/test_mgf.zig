@@ -462,6 +462,120 @@ test "[integration] - [MGF index]: finds blocks by position and title from bytes
     }
 }
 
+test "[property] - [MGF index]: a title finds its own block, wherever others are missing or repeated" {
+    const allocator = std.testing.allocator;
+    const count = 120;
+    // Blocks without a title, and blocks with the title of an earlier one.
+    for ([_][]const usize{ &.{}, &.{0}, &.{1}, &.{ 40, 41, 90 }, &.{count - 1} }) |missing| {
+        for ([_][]const usize{ &.{}, &.{2}, &.{ 60, 61 }, &.{count - 2} }) |repeated| {
+            var source: std.Io.Writer.Allocating = .init(allocator);
+            defer source.deinit();
+            for (0..count) |position| {
+                try source.writer.writeAll("BEGIN IONS\n");
+                if (std.mem.indexOfScalar(usize, missing, position) == null)
+                    try source.writer.print("TITLE=block {d}\n", .{if (std.mem.indexOfScalar(usize, repeated, position) != null) 5 else position});
+                try source.writer.print("PEPMASS={d}\nEND IONS\n", .{position + 1});
+            }
+            var index = try mgf.IndexedReader.build(allocator, .{ .bytes = source.written() }, .{});
+            defer index.deinit();
+            try std.testing.expectEqual(@as(usize, count), index.entryCount());
+            try std.testing.expectEqual(index.entries.items.len, index.entries.capacity);
+            for (0..count) |position| {
+                var at = (try index.at(allocator, position)).?;
+                defer at.deinit();
+                var precursors = at.block.precursors();
+                try std.testing.expectEqual(@as(f64, @floatFromInt(position + 1)), (try precursors.next()).?.mz);
+                var title: [16]u8 = undefined;
+                const named = index.byTitle(allocator, try std.fmt.bufPrint(&title, "block {d}", .{position}));
+                const is = struct {
+                    fn in(list: []const usize, value: usize) bool {
+                        return std.mem.indexOfScalar(usize, list, value) != null;
+                    }
+                }.in;
+                if (position == 5 and repeated.len != 0) {
+                    try std.testing.expectError(error.AmbiguousId, named);
+                } else if (is(missing, position) or is(repeated, position)) {
+                    try std.testing.expectEqual(@as(?mgf.IndexedReader.OwnedBlock, null), try named);
+                } else {
+                    var found = (try named).?;
+                    defer found.deinit();
+                    try std.testing.expectEqual(at.block.offset, found.block.offset);
+                }
+            }
+        }
+    }
+}
+
+test "[property] - [MGF index]: keeps a block with a title of its own in few bytes" {
+    var kept: [2]usize = undefined;
+    const counts = [_]usize{ 1000, 9000 };
+    for (counts, &kept) |count, *held| {
+        var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer source.deinit();
+        for (0..count) |position| try source.writer.print("BEGIN IONS\nTITLE=run.{d}.{d}.2\nEND IONS\n", .{ position + 1, position + 1 });
+        var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+        var index = try mgf.IndexedReader.build(tracker.allocator(), .{ .bytes = source.written() }, .{});
+        defer index.deinit();
+        held.* = tracker.held;
+    }
+    // 16 for the span, 10 for the table, and 5 for the title: a list of its block would add 4.
+    try std.testing.expect(kept[1] - kept[0] <= (counts[1] - counts[0]) * 33);
+
+    // Without a title a block is its span alone, held twice while the list moves.
+    var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+    var untitled = try mgf.IndexedReader.build(tracker.allocator(), .{ .bytes = "BEGIN IONS\nEND IONS\n" ** 3000 }, .{});
+    defer untitled.deinit();
+    try std.testing.expect(tracker.held <= 3000 * 16 + 400 and tracker.peak <= 3000 * 34);
+}
+
+test "[property] - [MGF index]: a guess at the blocks to come costs little when it is wrong" {
+    // Blocks alike; short ones first, so the guesses are too high; and one that is most of the
+    // source first, so they are too low.
+    const Shape = struct { short: usize, long: usize, lines: usize, long_first: bool = false, peak: usize, allocations: usize };
+    for ([_]Shape{
+        .{ .short = 6000, .long = 0, .lines = 0, .peak = 6000 * 60, .allocations = 60 },
+        .{ .short = 300, .long = 60, .lines = 5000, .peak = 400_000, .allocations = 60 },
+        .{ .short = 1000, .long = 1, .lines = 200_000, .long_first = true, .peak = std.math.maxInt(usize), .allocations = 110 },
+    }) |shape| {
+        var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer source.deinit();
+        const count = shape.short + shape.long;
+        for (0..count) |position| {
+            try source.writer.print("BEGIN IONS\nTITLE=run.{d}.{d}.2\n", .{ position + 1, position + 1 });
+            if (if (shape.long_first) position < shape.long else position >= shape.short) try source.writer.splatBytesAll("100.5 1\n", shape.lines);
+            try source.writer.writeAll("END IONS\n");
+        }
+        var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+        var index = try mgf.IndexedReader.build(tracker.allocator(), .{ .bytes = source.written() }, .{});
+        defer index.deinit();
+        try std.testing.expect(tracker.held <= count * 36 + 1000 and tracker.peak <= shape.peak and tracker.allocations <= shape.allocations);
+        for (0..count) |position| {
+            var title: [32]u8 = undefined;
+            var block = (try index.byTitle(std.testing.allocator, try std.fmt.bufPrint(&title, "run.{d}.{d}.2", .{ position + 1, position + 1 }))).?;
+            defer block.deinit();
+            try std.testing.expectEqual(@as(u64, index.entries.items[position].offset), block.block.offset);
+        }
+    }
+}
+
+test "[failure] - [MGF index]: reserves no more than its limits leave" {
+    var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer source.deinit();
+    for (0..3000) |position| try source.writer.print("BEGIN IONS\nTITLE=run.{d}.{d}.2\nEND IONS\n", .{ position + 1, position + 1 });
+    for ([_]mgf.IndexedReader.Options{ .{ .index_bytes = 7400 }, .{ .records = 170 } }) |options| {
+        var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+        try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.build(tracker.allocator(), .{ .bytes = source.written() }, options));
+        // The lists and the table in use, and those they are moved to: about 53 bytes a block.
+        try std.testing.expect(tracker.peak <= 12_000);
+    }
+}
+
+test "[failure] - [MGF index]: refuses a source longer than its offsets can say" {
+    // Refused by its length alone: nothing past the first bytes is read.
+    const longest: []const u8 = @as([]const u8, MATRIX).ptr[0 .. 1 << 48];
+    try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.build(std.testing.allocator, .{ .bytes = longest }, .{}));
+}
+
 test "[failure] - [MGF index]: bounds records and index bytes and reports a changed file" {
     var report: ?mgf.Diagnostic = null;
     try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = MATRIX }, .{ .records = 1 }, &report));
@@ -506,8 +620,8 @@ test "[failure] - [MGF index]: charges each title its stored bytes, its table sh
         title[1] = 'a' + @as(u8, @intCast(index / 26));
         try source.writer.print("BEGIN IONS\nTITLE={s}\n100 1\nEND IONS\n", .{&title});
     }
-    // 24 bytes an entry, and for each title its bytes, 16 for the table, and 4 for its block.
-    const at_least = count * (24 + length + 16 + 4);
+    // 16 bytes an entry, and for each title its bytes, 16 for the table, and 4 for its block.
+    const at_least = count * (16 + length + 16 + 4);
     var report: ?mgf.Diagnostic = null;
     try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = source.written() }, .{ .index_bytes = at_least - 1 }, &report));
     try std.testing.expectEqual(mgf.Diagnostic.Limit.index_bytes, report.?.detail.limit.name);
