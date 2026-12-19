@@ -59,6 +59,7 @@ pub const PeakAllocator = struct {
     child: std.mem.Allocator,
     held: usize = 0,
     peak: usize = 0,
+    allocations: usize = 0,
 
     pub fn allocator(self: *PeakAllocator) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{
@@ -74,6 +75,7 @@ pub const PeakAllocator = struct {
         const memory = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
         self.held += len;
         self.peak = @max(self.peak, self.held);
+        self.allocations += 1;
         return memory;
     }
 

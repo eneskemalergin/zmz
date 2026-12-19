@@ -721,8 +721,21 @@ pub const Cursor = struct {
     fn appendTextCodepoint(self: *Cursor, value: u21) AdvanceError!void {
         var encoded: [4]u8 = undefined;
         const bytes = encodeChar(value, &encoded) orelse return self.malformed(.invalid_character);
+        try self.appendText(bytes);
+    }
+
+    // Adds to the open text chunk, for which the callers have checked there is room.
+    fn appendText(self: *Cursor, bytes: []const u8) error{OutOfMemory}!void {
         std.debug.assert(bytes.len <= self.textRoom());
-        try self.text_bytes.appendSlice(self.allocator, bytes);
+        if (bytes.len > self.text_bytes.capacity - self.text_bytes.items.len) try self.growText(bytes.len);
+        self.text_bytes.appendSliceAssumeCapacity(bytes);
+    }
+
+    // Grows the text buffer by half, but never past what a chunk can hold. Out of line, since every
+    // piece of text is appended and growing is rare.
+    noinline fn growText(self: *Cursor, more: usize) error{OutOfMemory}!void {
+        const needed = self.text_bytes.items.len + more;
+        try self.text_bytes.ensureTotalCapacityPrecise(self.allocator, @min(TEXT_CHUNK_BYTES, std.ArrayList(u8).growCapacity(needed)));
     }
 
     // Whether a copied whitespace-only text run is the start of text that goes on: a run ends
@@ -1295,14 +1308,14 @@ pub const Cursor = struct {
                             }
                         }
                         // Keep logical text chunks unchanged across input refills.
-                        try self.text_bytes.appendSlice(self.allocator, bytes[0..length]);
+                        try self.appendText(bytes[0..length]);
                         self.source.borrowed_len = length;
                         try self.source.commitBorrowed();
                         continue;
                     }
                     // A buffered CR LF line end becomes one line feed without a codepoint read.
                     if (bytes.len >= 2 and bytes[0] == '\r' and bytes[1] == '\n') {
-                        try self.text_bytes.append(self.allocator, '\n');
+                        try self.appendText("\n");
                         self.source.borrowed_len = 2;
                         try self.source.commitBorrowed();
                         continue;
@@ -3526,6 +3539,36 @@ test "[property] - [mzML XML cursor]: discards complete buffered indentation wit
             try std.testing.expectEqual(null, cursor.current);
         }
     }
+}
+
+test "[unit] - [mzML XML cursor]: gathers text across refills in a buffer no larger than a chunk" {
+    const allocator = std.testing.allocator;
+    // Runs, line ends, references, and other characters, each kept its own way.
+    const pieces = [_][]const u8{ "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "\r\n", "text &amp; text", "\xc3\xa9", "] ]", "\n\t" };
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, "<mzML xmlns='" ++ NAMESPACE ++ "'>");
+    var length: usize = 0;
+    var turn: usize = 0;
+    while (length < 3 * TEXT_CHUNK_BYTES) : (turn += 1) {
+        try source.appendSlice(allocator, pieces[turn % pieces.len]);
+        length += pieces[turn % pieces.len].len;
+    }
+    try source.appendSlice(allocator, "<![CDATA[");
+    try source.appendNTimes(allocator, 'C', 2 * TEXT_CHUNK_BYTES);
+    try source.appendSlice(allocator, "]]></mzML>");
+    var buffer: [700]u8 = undefined;
+    var input: std.testing.Reader = .init(&buffer, &.{.{ .buffer = source.items }});
+    var cursor = try Cursor.init(allocator, &input.interface, 64, 1024);
+    defer cursor.deinit();
+    try cursor.advance(false);
+    try cursor.advance(true);
+    var longest: usize = 0;
+    while (cursor.current.?.data == .text) : (try cursor.advance(true)) {
+        longest = @max(longest, cursor.current.?.data.text.bytes.len);
+        try std.testing.expect(cursor.text_bytes.capacity <= TEXT_CHUNK_BYTES);
+    }
+    try std.testing.expectEqual(TEXT_CHUNK_BYTES, longest);
 }
 
 test "[unit] - [mzML XML cursor]: bounds borrowed ordinary text events" {

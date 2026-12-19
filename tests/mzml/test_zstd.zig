@@ -267,6 +267,35 @@ test "[property] - [mzML zstd arrays]: a payload near array_bytes is never alloc
     }
 }
 
+test "[property] - [mzML zstd arrays]: arrays that keep getting longer do not each move the buffers kept between them" {
+    // An allocator that never reuses memory, as an arena, would keep every buffer outgrown.
+    const count = 600;
+    var values: [count]f64 = undefined;
+    for (&values, 0..) |*value, i| value.* = @floatFromInt(i);
+    var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
+    defer encoder.deinit();
+    for (ZSTD_PIPELINES) |pipeline| {
+        var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+        var output = mzml.DecodedArrays.init(tracker.allocator(), .{});
+        defer output.deinit();
+        for (1..count + 1) |length| {
+            encoder.reset();
+            const fixed_point: ?f64 = switch (pipeline) {
+                .linear_zstd => 1000,
+                .slof_zstd => 3000,
+                else => null,
+            };
+            const wire = try encoder.encode(f64, values[0..length], .{ .pipeline = pipeline, .fixed_point = fixed_point });
+            var text: [count * 12]u8 = undefined;
+            var pieces: Pieces = .{ .text = try mzml.base64.encode(&text, wire), .step = 4096 };
+            const decoded = try output.decodeArrayText(.{ .primitive = .float64, .pipeline = pipeline }, length, &pieces);
+            for (values[0..length], decoded.float64) |value, back| try std.testing.expectApproxEqAbs(value, back, 0.2);
+        }
+        // One an array for its values, which are sized exactly, and a few for all the others.
+        try std.testing.expect(tracker.allocations <= count + 20);
+    }
+}
+
 test "[property] - [mzML zstd arrays]: payload buffers that grew for an outlier array are released after it" {
     var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
     var output = mzml.DecodedArrays.init(tracker.allocator(), .{});

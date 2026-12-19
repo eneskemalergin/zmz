@@ -479,7 +479,10 @@ fn beginArrayWith(self: *DecodedArrays, encoding: model.Encoding, length: usize,
         self.decoder = base64.Decoder.init(&.{});
         return;
     }
-    if (pipeline != .none) try self.window.resize(self.allocator, WINDOW);
+    if (pipeline != .none) {
+        try self.window.ensureTotalCapacityPrecise(self.allocator, WINDOW);
+        self.window.items.len = WINDOW;
+    }
     if (pipeline.transform()) |transform| {
         self.values = numpress.Decoder.initExact(transform, output.values(f64));
         self.deferred = null;
@@ -808,6 +811,16 @@ const Output = struct {
 };
 
 // --- Tests ---
+
+test "[unit] - [mzML decoded arrays]: the window for compressed text is allocated at its fixed size" {
+    var output = DecodedArrays.init(std.testing.allocator, .{});
+    defer output.deinit();
+    for ([_]arrays.Pipeline{ .none, .zlib, .linear, .zlib }) |pipeline| {
+        const before = output.window.capacity;
+        try output.beginArrayWith(.{ .primitive = .float64, .pipeline = pipeline }, 3, 0);
+        try std.testing.expectEqual(if (pipeline == .none) before else WINDOW, output.window.capacity);
+    }
+}
 
 test "[failure] - [mzML decoded arrays]: refuses text before its array and leaves a limit-stopped array empty" {
     const int32 = cv.Entry{ .cv = .{ .accession = .{ .raw = "MS:1000519" }, .name = "32-bit integer" } };
