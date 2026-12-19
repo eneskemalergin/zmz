@@ -213,9 +213,9 @@ pub fn peaks(self: *Writer, mz: []const f64, intensity: []const f64, charge: ?[]
     self.state = .peaks;
     for (mz, intensity, 0..) |m, i, index| {
         var line: LineBuffer = .{};
-        line.append(decimal.format(line.room(), m));
+        line.number(m);
         line.append(" ");
-        line.append(decimal.format(line.room(), i));
+        line.number(i);
         if (charge) |values| {
             line.append(" ");
             line.charge(values[index]);
@@ -289,22 +289,22 @@ fn expectBlockParams(self: *Writer) Error!void {
 
 fn number(self: *Writer, line: *LineBuffer, item: f64) Error!void {
     if (!std.math.isFinite(item)) return self.fail(error.InvalidValue);
-    line.append(decimal.format(line.room(), item));
+    line.number(item);
 }
 
 /// One line built on the stack and written with one call.
 const LineBuffer = struct {
-    bytes: [4 * decimal.MAX_BYTES]u8 = undefined,
+    // Two numbers and a charge with the longest key.
+    bytes: [3 * decimal.MAX_BYTES]u8 = undefined,
     len: usize = 0,
 
-    fn room(self: *LineBuffer) *[decimal.MAX_BYTES]u8 {
-        // `format` writes into the last slot; `append` moves its text into place.
-        return self.bytes[3 * decimal.MAX_BYTES ..][0..decimal.MAX_BYTES];
+    fn append(self: *LineBuffer, text: []const u8) void {
+        @memcpy(self.bytes[self.len..][0..text.len], text);
+        self.len += text.len;
     }
 
-    fn append(self: *LineBuffer, text: []const u8) void {
-        std.mem.copyForwards(u8, self.bytes[self.len..][0..text.len], text);
-        self.len += text.len;
+    fn number(self: *LineBuffer, item: f64) void {
+        self.len += decimal.format(self.bytes[self.len..][0..decimal.MAX_BYTES], item).len;
     }
 
     fn charge(self: *LineBuffer, item: i32) void {

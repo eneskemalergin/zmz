@@ -8,18 +8,16 @@
 //! every digit of its double, is converted with one or two integer products (Eisel and Lemire's
 //! algorithm); every other value goes to `std.fmt.parseFloat`.
 //!
-//! Formatting writes the shortest decimal that reads back to the same value, the digits Ryu gives,
-//! without an exponent from 1e-5 to below 1e16 and in Ryu's scientific form otherwise. A value with
-//! few fraction digits is found by trying each digit count and checking the candidate with the
-//! exact conversion; any other value goes to `std.fmt.float.render`. The fast path covers values
-//! with at most six fraction digits, which give the same text either way.
+//! Formatting writes the shortest decimal that reads back to the same value, the digits Ryu gives:
+//! from 1e-5 to below 1e16 without an exponent, found with three integer products, and otherwise in
+//! Ryu's scientific form, from `std.fmt.float.render`.
 
 const std = @import("std");
 
 pub const Error = error{ InvalidValue, Overflow };
 
-/// Bytes `format` may write.
-pub const MAX_BYTES = 32;
+/// Bytes `format` may write, some of them past the text it returns.
+pub const MAX_BYTES = std.fmt.float.min_buffer_size;
 
 const POW10 = blk: {
     var table: [23]f64 = undefined;
@@ -33,10 +31,6 @@ const POW10 = blk: {
 const MAX_EXACT: u64 = 1 << 53;
 /// Digits a `u64` always holds.
 const MAX_DIGITS = 19;
-
-/// Fraction digits the fast path tries before Ryu: instruments write m/z and intensities with at
-/// most six, and a value converted from `f32` has more and goes straight to Ryu.
-const MAX_FAST_FRACTION = 6;
 
 /// The number at `start`, read in one pass: its value, as `parse` gives it, and where it ends. Null
 /// when there is none, or one that only `parse` reads: a word, more than 19 digits, or a power of
@@ -190,81 +184,112 @@ inline fn isDigit(byte: u8) bool {
     return byte -% '0' < 10;
 }
 
-/// Writes the shortest decimal that reads back to `value`; `value` must be finite.
+/// Writes at the buffer's start the shortest decimal that reads back to `value`, which must be finite.
 pub fn format(buffer: *[MAX_BYTES]u8, value: f64) []const u8 {
     std.debug.assert(std.math.isFinite(value));
     const magnitude = @abs(value);
-    if (magnitude == 0) return if (std.math.signbit(value)) "-0" else "0";
-    if (magnitude >= 1e-5 and magnitude < 1e16) if (shortest(buffer, value, magnitude)) |text| return text;
-    // Ryu needs room for its longest form; the text it gives here fits MAX_BYTES.
-    var full: [std.fmt.float.bufferSize(.decimal, f64)]u8 = undefined;
-    const mode: std.fmt.float.Mode = if (magnitude < 1e-5 or magnitude >= 1e16) .scientific else .decimal;
-    const text = std.fmt.float.render(&full, value, .{ .mode = mode }) catch unreachable;
-    @memcpy(buffer[0..text.len], text);
-    return buffer[0..text.len];
+    if (magnitude >= 1e-5 and magnitude < 1e16) return render(buffer, value < 0, shortest(magnitude));
+    if (magnitude == 0) {
+        const text = if (std.math.signbit(value)) "-0" else "0";
+        @memcpy(buffer[0..text.len], text);
+        return buffer[0..text.len];
+    }
+    return std.fmt.float.render(buffer, value, .{ .mode = .scientific }) catch unreachable;
 }
 
-// Tries each fraction-digit count; a candidate is the integer nearest `magnitude * 10^k` or one of
-// its neighbours, accepted when exactly one of them converts back to `magnitude`.
-fn shortest(buffer: *[MAX_BYTES]u8, value: f64, magnitude: f64) ?[]const u8 {
-    var k: usize = 0;
-    while (k <= MAX_FAST_FRACTION) : (k += 1) {
-        const scaled = magnitude * POW10[k];
-        if (scaled >= @as(f64, @floatFromInt(MAX_EXACT - 1))) return null;
-        const rounded = @round(scaled);
-        // A k-digit decimal that reads back to `magnitude` lies within 1.5 ulps of `scaled` (half an
-        // ulp of `magnitude` times 10^k, and the multiplication's half ulp), so unless `scaled` is
-        // that close to an integer no candidate can pass and the divisions are skipped.
-        if (@abs(scaled - rounded) > scaled * 0x1p-50) continue;
-        const nearest: u64 = @intFromFloat(rounded);
-        var found: ?u64 = null;
-        var count: usize = 0;
-        for ([_]u64{ nearest -| 1, nearest, nearest + 1 }, 0..) |candidate, index| {
-            if (index == 0 and nearest == 0) continue;
-            if (@as(f64, @floatFromInt(candidate)) / POW10[k] == magnitude) {
-                found = candidate;
-                count += 1;
-            }
-        }
-        if (count > 1) return null;
-        if (found) |digits| return render(buffer, std.math.signbit(value), digits, k);
-    }
-    return null;
+/// `digits` times 10^`exponent`.
+const Decimal = struct { digits: u64, exponent: i32 };
+
+/// The shortest decimal that reads back to `magnitude`, from 1e-5 to below 1e16, and the closest to
+/// it of that length: Giulietti's Schubfach algorithm. It may end in zeros.
+///
+/// Two of its rules change nothing in this range and are left out: a point halfway between two
+/// doubles, which may round to either, never has fewer digits than they do; and the double below a
+/// power of two is half as far away, but no shorter decimal lies in that gap below any of them.
+fn shortest(magnitude: f64) Decimal {
+    const bits: u64 = @bitCast(magnitude);
+    const significand = bits & (1 << 52) - 1 | 1 << 52;
+    const exponent = @as(i32, @intCast(bits >> 52)) - 1075;
+    // The power of ten just below the distance between two doubles, by integer logarithms.
+    const power = exponent * 1262611 >> 22;
+    const shift: u6 = @intCast(exponent + (-power * 1741647 >> 19) + 1);
+    // The value and the points halfway to its neighbours, in quarters of that power, with a bit for
+    // what lies below them.
+    const scale = POWERS_OF_TEN[@intCast(-power)];
+    const lower = scaled(scale, (4 * significand - 2) << shift);
+    const middle = scaled(scale, (4 * significand) << shift);
+    const upper = scaled(scale, (4 * significand + 2) << shift);
+    const digits = middle / 4;
+    // One digit fewer when exactly one such decimal lies between the points.
+    const tens = digits / 10;
+    const down = lower <= 40 * tens;
+    const up = 40 * tens + 40 <= upper;
+    if (down != up) return .{ .digits = tens + @intFromBool(up), .exponent = power + 1 };
+    const below = lower <= 4 * digits;
+    const above = 4 * digits + 4 <= upper;
+    if (below != above) return .{ .digits = digits + @intFromBool(above), .exponent = power };
+    // Both do: the closer one, or of two as close the even one.
+    const half = 4 * digits + 2;
+    return .{ .digits = digits + @intFromBool(middle > half or (middle == half and digits & 1 == 1)), .exponent = power };
 }
 
-fn render(buffer: *[MAX_BYTES]u8, negative: bool, digits: u64, fraction: usize) []const u8 {
-    var text: [20]u8 = undefined;
-    var len: usize = 0;
-    var rest = digits;
-    while (true) {
-        text[text.len - 1 - len] = @intCast('0' + rest % 10);
-        len += 1;
-        rest /= 10;
-        if (rest == 0) break;
+/// The high 64 bits of a product, the lowest one set when any bit below them is.
+fn scaled(power: u64, number: u64) u64 {
+    const product = @as(u128, power) * number;
+    return @as(u64, @truncate(product >> 64)) | @intFromBool(@as(u64, @truncate(product)) != 0);
+}
+
+/// 10^n with its highest bit moved to bit 63, which is 5^n moved there; exact, as 5^21 has 49 bits.
+const POWERS_OF_TEN = blk: {
+    var table: [22]u64 = undefined;
+    for (&table, 0..) |*entry, n| {
+        const power = std.math.pow(u64, 5, n);
+        entry.* = power << @clz(power);
     }
-    const written = text[text.len - len ..];
-    var out: usize = 0;
-    if (negative) {
-        buffer[0] = '-';
-        out = 1;
+    break :blk table;
+};
+
+fn render(buffer: *[MAX_BYTES]u8, negative: bool, decimal: Decimal) []const u8 {
+    // The digits in a field of 17, with the zeros a positive exponent adds after them.
+    var field: [48]u8 = @splat('0');
+    const rest = decimal.digits % 10_000_000_000_000_000;
+    field[0] += @intCast(decimal.digits / 10_000_000_000_000_000);
+    const high = eightDigits(@intCast(rest / 100_000_000));
+    const low = eightDigits(@intCast(rest % 100_000_000));
+    std.mem.writeInt(u64, field[1..9], high | ZEROS, .little);
+    std.mem.writeInt(u64, field[9..17], low | ZEROS, .little);
+    const first = if (field[0] != '0') 0 else if (high != 0) 1 + @ctz(high) / 8 else 9 + @as(usize, @ctz(low) / 8);
+    const last = if (low != 0) 17 - @as(usize, @clz(low) / 8) else 9 - @as(usize, @clz(high) / 8);
+    // Where the point falls in the field; before it starts for a value below 1e-1.
+    const point: usize = @intCast(@max(0, 17 + decimal.exponent));
+    buffer[0] = '-';
+    var len: usize = @intFromBool(negative);
+    if (first < point) {
+        buffer[len..][0..16].* = field[first..][0..16].*;
+        len += point - first;
+        if (last <= point) return buffer[0..len];
+        buffer[len] = '.';
+        buffer[len + 1 ..][0..24].* = field[point..][0..24].*;
+        return buffer[0 .. len + 1 + last - point];
     }
-    if (fraction == 0) {
-        @memcpy(buffer[out..][0..len], written);
-        return buffer[0 .. out + len];
-    }
-    if (len > fraction) {
-        const whole = len - fraction;
-        @memcpy(buffer[out..][0..whole], written[0..whole]);
-        buffer[out + whole] = '.';
-        @memcpy(buffer[out + whole + 1 ..][0..fraction], written[whole..]);
-        return buffer[0 .. out + len + 1];
-    }
-    buffer[out] = '0';
-    buffer[out + 1] = '.';
-    const zeros = fraction - len;
-    @memset(buffer[out + 2 ..][0..zeros], '0');
-    @memcpy(buffer[out + 2 + zeros ..][0..len], written);
-    return buffer[0 .. out + 2 + fraction];
+    const zeros: usize = @intCast(@as(i32, @intCast(first)) - 17 - decimal.exponent);
+    buffer[len..][0..8].* = "0.000000".*;
+    len += 2 + zeros;
+    buffer[len..][0..24].* = field[first..][0..24].*;
+    return buffer[0 .. len + last - first];
+}
+
+const ZEROS: u64 = 0x3030303030303030;
+
+/// The eight digits of a number, one a byte, the first in the lowest one.
+fn eightDigits(number: u32) u64 {
+    // Split into fours, pairs, and digits, all of a step at once: each product is the quotient by
+    // 100 or 10 of every lane.
+    const fours = @as(u64, number / 10_000) | @as(u64, number % 10_000) << 32;
+    const hundreds = (fours * 10486 >> 20) & 0x7f0000007f;
+    const pairs = hundreds | (fours - hundreds * 100) << 16;
+    const tens = (pairs * 103 >> 10) & 0x000f000f000f000f;
+    return tens | (pairs - tens * 10) << 8;
 }
 
 // --- Tests ---
@@ -311,6 +336,12 @@ test "[edge] - [MGF decimal]: the fast path's edges read as std.fmt.parseFloat r
 test "[property] - [MGF decimal]: formats every value as Ryu does and reads it back" {
     var prng = std.Random.DefaultPrng.init(0x6d67_6600);
     const random = prng.random();
+    // Every power of two that is written without an exponent: the double below it is half as far
+    // away as the one above.
+    for (0..80) |i| {
+        const power: u64 = @bitCast(std.math.ldexp(@as(f64, 1), @as(i32, @intCast(i)) - 20));
+        for ([_]u64{ power - 1, power, power + 1 }) |bits| try expectSameAsStd(@bitCast(bits));
+    }
     for ([_]f64{ 1, 0.1, 0.5, 120000, 1834.12, 445.12, 1234.5678901234567, 1e-5, 9.999999999999999e15, 1e16, 1e-7, 5e-324, 1.7976931348623157e308, 0.30000000000000004, 2.2250738585072014e-308, -0.0, 0.0, 123456789012345.6 }) |value| try expectSameAsStd(value);
     for (0..200_000) |_| {
         // Any finite double, short decimals as instruments write them, and integers.
