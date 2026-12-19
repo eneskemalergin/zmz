@@ -125,6 +125,13 @@ pub const IdIndex = struct {
         self.longest = longest;
     }
 
+    /// The IDs to make room for when an index of `held` is full and about `coming` more follow: at
+    /// least an eighth of those it has, since each growth moves them all, and at most three times as
+    /// many, since a guess that is too high is held for nothing.
+    pub fn roomFor(held: usize, coming: u64) usize {
+        return @intCast(std.math.clamp(coming, held / 8, held * 3) + 8);
+    }
+
     /// Makes room to find `more` IDs, when the caller can tell about how many are coming, so they
     /// are not moved again and again as the table grows. The failures are as in `add`.
     pub fn expect(self: *IdIndex, allocator: std.mem.Allocator, more: usize) error{ OutOfMemory, LimitExceeded }!void {
@@ -534,6 +541,11 @@ test "[property] - [ID index]: gives back equally long neighbours whose digit ru
             try std.testing.expectEqual(@as(?u32, @intCast(position)), index.find(id));
         }
     }
+}
+
+test "[unit] - [ID index]: makes room for the IDs to come, within a part and a multiple of those it has" {
+    for ([_][3]u64{ .{ 0, 0, 8 }, .{ 0, 1000, 8 }, .{ 800, 0, 108 }, .{ 800, 500, 508 }, .{ 800, 1 << 60, 2408 } }) |case|
+        try std.testing.expectEqual(@as(usize, @intCast(case[2])), IdIndex.roomFor(@intCast(case[0]), case[1]));
 }
 
 test "[edge] - [ID index]: tells IDs apart when their stored hashes collide" {

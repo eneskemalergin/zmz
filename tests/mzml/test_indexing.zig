@@ -1943,8 +1943,8 @@ test "[property] - [mzML index]: keeps IDs that are text around integers in a fe
             index.deinit();
         }
     };
-    // At peak, with every growth copied: about 34 bytes a record writing and 54 reading. IDs kept
-    // whole cost 83 and 92 even when buffers grow in place.
+    // At peak, with every growth copied: about 34 bytes a record writing, and 41 opening the file's
+    // own index or rebuilding it. IDs kept whole cost 83 and 92 even when buffers grow in place.
     const few = 1_000;
     const many = 21_000;
     const writer = (try peakFor(many, Run.indexed, "")) - (try peakFor(many, Run.plain, ""));
@@ -1954,8 +1954,174 @@ test "[property] - [mzML index]: keeps IDs that are text around integers in a fe
     for (&documents, [_]usize{ few, many }) |*document, count| try writeTemplated(std.testing.allocator, &document.writer, count, true);
     inline for (.{ Run.open, Run.rebuild }) |run| {
         const grown = (try peakFor(many, run, documents[1].written())) - (try peakFor(few, run, documents[0].written()));
-        try std.testing.expect(grown <= (many - few) * 60);
+        try std.testing.expect(grown <= (many - few) * 42);
     }
+    // Once built: 12 for the span, 10 for the table, 7 for the ID, and nothing for more entries.
+    for ([_]mzml.IndexedReader.Policy{ .open_embedded, .rebuild }) |policy| {
+        var kept: [2]usize = undefined;
+        var allocations: [2]usize = undefined;
+        for (&documents, &kept, &allocations) |*document, *held, *made| {
+            var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+            var index = try mzml.IndexedReader.build(tracker.allocator(), .{ .bytes = document.written() }, .{ .policy = policy });
+            defer index.deinit();
+            held.* = tracker.held;
+            made.* = tracker.allocations;
+        }
+        try std.testing.expect(kept[1] - kept[0] <= (many - few) * 31);
+        // The encoded IDs' list grows by half at a time. The spans and the table have room from the
+        // start when the first entries of the file's own index tell their number; a rebuild makes it
+        // in a few parts, each at most four times the one before.
+        try std.testing.expect(allocations[1] - allocations[0] <= @as(usize, if (policy == .rebuild) 18 else 10));
+    }
+}
+
+test "[property] - [mzML index]: wrong counts and uneven entries change what is reserved, never the index" {
+    const allocator = std.testing.allocator;
+    const Shape = enum { short_first, long_first, mixed };
+    for ([_]Shape{ .short_first, .long_first, .mixed }) |shape| {
+        var written: std.Io.Writer.Allocating = .init(allocator);
+        defer written.deinit();
+        var writer = try mzml.Writer.initIndexed(allocator, &written.writer, .{}, .{});
+        defer writer.deinit();
+        try writer.writeHeader(.{
+            .document = .{ .kind = .mzml, .attributes = &.{.{ .name = "version", .value = "1.1.0" }} },
+            .run = .{ .kind = .run },
+        });
+        const count = 700;
+        try writer.beginList(.spectrum_list, count, "dp");
+        for (0..count) |position| {
+            // The first entries of the index say little about the others.
+            const long = switch (shape) {
+                .short_first => position >= 20,
+                .long_first => position < 20,
+                .mixed => position % 3 == 0,
+            };
+            var id: [200]u8 = undefined;
+            var ordinal: [32]u8 = undefined;
+            const pad: [150]u8 = @splat('x');
+            try writer.writeRecord(.{ .kind = .spectrum, .attributes = &.{
+                .{ .name = "id", .value = try std.fmt.bufPrint(&id, "{s}{d}", .{ if (long) &pad else "s", position }) },
+                .{ .name = "index", .value = try std.fmt.bufPrint(&ordinal, "{d}", .{position}) },
+                .{ .name = "defaultArrayLength", .value = "0" },
+            } });
+        }
+        try writer.endList();
+        try writer.finish();
+        const document = written.written();
+        const count_offset = std.mem.indexOf(u8, document, "count=\"700\"").?;
+        var peak: usize = 0;
+        for ([_][]const u8{ "count=\"700\"", "count=\"0\"", "count=\"701\"", "count=\"4000000000\"", "count=\"18446744073709551615\"", "" }) |declared| {
+            const bytes = try std.mem.concat(allocator, u8, &.{ document[0..count_offset], declared, document[count_offset + "count=\"700\"".len ..] });
+            defer allocator.free(bytes);
+            // Only the count as written leaves the embedded offsets right.
+            for ([_]mzml.IndexedReader.Policy{ .rebuild, .open_embedded }) |policy| {
+                if (policy == .open_embedded and declared.len != "count=\"700\"".len) continue;
+                var tracker: support.PeakAllocator = .{ .child = allocator };
+                var index = try mzml.IndexedReader.build(tracker.allocator(), .{ .bytes = bytes }, .{ .policy = policy });
+                defer index.deinit();
+                if (peak == 0) peak = tracker.peak;
+                // Little more than with the right count, whatever it claims, and no read buffer once built.
+                try std.testing.expect(tracker.peak <= if (policy == .rebuild) peak * 4 / 3 else bytes.len + 64 * 1024);
+                try std.testing.expectEqual(0, index.fragment_buffer.len);
+                try std.testing.expectEqual(@as(usize, count), index.entryCount());
+                try std.testing.expectEqual(index.entry_list.items.len, index.entry_list.capacity);
+                if (policy == .open_embedded) for (0..count - 1) |position|
+                    try std.testing.expectEqual(index.entryAt(position + 1).?.start, index.entryAt(position).?.end);
+                for ([_]usize{ 0, 15, 16, 17, 20, 333, count - 1 }) |position| {
+                    var found = (try index.byId(allocator, index.entryAt(position).?.id)).?;
+                    defer found.deinit();
+                    try std.testing.expectEqual(position, found.value.index);
+                }
+            }
+        }
+    }
+}
+
+test "[property] - [mzML indexed writer]: the index holds little room for records to come, and none past the count" {
+    const count = 1000;
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    var writer = try mzml.Writer.initIndexed(std.testing.allocator, &sink.writer, .{}, .{});
+    defer writer.deinit();
+    try writer.writeHeader(.{
+        .document = .{ .kind = .mzml, .attributes = &.{.{ .name = "version", .value = "1.1.0" }} },
+        .run = .{ .kind = .run },
+    });
+    try writer.beginList(.spectrum_list, count, "dp");
+    for (0..count) |i| {
+        var text: [2][32]u8 = undefined;
+        try writer.writeRecord(.{ .kind = .spectrum, .attributes = &.{
+            .{ .name = "id", .value = try std.fmt.bufPrint(&text[0], "scan={d}", .{i + 1}) },
+            .{ .name = "index", .value = try std.fmt.bufPrint(&text[1], "{d}", .{i}) },
+            .{ .name = "defaultArrayLength", .value = "0" },
+        } });
+        // Half as many again, as a growing list has: the largest record may be held at any time.
+        try std.testing.expect(writer.index.?.offsets.capacity <= i + i / 2 + 8);
+    }
+    try std.testing.expectEqual(count, writer.index.?.offsets.capacity);
+    try writer.endList();
+}
+
+test "[property] - [mzML index]: a count left from before records were dropped reserves no room for them" {
+    // Records of a few kilobytes each, as many as the count says and a quarter of them.
+    const text: [4000]u8 = @splat('t');
+    var peaks: [2]usize = undefined;
+    for ([_][]const u8{ "400", "1600" }, &peaks) |declared, *peak| {
+        var document: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer document.deinit();
+        try document.writer.print("<mzML xmlns='http://psi.hupo.org/ms/mzml'><run id='r'><spectrumList count='{s}'>", .{declared});
+        for (0..400) |i| try document.writer.print("<spectrum id='s{d}' index='{d}' defaultArrayLength='0'><!--{s}--></spectrum>", .{ i, i, &text });
+        try document.writer.writeAll("</spectrumList></run></mzML>");
+        var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+        var index = try mzml.IndexedReader.build(tracker.allocator(), .{ .bytes = document.written() }, .{ .policy = .rebuild });
+        defer index.deinit();
+        try std.testing.expectEqual(400, index.entryCount());
+        peak.* = tracker.peak;
+    }
+    try std.testing.expect(peaks[1] <= peaks[0] * 11 / 10);
+}
+
+test "[property] - [mzML index]: opening a small indexed file holds one small read buffer at a time" {
+    const allocator = std.testing.allocator;
+    var document: std.Io.Writer.Allocating = .init(allocator);
+    defer document.deinit();
+    try support.rewriteDocument(allocator, support.DOCUMENT, &document.writer, true);
+    try std.testing.expect(document.written().len < 8 * 1024);
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const file = try directory.dir.createFile(std.testing.io, "small.mzML", .{ .read = true });
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, document.written());
+    var tracker: support.PeakAllocator = .{ .child = allocator };
+    var index = try mzml.IndexedReader.build(tracker.allocator(), .{ .file = .{ .handle = file, .io = std.testing.io } }, .{});
+    defer index.deinit();
+    try std.testing.expect(tracker.peak < 56 * 1024);
+    try std.testing.expect(tracker.held < 24 * 1024);
+}
+
+test "[failure] - [mzML index]: refuses a source longer than its offsets can say" {
+    // Refused by its length alone: nothing past the document is read.
+    const longest: []const u8 = support.DOCUMENT.ptr[0 .. 1 << 48];
+    for (std.enums.values(mzml.IndexedReader.Policy)) |policy|
+        try std.testing.expectError(error.LimitExceeded, mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = longest }, .{ .policy = policy }));
+}
+
+test "[failure] - [mzML indexed writer]: a declared count reserves memory for a few records at a time" {
+    var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    var writer = try mzml.Writer.initIndexed(tracker.allocator(), &sink.writer, .{}, .{});
+    defer writer.deinit();
+    try writer.writeHeader(.{
+        .document = .{ .kind = .mzml, .attributes = &.{.{ .name = "version", .value = "1.1.0" }} },
+        .run = .{ .kind = .run },
+    });
+    try writer.beginList(.spectrum_list, std.math.maxInt(usize) - 1, "dp");
+    try writer.writeRecord(.{ .kind = .spectrum, .attributes = &.{
+        .{ .name = "id", .value = "s" },
+        .{ .name = "index", .value = "0" },
+        .{ .name = "defaultArrayLength", .value = "0" },
+    } });
+    try std.testing.expect(tracker.peak < 32 * 1024);
+    try std.testing.expectError(error.CountMismatch, writer.endList());
 }
 
 const LARGE_RECORDS = 6;

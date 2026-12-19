@@ -522,9 +522,8 @@ fn writeRecordInner(self: *Writer, node: model.Node, comptime replace_arrays: bo
             if (node.attribute("spotID")) |value| spot_id = try self.copyId(state, value);
             try state.historical_ids.ensureUnusedCapacity(state.allocator, 1);
         }
-        try state.offsets.ensureUnusedCapacity(state.allocator, 1);
         const ids = &state.ids[if (node.kind == .spectrum) @as(usize, 0) else 1];
-        ids.add(state.allocator, id, ids.prepare(id)) catch |err| switch (err) {
+        self.addId(state, ids, id) catch |err| switch (err) {
             error.LimitExceeded => return try self.limitError(.index, .id_search, text_table.MAX_STEPS, null),
             else => |other| return @as(Error!void, other),
         };
@@ -536,6 +535,18 @@ fn writeRecordInner(self: *Writer, node: model.Node, comptime replace_arrays: bo
     try self.writeNode(node, replace_arrays, &remaining, &budget);
     if (remaining.len != 0) return try self.sizeError(error.CountMismatch, payloads.len - remaining.len, payloads.len, .arrays);
     self.written_count += 1;
+}
+
+// Adds a record's ID to the index, and room for its offset and the next records' when there is none:
+// by half, as a list grows, and never past the caller's count, which alone would reserve room for
+// whatever it says.
+fn addId(self: *const Writer, state: *Index, ids: *IdIndex, id: []const u8) IdIndex.AddError!void {
+    if (state.offsets.items.len == state.offsets.capacity) {
+        const room = @min(self.written_count / 2 + 8, self.expected_count - self.written_count);
+        try state.offsets.ensureTotalCapacityPrecise(state.allocator, state.offsets.items.len + room);
+        try ids.expect(state.allocator, room);
+    }
+    try ids.add(state.allocator, id, ids.prepare(id));
 }
 
 // A payload must hold as many values as its array declares, its own `arrayLength` or else the

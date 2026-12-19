@@ -49,6 +49,18 @@ pub fn check(source: Source, original: ?std.Io.File.Stat) (std.Io.File.StatError
         return error.StaleSource;
 }
 
+/// About how many records follow the first `count`, which take `read` bytes, in the `left` bytes after
+/// them: as many as fit at the mean length so far and a sixteenth more, since lengths vary. While the
+/// count the document gives, `declared`, leaves some, it is at least half of `count`, since the first
+/// may be long, and no more than those left. That count alone says too little: a program that drops
+/// records may leave the old one.
+pub fn recordsToCome(count: usize, declared: ?usize, read: u64, left: u64) u64 {
+    const fitting = left / @max(1, read / count);
+    const guess = fitting + fitting / 16;
+    const total = declared orelse return guess;
+    return if (total > count) @min(@max(guess, count / 2), total - count) else guess;
+}
+
 /// Fills `output` from `offset`; a span past `total`, or a file that ends early, is TruncatedSource.
 pub fn readAt(source: Source, total: u64, output: []u8, offset: u64) (std.Io.File.ReadPositionalError || error{TruncatedSource})!void {
     if (offset > total or output.len > total - offset) return error.TruncatedSource;
@@ -56,4 +68,19 @@ pub fn readAt(source: Source, total: u64, output: []u8, offset: u64) (std.Io.Fil
         .bytes => |bytes| @memcpy(output, bytes[@intCast(offset)..][0..output.len]),
         .file => |file| if (try file.handle.readPositionalAll(file.io, output, offset) != output.len) return error.TruncatedSource,
     }
+}
+
+// --- Tests ---
+
+test "[unit] - [seekable input]: expects as many records as fit, and no more than the document says" {
+    // Ten records of 100 bytes, and 1,600 bytes after them: room for 16, and one more.
+    for ([_]?usize{ null, 40, 27, 26, 12, 11, 10, 9, 0 }, [_]u64{ 17, 17, 17, 16, 2, 1, 17, 17, 17 }) |declared, expected|
+        try std.testing.expectEqual(expected, recordsToCome(10, declared, 1000, 1600));
+    // A long first record: the bytes left would hold one like it, and the document says 30 or 3.
+    try std.testing.expectEqual(5, recordsToCome(10, 40, 1000, 100));
+    try std.testing.expectEqual(3, recordsToCome(10, 13, 1000, 100));
+    // Nothing left, records of no length, and the largest numbers.
+    try std.testing.expectEqual(0, recordsToCome(10, null, 1000, 0));
+    try std.testing.expectEqual(17, recordsToCome(10, null, 0, 16));
+    try std.testing.expectEqual(1, recordsToCome(1, 2, 1, std.math.maxInt(u48)));
 }
