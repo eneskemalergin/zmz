@@ -171,6 +171,8 @@ pub fn buildWithDiagnostic(
     self.binary = opened;
 
     var positioned: usize = 0;
+    // Where the first spectrum starts.
+    var first: u64 = 0;
     while (reader.nextRecord() catch |err| {
         if (reader.diagnostic()) |report| failure.* = Diagnostic.ofDocument(report, .build_index);
         return @as(Error!IndexedReader, err);
@@ -185,8 +187,16 @@ pub fn buildWithDiagnostic(
         if (needed > options.index_bytes) return try limit(failure, .index_bytes, options.index_bytes, needed);
         const row = try rowOf(spectrum, source_header.groups, failure);
         positioned += @intFromBool(row.flags.position);
-        try self.rows.append(allocator, row);
+        if (self.rows.len == 0) first = spectrum.node.start_offset;
+        if (self.rows.len == self.rows.capacity) {
+            const declared = if (source_header.spectrum_list) |list| list.declared_count else null;
+            const end = spectrum.node.end_offset;
+            const more = moreRows(self.rows.len, declared, end - first, seekable.size(document, stamp) -| end);
+            try self.rows.setCapacity(allocator, self.rows.len + @min(more, options.records - self.rows.len, options.index_bytes / ROW_BYTES - self.rows.len));
+        }
+        self.rows.appendAssumeCapacity(row);
     }
+    if (self.rows.len != self.rows.capacity) self.rows.shrinkAndFree(allocator, self.rows.len);
     self.metadata = try owned.Header.init(allocator, source_header.*, .{ .bytes = options.reader.limits.header_bytes });
     try self.sort(positioned);
     try seekable.check(document, stamp);
@@ -370,6 +380,15 @@ fn matches(self: *const IndexedReader, wanted: Position) []const u32 {
     return self.order[range[0]..range[1]];
 }
 
+// Rows to make room for when `held` are full and one more spectrum ends `taken` bytes after the first
+// began, with `left` bytes after it: SAMPLE at first, then for all that are to come. The spectra of
+// an image are much alike, so SAMPLE of them tell, and rows are copied whenever the list grows.
+fn moreRows(held: usize, declared: ?usize, taken: u64, left: u64) usize {
+    if (held == 0) return @max(1, @min(declared orelse SAMPLE, SAMPLE));
+    return @intCast(@max(held / 8, seekable.recordsToCome(held + 1, declared, taken, left)) + 1);
+}
+const SAMPLE = 64;
+
 // Lists the spectra that have a position in search order, and takes their extent.
 fn sort(self: *IndexedReader, positioned: usize) std.mem.Allocator.Error!void {
     self.order = try self.allocator.alloc(u32, positioned);
@@ -462,4 +481,16 @@ fn rowOf(spectrum: model.Record, groups: []const cv.Group, failure: *?Diagnostic
 fn limit(failure: *?Diagnostic, name: Diagnostic.Limit, maximum: usize, needed: ?usize) error{LimitExceeded}!noreturn {
     failure.* = Diagnostic.init(error.LimitExceeded, .build_index, .document, .{ .limit = .{ .name = name, .maximum = maximum, .needed = needed } });
     return error.LimitExceeded;
+}
+
+// --- Tests ---
+
+test "[unit] - [imzML index]: makes room for a few rows, then for all that are to come" {
+    try std.testing.expectEqual(SAMPLE, moreRows(0, null, 500, 1 << 30));
+    try std.testing.expectEqual(9, moreRows(0, 9, 500, 1 << 30));
+    try std.testing.expectEqual(1, moreRows(0, 0, 500, 1 << 30));
+    // 64 rows of 100 spectra as long as one another, of a longer list, and after one long spectrum.
+    try std.testing.expectEqual(36, moreRows(64, 100, 65 * 500, 35 * 500));
+    try std.testing.expectEqual(38, moreRows(64, 5000, 65 * 500, 35 * 500));
+    try std.testing.expectEqual(101, moreRows(800, null, 1 << 30, 100 * 500));
 }

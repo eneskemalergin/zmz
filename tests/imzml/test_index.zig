@@ -6,6 +6,7 @@ const imzml = zmz.imzml;
 const mzml = zmz.mzml;
 const support = @import("support.zig");
 const CallingAllocator = @import("../mzml/support.zig").CallingAllocator;
+const PeakAllocator = @import("../mzml/support.zig").PeakAllocator;
 
 const Array = support.Array;
 const Pair = support.Pair;
@@ -104,6 +105,41 @@ test "[integration] - [imzML index]: finds spectra by pixel and reads their arra
     try index.read(99, &decoded);
     try std.testing.expectEqual(@as(usize, 0), decoded.len());
     try std.testing.expectEqual(null, index.diagnostic());
+}
+
+test "[property] - [imzML index]: a wrong spectrum count changes what is reserved, never the index" {
+    const allocator = std.testing.allocator;
+    var pair = try Pair.init(allocator, .{});
+    defer pair.deinit();
+    const count = 90;
+    for (0..count) |i| try pair.spectrum(.{ .x = @intCast(i % 10 + 1), .y = @intCast(i / 10 + 1) }, &.{ .of(f32, &FIRST, support.INTENSITY), .of(f64, &MZ, support.MZ) });
+    try pair.finish();
+    const document = pair.document.items;
+    const list = std.mem.indexOf(u8, document, "<spectrumList ").?;
+    const start = std.mem.indexOfPos(u8, document, list, " count=").?;
+    const end = std.mem.indexOfScalarPos(u8, document, start + " count='".len, document[start + " count=".len]).? + 1;
+    var allocations: usize = 0;
+    var peak: usize = 0;
+    for ([_][]const u8{ document[start..end], " count='0'", " count='1'", " count='89'", " count='91'", " count='4000000000'", " count='18446744073709551615'", "" }) |declared| {
+        const bytes = try std.mem.concat(allocator, u8, &.{ document[0..start], declared, document[end..] });
+        defer allocator.free(bytes);
+        var tracker: PeakAllocator = .{ .child = allocator };
+        var index = try imzml.IndexedReader.build(tracker.allocator(), .{ .bytes = bytes }, .{ .bytes = pair.ibd.items }, .{});
+        defer index.deinit();
+        if (peak == 0) peak = tracker.peak;
+        try std.testing.expect(tracker.peak <= peak * 11 / 10);
+        try std.testing.expectEqual(@as(usize, count), index.len());
+        try std.testing.expectEqual(index.rows.len, index.rows.capacity);
+        // Room is made for the first rows and then for all; a wrong count has them copied once or
+        // twice more.
+        if (allocations == 0) allocations = tracker.allocations;
+        try std.testing.expect(tracker.allocations <= allocations + 2);
+        for (0..count) |i| {
+            const position: imzml.Position = .{ .x = @intCast(i % 10 + 1), .y = @intCast(i / 10 + 1) };
+            try std.testing.expectEqual(@as(?usize, i), index.find(position));
+            try std.testing.expectEqual(@as(?imzml.Position, position), index.position(i));
+        }
+    }
 }
 
 test "[edge] - [imzML index]: prefers the lowest plane and the first spectrum among those at one pixel" {
