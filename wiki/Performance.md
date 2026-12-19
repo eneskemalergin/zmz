@@ -16,6 +16,7 @@ flowchart LR
 
 - **One pass, one record.** The reader holds the current record and nothing else. Storage for a record is reused for the next, so after the first few records a read loop stops allocating. Up to 1 MiB of it is kept; an outlier record's larger storage is released after it, so one huge record does not raise the memory held for the rest of the file.
 - **No copies you did not ask for.** Records borrow from the reader's storage; that is the deal described in [Ownership and lifetimes](Ownership-and-lifetimes).
+- **Parameters are read in place.** Most elements of an mzML document are `cvParam`s. One written the usual way (double quotes, one space before each attribute, ASCII text without entities) goes from the read buffer straight into the record. Written any other way it goes through the XML events, which gives the same values and takes longer.
 - **Arrays decode as they stream.** Base64 text goes through a fixed 64 KiB window into zlib or Numpress and straight into the typed output. A 200 MB compressed array never exists in memory as a 200 MB string. Zstandard is the exception: its compressed bytes are kept until the array's text ends, then decoded straight into the values ([Binary arrays](Binary-arrays#zstandard)).
 - **Skipping is cheap.** A skipped array's text is scanned to find its end and nothing else: no Base64, no zlib, no storage.
 

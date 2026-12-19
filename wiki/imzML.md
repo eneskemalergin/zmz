@@ -214,7 +214,7 @@ What a reader can get past it counts on the second line. A pair whose UUIDs diff
 
 ## Speed
 
-On one core, the benchmark's generated image of 8,000 pixels with 400 values in each array reads forward with every array in 95 ms as a processed pair (48 MiB, document and binary file together) and in 93 ms as a continuous one (24 MiB); peak memory is 1.5 MiB for both. Building the index and reading every tenth pixel through it takes 71 ms. Read without its arrays (`next(null)`), the same pair takes about three fifths of the forward time: most of a read is the document, which holds about 1.5 kB of XML for each spectrum. `zig build bench` repeats the measurement ([Performance](Performance#measuring)).
+On one core, the benchmark's generated image of 8,000 pixels with 400 values in each array reads forward with every array in 56 ms, as a processed pair (48 MiB, document and binary file together) or as a continuous one (24 MiB); peak memory is about 1.5 MiB for both. Building the index and reading every tenth pixel through it takes 40 ms. Read without its arrays (`next(null)`), the same pair takes about half as long; that half is the document, which holds about 1.5 kB of XML for each spectrum. `zig build bench` repeats the measurement ([Performance](Performance#measuring)).
 
 ## Limits
 

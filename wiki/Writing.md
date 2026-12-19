@@ -47,7 +47,7 @@ try gz.finishWriter(); // ends the gzip file and flushes file_writer
 
 - `initFile` patches what it wrote earlier, which a compressed file does not allow, so it has no gzip form. An [imzML](imzML) pair's document is written that way too.
 - Index offsets and the SHA-1 checksum count the bytes of the document, not of the gzip file. They are right again once the file is decompressed.
-- `.fast`, `.even`, and `.dense` trade time for size, as for [arrays](Binary-arrays). Copying a 79 MB mzML file on one core takes 0.30 s plain, and 0.43, 0.68, or 0.80 s into a gzip file of 26.7, 25.2, or 25.0 MB. Its arrays are zlib already, so the gain is mostly in the metadata, and `.fast` has nearly all of it.
+- `.fast`, `.even`, and `.dense` trade time for size, as for [arrays](Binary-arrays). Copying a 79 MB mzML file on one core takes 0.28 s plain, and 0.36, 0.62, or 0.69 s into a gzip file of 26.7, 25.2, or 25.0 MB. Its arrays are zlib already, so the gain is mostly in the metadata, and `.fast` has nearly all of it.
 
 ## Building a document
 

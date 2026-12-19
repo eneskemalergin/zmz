@@ -138,7 +138,7 @@ The reader stops at the first of these, or at an allocation failure, and saves a
 
 ## Speed
 
-On one core, a 140 MB MGF file with 4.6 million peaks scans in 0.14 s, has every value read in 0.53 s, and copies byte for byte in 0.13 s of processor time, with peak memory under 2 MiB whatever the file size. Lines are found eight bytes at a time in the input's own buffer, numbers are converted in one pass with an exact fast path, and short decimals are written without the general float formatter.
+On one core, a 140 MB MGF file with 4.6 million peaks scans in 0.05 s, has every value read in 0.23 s, and copies byte for byte in 0.06 s, with peak memory under 2 MiB whatever the file size. Peak lines are found 64 bytes at a time in the input's own buffer. A number of up to 19 digits is converted in one pass, correctly rounded; a longer one, or one with a large exponent, goes to the standard library's parser and takes longer. A value from 1e-5 to below 1e16 is written without the general float formatter.
 
 ## Not supported yet
 

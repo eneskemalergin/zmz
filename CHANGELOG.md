@@ -23,6 +23,11 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
   - The mzML, MGF, and imzML `IndexedReader`s return `UnsupportedSource` for a gzip file, and `mgf.Reader` returns `UnsupportedEncoding` for one given without its decompressor, which it read as a header with no blocks.
   - `Writer.writeHeader` returns `InvalidOptions` for a writer made with `initFile` on a file that already holds bytes, as described under Fixed; so does the imzML writer's, for its document.
 - **Memory of a parsed vocabulary:** `cv.Vocabulary.parseObo` keeps only its finished tables, 4 to 5 times the file's size: 7 MB for a 1.9 MB `psi-ms.obo`, where it held 23 MB until `deinit`. Parsing itself peaks about 5% higher.
+- **Speed:** reading, copying, and writing take less time, with the same values, events, and written bytes. What is faster is the text of a file, not the decompression of its arrays, so the gain depends on the file. Time saved against 0.4.0, on one core, with the files in memory:
+  - mzML, over some 40 real files of 20 MB to 4 GB: 24% in the median to decode every array, from 1% where compressed arrays are nearly all of the file to 53% where its spectra are small; 53% to read metadata (18% to 60%); 45% to copy (17% to 50%); and 28% for `Events` (11% to 53%).
+  - mzML, on one file of 79 MB: 57% to rebuild an index, 25% to look records up, and 15% to 23% to re-encode every array.
+  - MGF, over five real files, more for longer peak lists: 35% to 65% to scan blocks, 47% to 65% to read every value, 34% to 62% to copy, and 22% to 58% to build an index and look blocks up. Writing a generated file takes 41% less.
+  - imzML, on a real pair and two generated ones: 36% to 44% to read forward, and 54% to build the index by pixel and read through it.
 
 ### Fixed
 
