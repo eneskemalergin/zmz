@@ -80,7 +80,8 @@ pub const IdIndex = struct {
 
     /// Adds an ID prepared at this state at the next position, or returns `DuplicateId` when this
     /// index already holds it and `LimitExceeded` when its table has no room for it within the
-    /// search bound. Capacity comes first, so a failure leaves the index unchanged.
+    /// search bound. Capacity comes first, so any failure but `LimitExceeded`, which ends the
+    /// index's use, leaves it unchanged.
     pub fn add(self: *IdIndex, allocator: std.mem.Allocator, id: []const u8, prepared: Prepared) AddError!void {
         const position = self.count();
         std.debug.assert(prepared.position == position and position < std.math.maxInt(u32));
@@ -122,6 +123,20 @@ pub const IdIndex = struct {
         // The scratch regions are `longest` bytes each, so a longer ID moves the decoder's.
         if (longest != self.longest) self.decoded = null;
         self.longest = longest;
+    }
+
+    /// Makes room to find `more` IDs, when the caller can tell about how many are coming, so they
+    /// are not moved again and again as the table grows. The failures are as in `add`.
+    pub fn expect(self: *IdIndex, allocator: std.mem.Allocator, more: usize) error{ OutOfMemory, LimitExceeded }!void {
+        try self.blocks.ensureTotalCapacityPrecise(allocator, (self.count() + more) / BLOCK + 1);
+        try self.table.reserve(allocator, more);
+    }
+
+    /// Gives back the room left for more IDs, once all are added. `LimitExceeded` is as in `add`.
+    pub fn trim(self: *IdIndex, allocator: std.mem.Allocator) error{LimitExceeded}!void {
+        self.encoded.shrinkAndFree(allocator, self.encoded.items.len);
+        self.blocks.shrinkAndFree(allocator, self.blocks.items.len);
+        try self.table.trim(allocator);
     }
 
     /// Returns the position of an ID, or null when this index does not hold it.
@@ -393,6 +408,8 @@ fn expectRoundTrip(ids: []const []const u8) !void {
         try std.testing.expectEqual(@as(?u32, @intCast(position)), index.find(id));
         try std.testing.expectError(error.DuplicateId, index.add(allocator, id, index.prepare(id)));
     }
+    try index.trim(allocator);
+    try std.testing.expectEqual(index.encoded.items.len, index.encoded.capacity);
     // In order, out of order, and backward, so the decoder is reused and restarted.
     for (ids, 0..) |id, position| try std.testing.expectEqualStrings(id, index.get(position));
     var position = ids.len;
@@ -402,6 +419,7 @@ fn expectRoundTrip(ids: []const []const u8) !void {
         try std.testing.expectEqualStrings(ids[position / 2], index.get(position / 2));
     }
     try std.testing.expectEqual(ids.len, index.count());
+    for (ids, 0..) |id, at| try std.testing.expectEqual(@as(?u32, @intCast(at)), index.find(id));
 }
 
 test "[edge] - [ID index]: gives back every ID exactly, whatever its digits" {
