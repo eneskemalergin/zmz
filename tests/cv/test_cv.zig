@@ -124,6 +124,26 @@ test "[regression] - [CV vocabulary]: parsing frees more than the parsed vocabul
     try std.testing.expect(counting.freed_bytes > counting.allocated_bytes - counting.freed_bytes);
 }
 
+// The bytes of every slice in tables whose fields are slices or structs of them.
+fn tableBytes(tables: anytype) usize {
+    var total: usize = 0;
+    inline for (@typeInfo(@TypeOf(tables)).@"struct".fields) |field| {
+        const value = @field(tables, field.name);
+        total += if (@typeInfo(field.type) == .pointer) std.mem.sliceAsBytes(value).len else tableBytes(value);
+    }
+    return total;
+}
+
+test "[property] - [CV vocabulary]: a parsed vocabulary is one block exactly as large as its tables" {
+    const graph = try cv.Vocabulary.parseObo(std.testing.allocator, GRAPH_OBO, GRAPH_IDENTITY);
+    defer graph.deinit();
+    const used = tableBytes(graph.core) + tableBytes(graph.parsed);
+    // Each table starts at a multiple of 4 bytes, and those the file has no entries for take none
+    // of the block: they share one constant start.
+    try std.testing.expect(graph.storage.len <= used + 3 * 64);
+    try std.testing.expect(used <= graph.storage.len + 4 * 64);
+}
+
 test "[unit] - [CV vocabulary]: a parsed vocabulary outlives the bytes it was read from" {
     const bytes = try std.testing.allocator.dupe(u8, GRAPH_OBO);
     const graph = cv.Vocabulary.parseObo(std.testing.allocator, bytes, GRAPH_IDENTITY);

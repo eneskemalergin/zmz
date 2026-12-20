@@ -564,14 +564,16 @@ fn historyTables(self: *const Vocabulary) ?*const History {
 
 /// A vocabulary `parseObo` built, with storage it owns until `deinit`.
 pub const Owned = struct {
-    arena: std.heap.ArenaAllocator,
+    allocator: std.mem.Allocator,
+    /// Holds the tables of `core` and `parsed`.
+    storage: obo.Storage,
     core: Core,
     parsed: Parsed,
     vocabulary: Vocabulary,
 
     pub fn deinit(self: *Owned) void {
-        const allocator = self.arena.child_allocator;
-        self.arena.deinit();
+        const allocator = self.allocator;
+        allocator.free(self.storage);
         allocator.destroy(self);
     }
 };
@@ -583,38 +585,15 @@ pub const ParseError = obo.Error;
 /// strings borrowed: they must outlive the result. A nonempty
 /// `source_version` must equal the file's `data-version`. A cycle in `is_a` is an error.
 ///
-/// Memory: the result holds 4 to 5 times the file's size. While it parses, the call takes about
-/// 13 times it, result included and `bytes` not (measured on PSI-MS files).
+/// Memory: the result holds about 1.7 times the file's size, in one block. While it parses, the
+/// call takes about 4 times it, result included and `bytes` not (measured on PSI-MS files).
 pub fn parseObo(allocator: std.mem.Allocator, bytes: []const u8, identity: Identity) ParseError!*Owned {
     const owned = try allocator.create(Owned);
     errdefer allocator.destroy(owned);
-    owned.arena = .init(allocator);
-    errdefer owned.arena.deinit();
-    {
-        // Parsing leaves its records and every outgrown list behind, several times the tables.
-        var scratch: std.heap.ArenaAllocator = .init(allocator);
-        defer scratch.deinit();
-        var core: Core = undefined;
-        var parsed: Parsed = undefined;
-        try obo.parse(scratch.allocator(), bytes, identity, &core, &parsed);
-        owned.core = try copyTables(Core, owned.arena.allocator(), core);
-        owned.parsed = try copyTables(Parsed, owned.arena.allocator(), parsed);
-    }
+    owned.allocator = allocator;
+    owned.storage = try obo.parse(allocator, bytes, identity, &owned.core, &owned.parsed);
     owned.vocabulary = .{ .identity = identity, .core = &owned.core, .tiers = .{ .parsed = &owned.parsed } };
     return owned;
-}
-
-// Copies tables whose every field is a slice of plain values or a struct of such.
-fn copyTables(comptime T: type, allocator: std.mem.Allocator, tables: T) std.mem.Allocator.Error!T {
-    var copy: T = undefined;
-    inline for (@typeInfo(T).@"struct".fields) |field| {
-        const value = @field(tables, field.name);
-        @field(copy, field.name) = switch (@typeInfo(field.type)) {
-            .pointer => |pointer| try allocator.dupe(pointer.child, value),
-            else => try copyTables(field.type, allocator, value),
-        };
-    }
-    return copy;
 }
 
 const Walk = struct {

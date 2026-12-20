@@ -212,6 +212,18 @@ pub const TextTable = struct {
         };
     }
 
+    // Makes room for `count` texts in an empty table, when the caller can tell about how many are
+    // coming.
+    pub fn expect(self: *TextTable, allocator: std.mem.Allocator, count: usize) error{OutOfMemory}!void {
+        std.debug.assert(self.table.count == 0);
+        self.table.expect(allocator, count) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // There are no keys to crowd the slots.
+            error.LimitExceeded => unreachable,
+        };
+        try self.texts.ensureTotalCapacityPrecise(allocator, count);
+    }
+
     // Adds a text unless it is there; `added` says which.
     pub fn add(self: *TextTable, allocator: std.mem.Allocator, text: []const u8) error{ OutOfMemory, LimitExceeded }!Added {
         try self.table.reserve(allocator);
