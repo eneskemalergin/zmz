@@ -638,7 +638,8 @@ fn unshuffleGathered(self: *DecodedArrays, output: *Output, decoder: *zstd.Decod
         return error.DecodedSizeMismatch;
     }
     self.gathered.clearRetainingCapacity();
-    try self.gathered.appendSlice(self.allocator, bytes);
+    try growCapped(&self.gathered, self.allocator, bytes.len, self.options.array_bytes);
+    self.gathered.appendSliceAssumeCapacity(bytes);
     switch (output.encoding.primitive.size()) {
         inline 4, 8 => |width| try arrays.unshuffle(width, bytes, self.gathered.items),
         else => unreachable,
