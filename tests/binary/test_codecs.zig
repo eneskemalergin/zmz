@@ -1060,6 +1060,79 @@ test "[integration] - [array encoder]: keeps every wire until reset for all pipe
     }
 }
 
+test "[property] - [array encoder]: arrays that keep getting longer do not each move the buffer kept between them" {
+    var values: [3000]f64 = undefined;
+    for (&values, 0..) |*value, i| value.* = @as(f64, @floatFromInt(i * 7919 % 1009)) / 8;
+    for (std.enums.values(arrays.Pipeline)) |pipeline| {
+        var tracker: @import("../mzml/support.zig").PeakAllocator = .{ .child = std.testing.allocator };
+        var encoder = arrays.Encoder.init(tracker.allocator(), .fast);
+        defer encoder.deinit();
+        // A small array takes the compressor, the list of outputs, and one buffer.
+        _ = try encoder.encode(f64, values[0..100], .{ .pipeline = pipeline, .fixed_point = if (pipeline.isNumpress() and pipeline.transform() != .pic) 1000 else null });
+        try std.testing.expect(tracker.allocations <= 3);
+        var length: usize = 1;
+        while (length <= values.len) : (length += 5) {
+            encoder.reset();
+            const fixed_point: ?f64 = switch (pipeline) {
+                .linear, .linear_zlib, .linear_zstd => 1000,
+                .slof, .slof_zlib, .slof_zstd => 3000,
+                else => null,
+            };
+            _ = try encoder.encode(f64, values[0..length], .{ .pipeline = pipeline, .fixed_point = fixed_point });
+        }
+        try std.testing.expect(tracker.allocations <= 20);
+    }
+}
+
+test "[property] - [array encoder]: a compressed wire holds its own size, not the most it could have been" {
+    const count = 200_000;
+    const values = try std.testing.allocator.alloc(f64, count);
+    defer std.testing.allocator.free(values);
+    for (values, 0..) |*value, i| value.* = @floatFromInt(i / 5000);
+    inline for (.{ arrays.Pipeline.zlib, arrays.Pipeline.zstd, arrays.Pipeline.shuffle_zstd }) |pipeline| {
+        var held: struct { child: std.mem.Allocator, largest: usize = 0 } = .{ .child = std.testing.allocator };
+        const Largest = @TypeOf(held);
+        const allocator: std.mem.Allocator = .{ .ptr = &held, .vtable = &.{
+            .alloc = struct {
+                fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+                    const self: *Largest = @ptrCast(@alignCast(context));
+                    self.largest = @max(self.largest, len);
+                    return self.child.rawAlloc(len, alignment, ret_addr);
+                }
+            }.alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = struct {
+                fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+                    const self: *Largest = @ptrCast(@alignCast(context));
+                    self.child.rawFree(memory, alignment, ret_addr);
+                }
+            }.free,
+        } };
+        var encoder = arrays.Encoder.init(allocator, .fast);
+        defer encoder.deinit();
+        _ = try encoder.compressorFor(pipeline);
+        held.largest = 0;
+        const wire = try encoder.encode(f64, values, .{ .pipeline = pipeline });
+        try std.testing.expect(wire.len < values.len);
+        // At most a small first buffer, or half as much again as the wire: the array takes 1.6 MB.
+        try std.testing.expect(held.largest < 2 * wire.len + 32 * 1024);
+        const decoded = try std.testing.allocator.alloc(f64, count);
+        defer std.testing.allocator.free(decoded);
+        const scratch = try std.testing.allocator.alloc(u8, count * @sizeOf(f64));
+        defer std.testing.allocator.free(scratch);
+        try arrays.decodeWire(f64, decoded, wire, pipeline, scratch);
+        try std.testing.expectEqualSlices(f64, values, decoded);
+        // A slot used again gives the same bytes, whatever the last wire in it was.
+        const first = try std.testing.allocator.dupe(u8, wire);
+        defer std.testing.allocator.free(first);
+        encoder.reset();
+        _ = try encoder.encode(f64, values[0..10], .{ .pipeline = pipeline });
+        encoder.reset();
+        try std.testing.expectEqualSlices(u8, first, try encoder.encode(f64, values, .{ .pipeline = pipeline }));
+    }
+}
+
 test "[property] - [array encoder]: streamed zlib matches encoding whole then compressing" {
     var encoder = arrays.Encoder.init(std.testing.allocator, .even);
     defer encoder.deinit();

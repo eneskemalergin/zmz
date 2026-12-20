@@ -121,11 +121,14 @@ pub const OptionsError = error{ TypeMismatch, MissingFixedPoint, UnexpectedFixed
 pub const EncodeError = base64.EncodeError || zlib.Compressor.Error || zstd.Compressor.Error || numpress.EncodeError || OptionsError;
 pub const WriteError = OptionsError || numpress.WriteError || std.mem.Allocator.Error || error{InvalidState};
 
+// What an encoder's output buffer starts with, when its array can need as much.
+const FIRST_BYTES = 16 * 1024;
+
 /// Encodes arrays with storage it owns: the zlib and Zstandard compressors (each allocated on its
 /// first use; the Zstandard one takes about 4.8 MiB) and one output buffer per array encoded since
-/// the last reset. With compression, primitive, shuffled, or Numpress bytes go straight into the
-/// compressor, so no buffer holds them whole. Do not copy an initialized encoder: a copy and the
-/// original would free the same storage on deinit.
+/// the last reset, which grows with its wire. With compression, primitive, shuffled, or Numpress
+/// bytes go straight into the compressor, so no buffer holds them whole. Do not copy an initialized
+/// encoder: a copy and the original would free the same storage on deinit.
 pub const Encoder = struct {
     allocator: std.mem.Allocator,
     preset: zlib.Preset,
@@ -163,14 +166,20 @@ pub const Encoder = struct {
         // Bad options fail before the compressor or an output slot is allocated.
         try checkOptions(T, values.len, options, true);
         const bound = try wireBound(T, values.len, options.pipeline);
-        const transformed = options.pipeline.isNumpress();
-        const state = try self.compressorFor(options.pipeline) orelse {
-            if (!transformed) return encodeWire(T, values, options, .{ .wire = &.{}, .transformed = &.{} }, null);
-            const output = try self.nextOutput(bound);
-            return encodeWire(T, values, options, .{ .wire = &.{}, .transformed = output }, null);
+        const compressed = options.pipeline.compression() != .none;
+        if (!compressed and !options.pipeline.isNumpress()) return encodeWire(T, values, options, .{ .wire = &.{}, .transformed = &.{} }, null);
+        const output = try self.nextOutput();
+        output.clearRetainingCapacity();
+        // A compressed output grows with what the compressor writes, mostly far less than its bound.
+        try output.ensureTotalCapacity(self.allocator, if (compressed) @min(compressBound(options.pipeline, bound), FIRST_BYTES) else bound);
+        if (!compressed) return encodeWire(T, values, options, .{ .wire = &.{}, .transformed = output.allocatedSlice()[0..bound] }, null);
+        var writer: std.Io.Writer.Allocating = .fromArrayList(self.allocator, output);
+        defer output.* = writer.toArrayList();
+        Source.of(T, values, options, self).writeTo(&writer.writer) catch |err| return switch (err) {
+            error.WriteFailed => error.OutOfMemory,
+            else => |other| other,
         };
-        const output = try self.nextOutput(compressBound(options.pipeline, bound));
-        return encodeWire(T, values, options, .{ .wire = output, .transformed = &.{} }, state);
+        return writer.written();
     }
 
     pub fn encodeSource(self: *Encoder, source: Source) (EncodeError || std.mem.Allocator.Error)![]const u8 {
@@ -207,12 +216,11 @@ pub const Encoder = struct {
         return overlaps(self.outputs.items[self.used].allocatedSlice(), bytes);
     }
 
-    fn nextOutput(self: *Encoder, size: usize) std.mem.Allocator.Error![]u8 {
+    // The slot for one more wire; a wire in it from before the last reset is gone.
+    fn nextOutput(self: *Encoder) std.mem.Allocator.Error!*std.ArrayList(u8) {
         if (self.used == self.outputs.items.len) try self.outputs.append(self.allocator, .empty);
-        const output = &self.outputs.items[self.used];
-        try output.resize(self.allocator, size);
-        self.used += 1;
-        return output.items;
+        defer self.used += 1;
+        return &self.outputs.items[self.used];
     }
 };
 
