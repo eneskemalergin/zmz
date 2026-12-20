@@ -42,11 +42,11 @@ zmz reads and writes mass-spectrometry data in Zig, starting with mzML. It strea
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/capabilities-dark.svg">
-    <img src="assets/capabilities-light.svg" alt="What zmz reads and writes: mzML 1.1, mzML 1.0, MGF, and imzML read, written, and indexed; mzPeak, SDRF, and ProForma planned; every PSI-MS array encoding of zlib, Zstandard, byte shuffle, and MS-Numpress decoded and encoded" width="100%">
+    <img src="assets/capabilities-light.svg" alt="What zmz reads and writes: mzML 1.0 and 1.1, MGF, and imzML read, written, and indexed; mzPeak, SDRF, and ProForma planned; every PSI-MS array encoding of zlib, Zstandard, byte shuffle, and MS-Numpress decoded and encoded; gzip files read and written" width="100%">
   </picture>
 </p>
 
-The wiki covers each part: [reading](https://github.com/eneskemalergin/zmz/wiki/Reading), [writing](https://github.com/eneskemalergin/zmz/wiki/Writing), [indexed access](https://github.com/eneskemalergin/zmz/wiki/Indexed-access), [binary arrays](https://github.com/eneskemalergin/zmz/wiki/Binary-arrays), [metadata](https://github.com/eneskemalergin/zmz/wiki/Metadata-and-parameters), [MGF](https://github.com/eneskemalergin/zmz/wiki/MGF), and [imzML](https://github.com/eneskemalergin/zmz/wiki/imzML).
+New here? [Getting started](https://github.com/eneskemalergin/zmz/wiki/Getting-started) goes from an empty folder to a program that reads a file, and [mzML in brief](https://github.com/eneskemalergin/zmz/wiki/mzML-in-brief) says what is in one.
 
 ## Install
 
@@ -93,7 +93,14 @@ pub fn main(init: std.process.Init) !void {
 
 ## Documentation
 
-[The wiki](https://github.com/eneskemalergin/zmz/wiki) explains each part in depth: getting started, reading, writing, indexed access, binary arrays, MGF, imzML, vocabulary, errors and diagnostics, limits and safety, performance, benchmarks, and development.
+[The wiki](https://github.com/eneskemalergin/zmz/wiki) has it all, with every example compiled against the library:
+
+- **Start:** [getting started](https://github.com/eneskemalergin/zmz/wiki/Getting-started), [mzML in brief](https://github.com/eneskemalergin/zmz/wiki/mzML-in-brief), and the whole library on one [cheat sheet](https://github.com/eneskemalergin/zmz/wiki/Cheat-sheet).
+- **Read:** [the forward reader](https://github.com/eneskemalergin/zmz/wiki/Reading), [what lives how long](https://github.com/eneskemalergin/zmz/wiki/Ownership-and-lifetimes), [metadata](https://github.com/eneskemalergin/zmz/wiki/Metadata-and-parameters), [binary arrays](https://github.com/eneskemalergin/zmz/wiki/Binary-arrays), [indexed access](https://github.com/eneskemalergin/zmz/wiki/Indexed-access), and [gzipped files](https://github.com/eneskemalergin/zmz/wiki/Gzipped-files).
+- **Write:** [new files](https://github.com/eneskemalergin/zmz/wiki/Writing) and [changed copies](https://github.com/eneskemalergin/zmz/wiki/Rewriting-files) of existing ones.
+- **Other formats:** [MGF](https://github.com/eneskemalergin/zmz/wiki/MGF) and [imzML](https://github.com/eneskemalergin/zmz/wiki/imzML).
+- **Solve a problem:** [recipes](https://github.com/eneskemalergin/zmz/wiki/Recipes), [troubleshooting](https://github.com/eneskemalergin/zmz/wiki/Troubleshooting), and what to give an [AI assistant](https://github.com/eneskemalergin/zmz/wiki/AI-assistants) that writes zmz code.
+- **Look it up:** the [API reference](https://github.com/eneskemalergin/zmz/wiki/API-reference) and the [error index](https://github.com/eneskemalergin/zmz/wiki/Error-index).
 
 In this repository:
 
