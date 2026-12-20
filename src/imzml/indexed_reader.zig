@@ -385,7 +385,7 @@ fn matches(self: *const IndexedReader, wanted: Position) []const u32 {
 // an image are much alike, so SAMPLE of them tell, and rows are copied whenever the list grows.
 fn moreRows(held: usize, declared: ?usize, taken: u64, left: u64) usize {
     if (held == 0) return @max(1, @min(declared orelse SAMPLE, SAMPLE));
-    return @intCast(@max(held / 8, seekable.recordsToCome(held + 1, declared, taken, left)) + 1);
+    return @max(held / 8, seekable.recordsToCome(held + 1, declared, taken, left)) + 1;
 }
 const SAMPLE = 64;
 

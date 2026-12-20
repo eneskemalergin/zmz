@@ -1,5 +1,6 @@
-//! Exposes the package's format modules and the modules they share. Targets are little-endian:
-//! array bytes are used in place, with no byte swapping.
+//! Exposes the package's format modules and the modules they share. Targets are little-endian and
+//! 64-bit: array bytes are used in place, with no byte swapping, and any size or offset a file gives
+//! fits a `usize`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -23,6 +24,7 @@ pub const version: std.SemanticVersion = std.SemanticVersion.parse(@import("pack
 
 comptime {
     if (builtin.cpu.arch.endian() != .little) @compileError("zmz supports little-endian targets only");
+    if (@bitSizeOf(usize) != 64) @compileError("zmz supports 64-bit targets only");
 }
 
 test {

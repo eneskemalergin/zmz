@@ -24,6 +24,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
   - `Writer.writeHeader` returns `InvalidOptions` for a writer made with `initFile` on a file that already holds bytes, as described under Fixed; so does the imzML writer's, for its document.
   - `cv.Vocabulary.Owned` has `storage`, the block of its tables, in place of `arena`.
   - An mzML or MGF index over a source of 2^48 bytes (281 TB) or more is `LimitExceeded`.
+  - zmz builds for 64-bit targets only, and a build for another stops with a message that says so. Version 0.4.0 could build a program that uses only MGF for a 32-bit target, where no version was ever tested.
 - **Memory** (`IndexedReader`, `cv.Vocabulary.parseObo`, `arrays.Encoder`): the indexes of mzML, MGF, and imzML and parsed vocabularies take less memory, both while they are built and afterwards, and so does writing compressed arrays to a stream. Reading records one after another takes as much as before.
 - **Speed:** reading, copying, and writing take less time, with the same values, events, and written bytes. What is faster is the text of a file, not the decompression of its arrays, so the gain depends on the file. Time saved against 0.4.0, on one core, with the files in memory:
   - mzML, over some 40 real files of 20 MB to 4 GB: 24% in the median to decode every array, from 1% where compressed arrays are nearly all of the file to 53% where its spectra are small; 53% to read metadata (18% to 60%); 45% to copy (17% to 50%); and 28% for `Events` (11% to 53%).

@@ -129,7 +129,7 @@ pub const IdIndex = struct {
     /// least an eighth of those it has, since each growth moves them all, and at most three times as
     /// many, since a guess that is too high is held for nothing.
     pub fn roomFor(held: usize, coming: u64) usize {
-        return @intCast(std.math.clamp(coming, held / 8, held * 3) + 8);
+        return std.math.clamp(coming, held / 8, held * 3) + 8;
     }
 
     /// Makes room to find `more` IDs, when the caller can tell about how many are coming, so they
@@ -162,7 +162,7 @@ pub const IdIndex = struct {
         if (self.decoded != null and self.decoded.? <= position and self.decoded.? / BLOCK == position / BLOCK) {
             steps = position - self.decoded.?;
         } else {
-            self.decoder = .{ .offset = @intCast(self.blocks.items[position / BLOCK]) };
+            self.decoder = .{ .offset = self.blocks.items[position / BLOCK] };
         }
         for (0..steps) |_| self.decoder.step(self.encoded.items, template);
         self.decoded = position;
@@ -201,7 +201,7 @@ const Decoder = struct {
         const tag = encoded[self.offset];
         self.offset += 1;
         if (tag == WHOLE) {
-            const len: usize = @intCast(readVarint(encoded, &self.offset));
+            const len = readVarint(encoded, &self.offset);
             @memcpy(template[0..len], encoded[self.offset..][0..len]);
             self.offset += len;
             self.template_len = len;

@@ -1987,7 +1987,7 @@ const Source = struct {
     }
 
     fn addPosition(self: *Source, amount: usize) AdvanceError!void {
-        self.position = std.math.add(u64, self.position, @intCast(amount)) catch return error.LimitExceeded;
+        self.position = std.math.add(u64, self.position, amount) catch return error.LimitExceeded;
     }
 
     fn readByte(self: *Source) ParserError!u8 {
@@ -2569,7 +2569,7 @@ pub const Writer = struct {
             const direct_length = @min(wire.len - offset, available.len / 4 * 3);
             if (direct_length != 0) {
                 const required = base64.encodedSize(direct_length) catch return self.fail(error.LimitExceeded);
-                const next = std.math.add(u64, self.logical_offset, @intCast(required)) catch return self.fail(error.LimitExceeded);
+                const next = std.math.add(u64, self.logical_offset, required) catch return self.fail(error.LimitExceeded);
                 const value = base64.encode(available, wire[offset..][0..direct_length]) catch return self.fail(error.LimitExceeded);
                 self.sink.advance(value.len);
                 self.logical_offset = next;
@@ -2643,7 +2643,7 @@ pub const Writer = struct {
     }
 
     fn writeBytes(self: *Writer, bytes: []const u8) WriterError!void {
-        const next = std.math.add(u64, self.logical_offset, @intCast(bytes.len)) catch return self.fail(error.LimitExceeded);
+        const next = std.math.add(u64, self.logical_offset, bytes.len) catch return self.fail(error.LimitExceeded);
         self.sink.writeAll(bytes) catch return self.fail(error.WriteFailed);
         self.logical_offset = next;
     }

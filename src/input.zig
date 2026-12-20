@@ -65,7 +65,7 @@ pub fn recordsToCome(count: usize, declared: ?usize, read: u64, left: u64) u64 {
 pub fn readAt(source: Source, total: u64, output: []u8, offset: u64) (std.Io.File.ReadPositionalError || error{TruncatedSource})!void {
     if (offset > total or output.len > total - offset) return error.TruncatedSource;
     switch (source) {
-        .bytes => |bytes| @memcpy(output, bytes[@intCast(offset)..][0..output.len]),
+        .bytes => |bytes| @memcpy(output, bytes[offset..][0..output.len]),
         .file => |file| if (try file.handle.readPositionalAll(file.io, output, offset) != output.len) return error.TruncatedSource,
     }
 }

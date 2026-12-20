@@ -41,7 +41,7 @@ Text comes back as UTF-8 whatever the source used, offsets keep counting the fil
 ## Zig and machines
 
 - **Zig 0.16.0.** Each version of zmz names the one Zig version it builds with.
-- **64-bit and little-endian.** The arrays of mzML are little-endian by definition, and zmz reads them in place. A big-endian target is a compile error, not a file of wrong numbers.
+- **64-bit and little-endian.** The arrays of mzML are little-endian by definition, and zmz reads them in place, with sizes and offsets of 64 bits. Any other target is a compile error that says so, not a program with wrong numbers.
 - **Tested on** x86_64 and aarch64 Linux in Debug and ReleaseFast, on aarch64 macOS in Debug, and on x86_64 Linux without [CPU-specific code](Performance#cpu-specific-code).
 - **No C library.** zlib and Zstandard come from [zipir](https://github.com/eneskemalergin/zipir), a Zig package that is fetched by its hash.
 

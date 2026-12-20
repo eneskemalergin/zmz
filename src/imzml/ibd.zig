@@ -135,7 +135,7 @@ pub fn verify(self: *Ibd, allocator: std.mem.Allocator, kind: ChecksumKind, text
     };
     var offset: u64 = 0;
     while (offset < self.size) {
-        const piece = buffer[0..@intCast(@min(buffer.len, self.size - offset))];
+        const piece = buffer[0..@min(buffer.len, self.size - offset)];
         try seekable.readAt(self.source, self.size, piece, offset);
         hasher.update(piece);
         offset += piece.len;
@@ -208,7 +208,7 @@ fn readInto(self: *Ibd, place: External, output: *DecodedArrays, source_position
         return;
     }
     const stored = try place.byteLength();
-    const count = std.math.cast(usize, place.count) orelse return error.LengthOverflow;
+    const count: usize = place.count;
     const narrow = std.math.mul(usize, count, place.storage.size()) catch return error.LengthOverflow;
     if (place.offset < HEADER_BYTES or place.offset > self.size or stored > self.size - place.offset) {
         self.failure = Diagnostic.init(
@@ -225,7 +225,7 @@ fn readInto(self: *Ibd, place: External, output: *DecodedArrays, source_position
     const target = bytes[bytes.len - narrow ..];
     if (place.compression == .zlib) {
         defer output.releaseScratch();
-        const packed_bytes = try output.payloadScratch(std.math.cast(usize, stored) orelse return error.LengthOverflow);
+        const packed_bytes = try output.payloadScratch(stored);
         try seekable.readAt(self.source, self.size, packed_bytes, place.offset);
         const inflated = zlib.decompress(target, packed_bytes) catch |err| {
             if (err != error.OutputTooSmall) return @as(ReadError!void, err);

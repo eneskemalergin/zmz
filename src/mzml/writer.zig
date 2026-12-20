@@ -594,7 +594,7 @@ fn planSource(self: *Writer, source: arrays.Source, payloads: anytype) Error!Pla
         return .{
             .source = .{
                 .payload = source,
-                .text_length = try self.textLength(std.math.cast(usize, counter.fullCount()) orelse return error.LimitExceeded),
+                .text_length = try self.textLength(counter.fullCount()),
             },
         };
     }
@@ -671,7 +671,7 @@ fn writeStream(self: *Writer, stream: ValueStream) Error!void {
     out.writer.flush() catch return out.failure orelse error.WriteFailed;
     try self.engine.binaryEnd();
     const end = self.engine.byteOffset() orelse return error.LimitExceeded;
-    self.source_text_length = std.math.cast(usize, end - start) orelse return error.LimitExceeded;
+    self.source_text_length = end - start;
     if (self.source_text_length > self.limits.text_bytes)
         return try self.limitError(.array, .text_bytes, self.limits.text_bytes, self.source_text_length);
 }
@@ -695,7 +695,7 @@ fn writeSource(self: *Writer, source: arrays.Source) Error!void {
         try self.engine.binaryEnd();
     }
     const end = self.engine.byteOffset() orelse return error.LimitExceeded;
-    self.source_text_length = std.math.cast(usize, end - start) orelse return error.LimitExceeded;
+    self.source_text_length = end - start;
     if (self.source_text_length > self.limits.text_bytes)
         return try self.limitError(.array, .text_bytes, self.limits.text_bytes, self.source_text_length);
 }
@@ -775,7 +775,7 @@ fn patchBytes(self: *Writer, offset: u64, digits: []const u8) Error!void {
     if (file.logicalPos() != end) return error.InvalidState;
     const buffered_start = end - sink.end;
     if (offset >= buffered_start) {
-        @memcpy(sink.buffer[@intCast(offset - buffered_start)..][0..digits.len], digits);
+        @memcpy(sink.buffer[offset - buffered_start ..][0..digits.len], digits);
         return;
     }
     sink.flush() catch |err| return try self.ioFailure(err);
@@ -1167,8 +1167,7 @@ fn writeIndex(self: *Writer, state: *Index) Error!void {
         const buffer = state.hashed.writer.buffer;
         var position: u64 = 0;
         while (position < end) {
-            const capacity: usize = @intCast(@min(buffer.len, end - position));
-            const length = sink.file.readPositional(sink.io, &.{buffer[0..capacity]}, position) catch |err| return try self.ioFailure(err);
+            const length = sink.file.readPositional(sink.io, &.{buffer[0..@min(buffer.len, end - position)]}, position) catch |err| return try self.ioFailure(err);
             if (length == 0) return try self.ioFailure(error.TruncatedSource);
             hasher.update(buffer[0..length]);
             position += length;
