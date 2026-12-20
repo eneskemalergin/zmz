@@ -22,7 +22,9 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
   - New enum members, which a `switch` over every member must handle: `id_search` and `decompressed_bytes` in both `Diagnostic.Limit`s, and in mzML also `group_params`, and the stage `input`.
   - The mzML, MGF, and imzML `IndexedReader`s return `UnsupportedSource` for a gzip file, and `mgf.Reader` returns `UnsupportedEncoding` for one given without its decompressor, which it read as a header with no blocks.
   - `Writer.writeHeader` returns `InvalidOptions` for a writer made with `initFile` on a file that already holds bytes, as described under Fixed; so does the imzML writer's, for its document.
-- **Memory of a parsed vocabulary:** `cv.Vocabulary.parseObo` keeps only its finished tables, 4 to 5 times the file's size: 7 MB for a 1.9 MB `psi-ms.obo`, where it held 23 MB until `deinit`. Parsing itself peaks about 5% higher.
+  - `cv.Vocabulary.Owned` has `storage`, the block of its tables, in place of `arena`.
+  - An mzML or MGF index over a source of 2^48 bytes (281 TB) or more is `LimitExceeded`.
+- **Memory** (`IndexedReader`, `cv.Vocabulary.parseObo`, `arrays.Encoder`): the indexes of mzML, MGF, and imzML and parsed vocabularies take less memory, both while they are built and afterwards, and so does writing compressed arrays to a stream. Reading records one after another takes as much as before.
 - **Speed:** reading, copying, and writing take less time, with the same values, events, and written bytes. What is faster is the text of a file, not the decompression of its arrays, so the gain depends on the file. Time saved against 0.4.0, on one core, with the files in memory:
   - mzML, over some 40 real files of 20 MB to 4 GB: 24% in the median to decode every array, from 1% where compressed arrays are nearly all of the file to 53% where its spectra are small; 53% to read metadata (18% to 60%); 45% to copy (17% to 50%); and 28% for `Events` (11% to 53%).
   - mzML, on one file of 79 MB: 57% to rebuild an index, 25% to look records up, and 15% to 23% to re-encode every array.

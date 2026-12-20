@@ -94,7 +94,7 @@ The SHA-1 `fileChecksum` is read but not verified, because verifying it means re
 
 ## Memory
 
-IDs that are fixed text around an integer, like `controllerType=0 controllerNumber=1 scan=48213`, are stored as a shared pattern plus the number: about 40 bytes a record. Other IDs cost about their length more. With such IDs, a rebuilt index of four million spectra fits in about 160 MB. `options.records` (4,000,000 by default) and `options.index_bytes` (256 MiB) cap both; when opening an embedded index, `index_bytes` also covers the index's XML text, about 80 bytes a record with such IDs, so a file with more than about three million records needs a larger `index_bytes` to open.
+IDs that are fixed text around an integer, like `controllerType=0 controllerNumber=1 scan=48213`, are stored as a shared pattern plus the number: about 30 bytes a record. Other IDs cost about their length more. With such IDs, an index of four million spectra holds about 120 MB, and building it takes up to 135 MB. Once built, an index holds no read buffer: a lookup takes one of its record's size, up to 64 KiB, and keeps it for the next. `options.records` (4,000,000 by default) and `options.index_bytes` (256 MiB) cap both; when opening an embedded index, `index_bytes` also covers the index's XML text, about 80 bytes a record with such IDs, so a file with more than about three million records needs a larger `index_bytes` to open.
 
 The header is copied once at opening and lives until `deinit` (`index.header()`). With `.open_embedded`, its observed list counts stay zero, since no records were read; `entryCount()` has the numbers.
 

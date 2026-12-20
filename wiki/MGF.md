@@ -116,7 +116,7 @@ var block = (try index.byTitle(gpa, "run7.1034.1034.2")).?;
 defer block.deinit();
 ```
 
-`build` reads the file once and keeps each block's position and title. `at(position)` and `byTitle(title)` return a block that owns its bytes. A title that occurs more than once is `error.AmbiguousId` by title and still reachable by position. A file that changes after the index was built is `error.StaleSource`; each lookup checks before it reads and again after.
+`build` reads the file once and keeps each block's position and title. `at(position)` and `byTitle(title)` return a block that owns its bytes. The index holds about 40 bytes a block for titles that are fixed text around integers, and about the title's length more for others. A title that occurs more than once is `error.AmbiguousId` by title and still reachable by position. A file that changes after the index was built is `error.StaleSource`; each lookup checks before it reads and again after.
 
 ## Limits and errors
 
