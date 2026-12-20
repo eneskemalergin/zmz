@@ -1,150 +1,188 @@
 # Binary arrays
 
-The numbers in an mzML file, the m/z and intensity values that are the whole point of the file, are stored as Base64 text inside `<binary>` elements, after up to two transformations that make them smaller: one that rearranges or approximates the values, and one general-purpose compressor. zmz undoes them while it reads, applies them while it writes, and lets you call each codec directly.
+One real MS1 spectrum holds 19,914 m/z values. In its mzML file they are 212,416 characters of text, and in another encoding of the same standard they would be 15,628, nearly as exact. What lies between is a short pipeline that every array goes through, and that zmz undoes while it reads and applies while it writes.
 
 ## The pipeline
 
-Every array goes through the same steps, some of them optional:
-
 ```mermaid
 flowchart LR
-    values["typed values<br/>f32, f64, i32, i64"] --> np["MS-Numpress"]
-    values --> sh["byte shuffle"]
-    values -.->|no transform| z
-    np --> z["zlib or Zstandard"]
-    sh --> zs["Zstandard"]
-    np -.->|no compression| b64
-    values -.->|neither| b64
-    z --> b64[Base64]
-    zs --> b64
-    b64 --> text["text of the binary element"]
+    v["the values<br/>f32, f64, i32, i64"] == as they are ==> c["zlib or Zstandard"]
+    v -- "MS-Numpress:<br/>fewer digits" --> c
+    v -- "byte shuffle:<br/>reordered bytes" --> z[Zstandard]
+    c ==> b[Base64] ==> t([text in the<br/>binary element])
+    z --> b
+    v -. no compression .-> b
+    linkStyle default stroke:#8b949e
 ```
 
-Decoding runs it backwards. Two `cvParam`s on the array say which steps were used: one data type and one compression term.
+<p align="center"><sub><b>Figure 1.</b> From numbers to text; reading goes the other way. The thick line is the most common route. MS-Numpress may also go straight to Base64, without a compressor.</sub></p>
 
-Data types:
+Two parameters on the array name the route, one for the type and one for everything else. They are `encoding.primitive` and `encoding.pipeline` of a decoded array:
 
-| Accession | Name | zmz type |
-|---|---|---|
-| `MS:1000521` | 32-bit float | `f32` |
-| `MS:1000523` | 64-bit float | `f64` |
-| `MS:1000519` | 32-bit integer | `i32` |
-| `MS:1000522` | 64-bit integer | `i64` |
+| Accession    | Name           | zmz        | Zig type |
+| ------------ | -------------- | ---------- | -------- |
+| `MS:1000521` | 32-bit float   | `.float32` | `f32`    |
+| `MS:1000523` | 64-bit float   | `.float64` | `f64`    |
+| `MS:1000519` | 32-bit integer | `.int32`   | `i32`    |
+| `MS:1000522` | 64-bit integer | `.int64`   | `i64`    |
 
-Compression:
+| Accession    | Pipeline        | Transform       | Compression | Exact         |
+| ------------ | --------------- | --------------- | ----------- | ------------- |
+| `MS:1000576` | `.none`         |                 |             | yes           |
+| `MS:1000574` | `.zlib`         |                 | zlib        | yes           |
+| `MS:1003780` | `.zstd`         |                 | Zstandard   | yes           |
+| `MS:1003781` | `.shuffle_zstd` | byte shuffle    | Zstandard   | yes           |
+| `MS:1002312` | `.linear`       | Numpress Linear |             | no            |
+| `MS:1002313` | `.pic`          | Numpress PIC    |             | integers only |
+| `MS:1002314` | `.slof`         | Numpress SLOF   |             | no            |
+| `MS:1002746` | `.linear_zlib`  | Numpress Linear | zlib        | no            |
+| `MS:1002747` | `.pic_zlib`     | Numpress PIC    | zlib        | integers only |
+| `MS:1002748` | `.slof_zlib`    | Numpress SLOF   | zlib        | no            |
+| `MS:1003783` | `.linear_zstd`  | Numpress Linear | Zstandard   | no            |
+| `MS:1003784` | `.pic_zstd`     | Numpress PIC    | Zstandard   | integers only |
+| `MS:1003785` | `.slof_zstd`    | Numpress SLOF   | Zstandard   | no            |
 
-| Accession | Pipeline | Lossy |
-|---|---|---|
-| `MS:1000576` | `.none` | no |
-| `MS:1000574` | `.zlib` | no |
-| `MS:1002312` | `.linear` | yes |
-| `MS:1002313` | `.pic` | integers kept |
-| `MS:1002314` | `.slof` | yes |
-| `MS:1002746` | `.linear_zlib` | yes |
-| `MS:1002747` | `.pic_zlib` | integers kept |
-| `MS:1002748` | `.slof_zlib` | yes |
-| `MS:1003780` | `.zstd` | no |
-| `MS:1003781` | `.shuffle_zstd` | no |
-| `MS:1003783` | `.linear_zstd` | yes |
-| `MS:1003784` | `.pic_zstd` | integers kept |
-| `MS:1003785` | `.slof_zstd` | yes |
-
-- PIC keeps integer input exactly and rounds any other value to the nearest integer, so it is lossy only for non-integers.
-
-- Primitive bytes are little-endian, and float bits are kept exactly: a `NaN` payload survives a round trip.
-- Every MS-Numpress array decodes to `f64`. Set `DecodedArrays.Options.numpress_precision = .declared` to get `f32` back for arrays declared as 32-bit floats.
-- A term repeated through a parameter group must agree with the array's own, or the read fails with `ConflictingPrimitive` or `ConflictingCompression`. A missing one is `MissingPrimitive` or `MissingCompression`.
+- Primitive bytes are little-endian, and every bit of a float is kept: even a `NaN`'s payload survives a round trip.
+- Every Numpress array decodes to `f64`, whatever it declares. With `DecodedArrays.Options.numpress_precision = .declared`, an array declared 32-bit float comes back as `f32`.
+- [MS-Numpress](MS-Numpress) has a page of its own: what the three transforms do, and how to choose the error.
 
 > [!WARNING]
-> Some encodings exist in the vocabulary that zmz does not implement: 16-bit floats, null-terminated text, dictionary-encoded Zstandard (`MS:1003782`), truncation, and coordinate grids. They fail with `UnsupportedEncoding` instead of being decoded as something they are not. Reading such an array's metadata, skipping it with a selector, or copying its text unchanged still works.
->
-> The same holds for an array of an imzML document, whose values lie in a second file at the offset `IMS:1000102` gives: the document holds none of them, so decoding it is `UnsupportedEncoding`, not an empty array.
+> The vocabulary has encodings that zmz does not decode: 16-bit floats, null-terminated text, dictionary-encoded Zstandard (`MS:1003782`), truncation, and coordinate grids. They fail with `UnsupportedEncoding` instead of coming back as something they are not. Reading the array's metadata, skipping it with a [selector](Reading#decode-only-what-you-need), and copying its text unchanged still work. An array of an [imzML](imzML) document is refused here too, since its numbers lie in another file.
 
-## MS-Numpress
+## What each encoding costs
 
-[MS-Numpress](https://github.com/ms-numpress/ms-numpress) is a family of three lossy transforms that make mass-spec arrays compress far better, at a precision cost you choose. zmz's encoder writes the same bytes as the C++ reference wherever the reference's input is valid.
+This program takes one spectrum and stores its arrays in all thirteen ways:
 
-All three end in the same integer code: each integer is written as a variable number of half-bytes, so small numbers take one or two half-bytes instead of four bytes.
-
-### Linear prediction
-
-For sorted, evenly growing values like m/z. Each value is scaled by a **fixed point** $f$ and rounded:
-
-```math
-x_i = \left\lfloor v_i f + \tfrac{1}{2} \right\rfloor
-```
-
-The first two are stored as they are. Every later value is predicted from the two before it, and only the residual is stored:
-
-```math
-r_i = x_i - \left(2x_{i-1} - x_{i-2}\right)
-```
-
-For an m/z array the prediction is almost right, so the residuals are tiny, and the half-byte code stores most of them in a byte or less. Decoding reverses it exactly, so the only loss is the first rounding:
-
-```math
-\left| \hat v_i - v_i \right| \le \frac{1}{2f}
-```
-
-The largest $f$ that keeps every residual in 32 bits gives the best precision; `numpress.optimalLinearFixedPoint` computes it, as the reference does. To ask for a precision instead, `linearFixedPointForAbsoluteError(values, max_abs_error)` returns $f = 1/(2\varepsilon)$, or `ToleranceUnattainable` when that does not fit.
-
-### Positive integer compression (PIC)
-
-For counts, like ion intensities from a counting detector. Each value is rounded to the nearest integer and written with the half-byte code; no fixed point is involved. Values must lie in $[0, 2^{32}-1]$. Integer input comes back exactly.
-
-### Short logged float (SLOF)
-
-For intensities, where relative precision matters and absolute precision does not. Each value is stored in 16 bits on a log scale:
-
-```math
-x_i = \mathrm{round}\big(f \ln(1+v_i)\big), \qquad \hat v_i = e^{x_i / f} - 1
-```
-
-Since $x_i$ is off by at most a half, the error is relative:
-
-```math
-\left| \ln\frac{1+\hat v_i}{1+v_i} \right| \le \frac{1}{2f}
-```
-
-`numpress.optimalSlofFixedPoint` picks $f = \lfloor 65535 / \max(1, \max_i \ln(1+v_i)) \rfloor$, the largest $f$ for which every code fits in 16 bits, capped at 65535 as the reference caps it.
-
-> [!NOTE]
-> SLOF depends on `exp` and `log`, and different math libraries round them differently in the last bit, which changes a code now and then. zmz computes them exactly as glibc does, so its SLOF bytes and values match C++ ms-numpress and numpress-rs on Linux. glibc itself has two forms, with and without fused multiply-add, which disagree on a small fraction of inputs; zmz uses the fused form when the build target has FMA (x86-64-v3, aarch64) and the plain form otherwise, so a baseline x86-64 build matches glibc's plain form, and `-Dcpu=native` on an FMA machine matches the fused one.
-
-## Zstandard
-
-[Zstandard](https://datatracker.ietf.org/doc/html/rfc8878) compresses the same bytes zlib would. On its own it gains little on mass-spec arrays: rewriting seven real mzML files at the `fast` preset, Zstandard came out from 0.1% larger to 16% smaller than zlib. The byte shuffle in front of it (`.shuffle_zstd`) is what pays: it stores byte 0 of every value, then byte 1 of every value, and so on, in little-endian order, so the exponent bytes of neighbouring floats sit together and compress well. On the same files the shuffled arrays were 2% to 23% smaller than zlib, encoded 10% to 21% faster, and decoded 4% to 31% faster. The planes follow the declared type, four of them for 32-bit values and eight for 64-bit ones, as OpenMS writes them; the Numpress pipelines compress the Numpress bytes in one Zstandard frame.
-
-- **Reading** accepts what other writers produce: one or more frames, skippable frames, frames with or without a checksum or content size, windows up to a window log of 31. A checksum or content size that is present is checked. A frame that needs a dictionary is `UnsupportedDictionary`, bytes after the last frame are `TrailingInput`, and a cut frame is `TruncatedInput`, the same errors as for zlib.
-- **Memory.** zlib arrays decode as their text arrives, but a Zstandard array keeps its compressed bytes until its text ends and then decodes straight into the values. A shuffled array then unshuffles through the same buffer, so it needs the larger of its compressed and decoded sizes; a Numpress array needs scratch for its Numpress bytes. `DecodedArrays.Options.array_bytes` bounds the compressed bytes too, so a payload padded with skippable frames cannot grow without limit.
-- **Writing** gives one frame with a checksum, and with the content size when it is known before encoding (everything but Numpress). The encoder's Zstandard compressor is about 4.8 MiB and is allocated on the first Zstandard array, so programs that write only zlib never pay for it.
-- **Streams.** A value stream (`Builder.prepareStreamArray`) can use `.zstd` on file output, as it can zlib; the shuffle needs every value before its first byte, so a shuffled stream is `InvalidOptions`, as Numpress is.
-
-## Using the codecs directly
-
-Readers decode for you, but the codecs are public too: `mzml.arrays` for whole pipelines, plus `numpress`, `base64`, `zlib`, `zstd`, and `sha1` on their own. This encodes four m/z values with Linear prediction and zlib, decodes them, and checks the bound above:
-
+<!-- file: encodings.zig -->
 ```zig
-fn roundTrip(allocator: std.mem.Allocator) !void {
-    const values = [_]f64{ 400.1234, 400.2468, 400.3702, 401.0 };
-    const fixed_point = try mzml.numpress.optimalLinearFixedPoint(&values);
+const std = @import("std");
+const zmz = @import("zmz");
+const arrays = zmz.arrays;
+const numpress = zmz.numpress;
 
-    var encoder = mzml.arrays.Encoder.init(allocator, .fast);
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const file = try std.Io.Dir.cwd().openFile(init.io, args[1], .{});
+    defer file.close(init.io);
+
+    const source: zmz.mzml.IndexedReader.Source = .{ .file = .{ .handle = file, .io = init.io } };
+    var index = try zmz.mzml.IndexedReader.build(init.gpa, source, .{});
+    defer index.deinit();
+    var decoded = zmz.mzml.DecodedArrays.init(init.gpa, .{});
+    defer decoded.deinit();
+    var record = try index.atDecoded(init.gpa, .spectrum, 0, &decoded) orelse return;
+    defer record.deinit();
+
+    for (0..decoded.len()) |i| {
+        const array = decoded.get(i).?;
+        switch (array.values) {
+            inline .float32, .float64 => |values| {
+                std.debug.print("{t}, {d} values, {t}\n", .{
+                    array.role.?, values.len, array.encoding.primitive,
+                });
+                for (std.enums.values(arrays.Pipeline)) |pipeline|
+                    try measure(init.gpa, values, pipeline);
+            },
+            else => {},
+        }
+    }
+}
+
+fn measure(allocator: std.mem.Allocator, values: anytype, pipeline: arrays.Pipeline) !void {
+    const T = @typeInfo(@TypeOf(values)).pointer.child;
+    var encoder = arrays.Encoder.init(allocator, .even);
     defer encoder.deinit();
-    const wire = try encoder.encode(f64, &values, .{ .pipeline = .linear_zlib, .fixed_point = fixed_point });
+    const fixed_point: ?f64 = switch (pipeline.transform() orelse .pic) {
+        .linear => try numpress.optimalLinearFixedPoint(values),
+        .slof => try numpress.optimalSlofFixedPoint(values),
+        .pic => null, // PIC rounds to whole numbers, and the other pipelines round nothing
+    };
+    const options: arrays.EncodeOptions = .{ .pipeline = pipeline, .fixed_point = fixed_point };
+    const wire = try encoder.encode(T, values, options);
+    std.debug.print("  {t:<13}{d:>8}  ", .{ pipeline, try zmz.base64.encodedSize(wire.len) });
+    if (!pipeline.isNumpress()) return std.debug.print("exact\n", .{});
 
-    var decoded: [values.len]f64 = undefined;
-    var transformed: [64]u8 = undefined;
-    try mzml.arrays.decodeWire(f64, &decoded, wire, .linear_zlib, &transformed);
-    for (values, decoded) |before, after| std.debug.assert(@abs(before - after) <= 0.5 / fixed_point);
+    const back = try allocator.alloc(f64, values.len);
+    defer allocator.free(back);
+    const scratch = try allocator.alloc(u8, try arrays.wireBound(T, values.len, pipeline));
+    defer allocator.free(scratch);
+    try arrays.decodeWire(f64, back, wire, pipeline, scratch);
+    var worst: f64 = 0;
+    for (values, back) |before, after| {
+        if (before > 0) worst = @max(worst, @abs(after - before) / before);
+    }
+    std.debug.print("off by {e:.1} at most\n", .{worst});
 }
 ```
 
-- **"Wire" bytes** are everything before Base64. `arrays.encode` and `arrays.decode` include the Base64 step; `encodeWire` and `decodeWire` stop before it.
-- **Only `arrays.Encoder` and the compressor state allocate.** The encoder owns the zlib and Zstandard compressors and one output buffer per encoded array until its `reset`; `zlib.Compressor`, `zlib.Decompressor`, `zstd.Compressor`, and `zstd.Decoder`, used directly, allocate their state at `init`. Every other function works in buffers you pass, and refuses overlapping ones with `OverlappingBuffers`; the one exception is `decodeWire` with `.none`, which converts in place when the source starts at the output's address. `arrays.encode` and `encodeWire` take the compressor that matches the pipeline, as `.{ .zlib = &compressor }` or `.{ .zstd = &compressor }`.
-- **Presets** are `.fast`, `.even`, and `.dense`, from fastest to smallest, for zlib and Zstandard alike. Compressed bytes can differ between implementations and versions; they always decode to the same values.
-- **Streaming.** `DecodedArrays` decodes text as it arrives, and `numpress.Decoder` takes a payload in fragments of any size, giving the same values and errors for every split.
+On the first spectrum of ProteoWizard's [`small.pwiz.1.1.mzML`](https://raw.githubusercontent.com/ProteoWizard/pwiz/master/example_data/small.pwiz.1.1.mzML), a profile spectrum from an LTQ FT, it prints the characters of Base64 text and the largest relative error of any value:
 
-## How fast
+```console
+$ encodings small.pwiz.1.1.mzML
+mz, 19914 values, float64
+  none           212416  exact
+  zlib           194976  exact
+  linear          28576  off by 2.2e-10 at most
+  pic             52264  off by 2.2e-3 at most
+  slof            53116  off by 5.8e-5 at most
+  linear_zlib     15628  off by 2.2e-10 at most
+  pic_zlib         1848  off by 2.2e-3 at most
+  slof_zlib        5016  off by 5.8e-5 at most
+  zstd           197964  exact
+  shuffle_zstd   156860  exact
+  linear_zstd     16456  off by 2.2e-10 at most
+  pic_zstd         1624  off by 2.2e-3 at most
+  slof_zstd        4240  off by 5.8e-5 at most
+intensity, 19914 values, float32
+  none           106208  exact
+  zlib            54908  exact
+  linear          65548  off by 1.2e-4 at most
+  pic             36664  off by 1.0e0 at most
+  slof            53116  off by 3.4e-4 at most
+  linear_zlib     63396  off by 1.2e-4 at most
+  pic_zlib        31104  off by 1.0e0 at most
+  slof_zlib       30232  off by 3.4e-4 at most
+  zstd            54992  exact
+  shuffle_zstd    58180  exact
+  linear_zstd     63460  off by 1.2e-4 at most
+  pic_zstd        32152  off by 1.0e0 at most
+  slof_zstd       30680  off by 3.4e-4 at most
+```
 
-Base64 decodes with AVX2, zlib and Zstandard decode with decoders built for x86-64-v3, and both are picked at run time on CPUs that have them, with portable code everywhere else. [Performance](Performance) explains how that works and how to turn it off.
+Three things to read from it:
+
+- **The m/z values of a profile spectrum are nearly a straight line,** and only Linear makes use of that. zlib removes 8%, Linear with zlib 93%.
+- **The compressor behind a transform matters.** SLOF alone takes two bytes for every value. With zlib behind it, the stretches of the spectrum without signal nearly vanish.
+- **An error is only small or large for a purpose.** SLOF is off by 0.034% at most on the intensities, and by only 0.0058% on the m/z values. But that moves a peak at m/z 800 by 0.05, a tenth of the distance between the isotopes of an ion of charge 2, while Linear moves it by less than a millionth.
+
+## The byte shuffle
+
+Zstandard looks for repeated runs of bytes, and an array of floats has few: neighbouring values differ in their low bytes, which sit between their similar high ones. The shuffle moves the similar bytes together first.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/byte-shuffle-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/byte-shuffle-light.png">
+    <img alt="Five m/z values as 32-bit floats, four bytes each. After the shuffle, all first bytes come first, then all second bytes, and so on; the fourth bytes are all 44." src="assets/byte-shuffle-light.png">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 2.</b> Five real m/z values, in little-endian bytes. Nothing is lost or approximated: the shuffle only changes the order, and the amber run is what the compressor can now see.</sub></p>
+
+There are as many groups as the declared type has bytes, four for 32-bit values and eight for 64-bit ones. What it saves depends on the array: above, 20% against zlib on the m/z values, while the intensities came out 6% larger. Over seven whole files rewritten at the `.fast` preset, `.shuffle_zstd` was 2% to 23% smaller than `.zlib`, encoded 10% to 21% faster, and decoded 4% to 31% faster. Zstandard without the shuffle was from 0.1% larger to 16% smaller than zlib.
+
+## Zstandard
+
+- **Reading** accepts what other writers produce: one or more frames, skippable frames, frames with or without a checksum or a content size. Whatever is present is checked. A frame that needs a dictionary is `UnsupportedDictionary`, bytes after the last frame are `TrailingInput`, and a cut frame is `TruncatedInput`, as for zlib.
+- **Memory.** A zlib array decodes while its text arrives. A Zstandard array keeps its compressed bytes until its text ends, and then decodes into the values. `DecodedArrays.Options.array_bytes` bounds those bytes too.
+- **Writing** gives one frame with a checksum. The compressor takes about 4.8 MiB and is allocated for the first Zstandard array, so a program that never writes one never pays for it.
+
+## The codecs on their own
+
+The readers and the writer call these for you. They are public for everything else, as the program above shows:
+
+- **Whole pipelines:** `arrays.encode` and `arrays.decode` include Base64. `arrays.encodeWire` and `arrays.decodeWire` stop before it, at the **wire bytes**. `arrays.Encoder` does the same with buffers of its own, and is what most programs want.
+- **One step:** `numpress`, `zlib`, `zstd`, `base64`, and `sha1`.
+- **Buffers:** besides `Encoder` and the compressors, nothing allocates. You pass output and scratch, they must not overlap (`OverlappingBuffers`), and one that is too small is `OutputTooSmall`.
+- **Presets:** `.fast`, `.even`, and `.dense`, from fastest to smallest, for zlib and Zstandard alike. On some arrays they make no difference. Compressed bytes may differ between versions; they always decode to the same values.
+
+Every signature is in [API: arrays and codecs](API-arrays-and-codecs). Which of this runs on AVX2, and how to turn that off, is under [Performance](Performance#cpu-specific-code).

@@ -1,35 +1,201 @@
 # imzML images
 
-An imzML data set is two files. One is an mzML document with a spectrum for every pixel of an image; the other is a binary file that holds the numbers those spectra would otherwise carry as Base64 text. `zmz.imzml` reads the pair, finds a spectrum by its pixel, and writes pairs. The document stays an mzML document throughout: `zmz.mzml` reads and writes it, a reader gets every parameter as the file wrote it, and this namespace adds the binary file and the link between the two.
+A mass spectrometry image is a picture whose every pixel is a spectrum. imzML stores one as two files: an mzML document with a spectrum for each pixel, and a binary file with the numbers those spectra would otherwise carry as Base64 text. `zmz.imzml` reads the pair together, finds a spectrum by its pixel, and writes pairs.
 
-The format's definition is a specification from 2009, the changes imzML 1.1.1 made to it, and the [imzML repository](https://github.com/imzML/imzML). It fixes the layout and leaves several things open, among them what a reader does when the two files disagree. Where it is silent, this page says what zmz does.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/imzml-pair-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/imzml-pair-light.png">
+    <img alt="The document holds a header with a UUID and one spectrum for each pixel, and each spectrum points at an m/z array and an intensity array in the binary file. In a continuous pair all spectra point at one m/z array at byte 16, followed by the intensity arrays at 33,612 and 67,208. In a processed pair each pixel has an m/z array of its own." src="assets/imzml-pair-light.png">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 1.</b> The example pair <code>Example_Continuous</code>, and the same image in the other layout. The UUID stands in both files, and it is all that says they belong together.</sub></p>
 
-## Two files, one data set
+- **Each array says where it lies:** its offset in bytes, and its length in values. The mzML attributes that usually give lengths say 0.
+- **A continuous pair** stores one m/z array for all pixels, and a **processed** one an array for each. zmz follows every array's own offset, whatever the document says about its layout, so a file that declares the wrong one still reads right. To know whether two pixels share an array, compare their places: `imzml.mode` is only what the document claims.
+- **A pixel's position** is on its scan, as x, y, and sometimes z. The specification counts from 1, and files that count from 0 exist. zmz returns what is written.
+- **The document is mzML** through and through. Its records are the ones you know, and everything [Metadata and parameters](Metadata-and-parameters) says holds here too.
 
-```text
-image.imzML  (an mzML document)                image.ibd  (bytes)
+The programs below run on `Example_Continuous`, a public example pair of the format: 3 by 3 pixels, with 8,399 values in each. Fetch both files:
 
-<fileContent>                                   0..15    the UUID
-  universally unique identifier = 5233f9e6-...
-  processed                                     16..39   m/z values of pixel (1,1)
-  ibd SHA-1 = a5be532d...                       40..51   intensities of pixel (1,1)
-<spectrum id="Scan=1" defaultArrayLength="0">   52..67   m/z values of pixel (2,1)
-  <scan> position x = 1, position y = 1         ...
-  <binaryDataArray encodedLength="0">
-    external offset = 16
-    external array length = 3
-    external encoded length = 24
-    <binary/>
+```sh
+base=https://raw.githubusercontent.com/alexandrovteam/pyimzML/master/tests/data
+curl -LO $base/Example_Continuous.imzML
+curl -LO $base/Example_Continuous.ibd
 ```
 
-- The same **UUID** is written in the document and in the first 16 bytes of the binary file. It is what says the two files belong together; the document may also declare a checksum of the binary file.
-- Each array says where it lies: its **external offset** in bytes, and its **external array length** in values. The mzML attributes that usually give lengths (`defaultArrayLength`, `encodedLength`) say zero, and the `binary` element is empty.
-- Values are little-endian, in the type the array's terms name: 32-bit or 64-bit floats or integers, or the imaging vocabulary's 8-bit and 16-bit integers.
-- A **continuous** file stores one m/z array, and every spectrum points at it. A **processed** file stores an m/z array for each spectrum. Apart from the mode the document declares, nothing tells them apart, so a reader that follows each array's offset reads both the same way.
-- Each spectrum's **position** is on its scan, as x, y, and sometimes z. The definition counts from 1.
+## Read a pair from front to back
 
-## Reading a pair
+<!-- file: read-image.zig -->
+```zig
+const std = @import("std");
+const zmz = @import("zmz");
+const imzml = zmz.imzml;
 
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    const dir = std.Io.Dir.cwd();
+    const document_path = try std.fmt.allocPrint(arena, "{s}.imzML", .{args[1]});
+    const document = try dir.openFile(init.io, document_path, .{});
+    defer document.close(init.io);
+    const binary_path = try std.fmt.allocPrint(arena, "{s}.ibd", .{args[1]});
+    const binary = try dir.openFile(init.io, binary_path, .{});
+    defer binary.close(init.io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var input = document.reader(init.io, &buffer);
+
+    const source: imzml.Ibd.Source = .{ .file = .{ .handle = binary, .io = init.io } };
+    var reader = try imzml.Reader.init(init.gpa, &input.interface, source, .{});
+    defer reader.deinit();
+    errdefer if (reader.diagnostic()) |report| std.debug.print("{f}\n", .{report});
+    const header = try reader.readHeader();
+    std.debug.print("{?t} pair {?f}\n", .{ try imzml.mode(header), try imzml.uuid(header) });
+
+    var arrays = zmz.mzml.DecodedArrays.init(init.gpa, .{});
+    defer arrays.deinit();
+    while (try reader.next(&arrays)) |spectrum| {
+        const at = try imzml.position(spectrum, header.groups) orelse continue;
+        std.debug.print("x={d} y={d}:", .{ at.x, at.y });
+        for (0..arrays.len()) |i| {
+            const array = arrays.get(i).?;
+            switch (array.values) {
+                inline else => |values| std.debug.print(" {d} {t}", .{ values.len, array.role.? }),
+            }
+        }
+        std.debug.print("\n", .{});
+    }
+}
+```
+
+```console
+$ read-image Example_Continuous
+continuous pair 554a27fa-79d2-4766-9a2c-862e6d78b1f3
+x=1 y=1: 8399 mz 8399 intensity
+x=2 y=1: 8399 mz 8399 intensity
+x=3 y=1: 8399 mz 8399 intensity
+x=1 y=2: 8399 mz 8399 intensity
+x=2 y=2: 8399 mz 8399 intensity
+x=3 y=2: 8399 mz 8399 intensity
+x=1 y=3: 8399 mz 8399 intensity
+x=2 y=3: 8399 mz 8399 intensity
+x=3 y=3: 8399 mz 8399 intensity
+```
+
+`readHeader` opens the binary file and compares the two UUIDs, so the wrong `.ibd` is caught before the first number. From there it is the [mzML loop](Reading): the same records, the same `DecodedArrays`, the same rules about [lifetimes](Ownership-and-lifetimes).
+
+- **`next(null)`** reads the metadata and leaves the arrays in the binary file.
+- **An [array selector](Reading#decode-only-what-you-need)** in `Options.reader` works too. The numbers of an array it skips are not fetched.
+- **An array without an offset** keeps its values in the document, as Base64 text, and is decoded from there.
+
+## Find a pixel
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/ion-image-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/ion-image-light.png">
+    <img alt="A 3 by 3 grid of the intensity at m/z 328.17. The first row is 0.232, 0, 0.049; the second is all zero; the third is 0, 0.084, 0.174. The pixel at x=3, y=3 is marked: find returns the spectrum's ordinal, and read its arrays, from the binary file alone." src="assets/ion-image-light.png">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 2.</b> An ion image: one m/z, one number for each pixel. These nine are what the program below prints.</sub></p>
+
+`IndexedReader` reads the document once and remembers where every pixel's arrays lie. After that a lookup is a search in memory and a read is one positional read for each array:
+
+<!-- file: ion-image.zig -->
+```zig
+const std = @import("std");
+const zmz = @import("zmz");
+const imzml = zmz.imzml;
+const DecodedArrays = zmz.mzml.DecodedArrays;
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    const target = try std.fmt.parseFloat(f64, args[2]);
+    const dir = std.Io.Dir.cwd();
+    const document_path = try std.fmt.allocPrint(arena, "{s}.imzML", .{args[1]});
+    const document = try dir.openFile(init.io, document_path, .{});
+    defer document.close(init.io);
+    const binary_path = try std.fmt.allocPrint(arena, "{s}.ibd", .{args[1]});
+    const binary = try dir.openFile(init.io, binary_path, .{});
+    defer binary.close(init.io);
+
+    var index = try imzml.IndexedReader.build(
+        init.gpa,
+        .{ .file = .{ .handle = document, .io = init.io } },
+        .{ .file = .{ .handle = binary, .io = init.io } },
+        .{},
+    );
+    defer index.deinit();
+    var arrays = DecodedArrays.init(init.gpa, .{});
+    defer arrays.deinit();
+
+    const bounds = index.bounds() orelse return; // no spectrum has a position
+    for (bounds.y[0]..@as(usize, bounds.y[1]) + 1) |y| {
+        for (bounds.x[0]..@as(usize, bounds.x[1]) + 1) |x| {
+            const value = value: {
+                const wanted: imzml.Position = .{ .x = @intCast(x), .y = @intCast(y) };
+                const at = index.find(wanted) orelse break :value null; // no such pixel
+                try index.read(at, &arrays);
+                break :value intensityAt(&arrays, target); // null without both arrays
+            };
+            if (value) |v| std.debug.print(" {d:.3}", .{v}) else std.debug.print("     -", .{});
+        }
+        std.debug.print("\n", .{});
+    }
+}
+
+/// The intensity that belongs to the m/z nearest the target.
+fn intensityAt(arrays: *const DecodedArrays, target: f64) ?f64 {
+    if (arrays.len() != 2) return null; // read returns the m/z array, then the intensity array
+    const mz = arrays.get(0).?.values;
+    const intensity = arrays.get(1).?.values;
+    var best: ?usize = null;
+    var distance = std.math.inf(f64);
+    for (0..@min(count(mz), count(intensity))) |i| {
+        const d = @abs(number(mz, i) - target);
+        if (d < distance) {
+            distance = d;
+            best = i;
+        }
+    }
+    return number(intensity, best orelse return null);
+}
+
+fn count(values: DecodedArrays.Values) usize {
+    return switch (values) {
+        inline else => |v| v.len,
+    };
+}
+
+fn number(values: DecodedArrays.Values, i: usize) f64 {
+    return switch (values) {
+        inline .float32, .float64 => |v| v[i],
+        inline .int32, .int64 => |v| @floatFromInt(v[i]),
+    };
+}
+```
+
+```console
+$ ion-image Example_Continuous 328.2
+ 0.232 0.000 0.049
+ 0.000 0.000 0.000
+ 0.000 0.084 0.174
+```
+
+- **`find`** returns a spectrum's ordinal, its place in the document counted from 0, or null for an empty pixel. Give a `z` to look in one plane; without one, the lowest plane wins. When several spectra share a pixel, `find` returns the first, and `count` says how many there are.
+- **`bounds()`** is the smallest and largest x, y, and z that occur. Size an image from these and not from the pixel counts in the header, which some writers fill in wrong. Both come from the file, so check them before you allocate.
+- **`readArray(at, role, &arrays)`** reads one of the two arrays. In a continuous pair `place(at, .mz)` is the same for all pixels, so one m/z search serves the whole image, as [image.zig](https://github.com/eneskemalergin/zmz/blob/main/examples/image.zig) does.
+- **`record(allocator, at)`** returns the spectrum's metadata as an owned mzML record. The first call reads the document a second time to find its records; a program that never calls it never pays for that.
+- **The index costs 51 bytes a spectrum,** about 49 MiB for a million pixels.
+
+A spectrum whose position is unreadable fails `build`. Left out, its pixel would just look empty.
+
+## Write a pair
+
+`imzml.Writer` takes the nodes of [Writing](Writing) with one slice of values for each array, sends the document to one file and the numbers to the other, and fills in what ties them together. This program keeps the 2 by 2 pixels in the top left corner of an image:
+
+<!-- file: crop-image.zig -->
 ```zig
 const std = @import("std");
 const zmz = @import("zmz");
@@ -37,193 +203,145 @@ const imzml = zmz.imzml;
 const mzml = zmz.mzml;
 
 pub fn main(init: std.process.Init) !void {
-    const document = try std.Io.Dir.cwd().openFile(init.io, "image.imzML", .{});
-    defer document.close(init.io);
-    const binary = try std.Io.Dir.cwd().openFile(init.io, "image.ibd", .{});
-    defer binary.close(init.io);
-    var buffer: [64 * 1024]u8 = undefined;
-    var input = document.reader(init.io, &buffer);
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    const dir = std.Io.Dir.cwd();
 
-    var reader = try imzml.Reader.init(init.gpa, &input.interface, .{ .file = .{ .handle = binary, .io = init.io } }, .{});
+    const document_path = try std.fmt.allocPrint(arena, "{s}.imzML", .{args[1]});
+    const document = try dir.openFile(init.io, document_path, .{});
+    defer document.close(init.io);
+    const binary_path = try std.fmt.allocPrint(arena, "{s}.ibd", .{args[1]});
+    const binary = try dir.openFile(init.io, binary_path, .{});
+    defer binary.close(init.io);
+    var in_buffer: [64 * 1024]u8 = undefined;
+    var input = document.reader(init.io, &in_buffer);
+    const source: imzml.Ibd.Source = .{ .file = .{ .handle = binary, .io = init.io } };
+    var reader = try imzml.Reader.init(init.gpa, &input.interface, source, .{});
     defer reader.deinit();
     const header = try reader.readHeader();
+
+    const new_document_path = try std.fmt.allocPrint(arena, "{s}.imzML", .{args[2]});
+    const new_document = try dir.createFile(init.io, new_document_path, .{ .exclusive = true });
+    defer new_document.close(init.io);
+    const new_binary_path = try std.fmt.allocPrint(arena, "{s}.ibd", .{args[2]});
+    const new_binary = try dir.createFile(init.io, new_binary_path, .{ .exclusive = true });
+    defer new_binary.close(init.io);
+    var document_buffer: [64 * 1024]u8 = undefined;
+    var document_sink = new_document.writer(init.io, &document_buffer);
+    var binary_buffer: [64 * 1024]u8 = undefined;
+    var binary_sink = new_binary.writerStreaming(init.io, &binary_buffer);
+    var writer = try imzml.Writer.init(init.gpa, &document_sink, &binary_sink.interface, .{
+        .mode = try imzml.mode(header) orelse .processed,
+    });
+    defer writer.deinit();
+    errdefer if (writer.diagnostic()) |report| std.debug.print("{f}\n", .{report});
+
     var arrays = mzml.DecodedArrays.init(init.gpa, .{});
     defer arrays.deinit();
-
-    while (try reader.next(&arrays)) |spectrum| {
-        const position = try imzml.position(spectrum, header.groups) orelse continue;
-        for (0..arrays.len()) |i| {
-            const array = arrays.get(i).?; // array.role says m/z or intensity
-            std.debug.print("{d},{d} {t}: {d} values\n", .{ position.x, position.y, array.role.?, switch (array.values) {
-                inline else => |values| values.len,
-            } });
-        }
-    }
+    var values: std.ArrayList(mzml.arrays.Values) = .empty;
+    defer values.deinit(init.gpa);
+    try writer.writeHeader(header.*);
+    while (try reader.nextItem(&arrays)) |item| switch (item) {
+        .list_start => |start| if (start.kind == .spectrum_list) {
+            const history = for (start.list.attributes) |a| {
+                if (std.mem.eql(u8, a.name, "defaultDataProcessingRef")) break a.value;
+            } else "";
+            try writer.beginSpectra(null, history); // finish fills in the count
+        },
+        .record => |record| {
+            const at = try imzml.position(record, header.groups) orelse continue;
+            if (at.x > 2 or at.y > 2) continue;
+            values.clearRetainingCapacity();
+            for (0..arrays.len()) |i| try values.append(init.gpa, arrays.get(i).?.values);
+            try writer.writeSpectrum(record.node, header.groups, at, values.items);
+        },
+        else => {},
+    };
+    try writer.finish();
+    try document_sink.interface.flush();
+    try binary_sink.interface.flush();
 }
 ```
 
-`readHeader` reads the document's header, opens the binary file, and compares the two UUIDs. `next` returns each spectrum, and any chromatogram, as the mzML record it is, with its arrays decoded into the `DecodedArrays` you pass: the same owner, types, and limits as in [Reading](Reading). `next(null)` reads metadata alone: once the header has opened the binary file and read its UUID, nothing more is read from it. `nextItem` also returns where each list starts and ends, and the XML between records.
+```console
+$ crop-image Example_Continuous corner
+$ read-image corner
+continuous pair [..]
+x=1 y=1: 8399 mz 8399 intensity
+x=2 y=1: 8399 mz 8399 intensity
+x=1 y=2: 8399 mz 8399 intensity
+x=2 y=2: 8399 mz 8399 intensity
+$ ion-image corner 328.2
+ 0.232 0.000
+ 0.000 0.000
+```
 
-The reader follows each array's own offset and never the storage mode the document declares, so a file whose declared mode does not match its layout still reads as its offsets say. An array that has no external offset keeps its values as Base64 text in the document, and is decoded as any mzML array is.
+What the writer decides, so that the two files are a pair:
 
-The mzML reader's `array_selector` works here too (`Options.reader.array_selector`): an array it skips is read from neither file, so a pass that wants only intensities reads only them.
+- **In the header:** the UUID, the layout, and the checksum of the binary file, in place of any the header carries. A new pair gets a random UUID unless you pass one in `Options.uuid`.
+- **In each spectrum:** its `index`, its position if you pass one, and for every array its place in the binary file, with the mzML lengths at 0 and an empty `binary` element. The terms for an array's type and compression are added where they are missing. The rest is written as you give it.
+- **In the binary file:** the arrays one after another, little-endian and uncompressed, in the type of the slices you pass. With `.mode = .continuous` the first m/z array is written once, and a spectrum with other m/z values is refused (`InvalidOptions`).
+
+The header's own account of the image, such as its pixel counts, is yours to correct: after the crop above it still says 3 by 3.
+
+What a pair cannot hold, such as a spectrum with too few slices or with two m/z arrays, is refused before anything is written, and the writer goes on. But what the document's writer refuses, such as one spectrum more than you declared, ends the pair, and so does a failing output: later calls return `FailedState`.
 
 ## What the reader refuses
 
-The definition does not say what to do when the files disagree. zmz refuses what would hand back wrong numbers, and checks an array against the binary file before it sizes any memory for it:
+The imzML specification does not say what to do when the two files disagree. zmz refuses whatever would hand back wrong numbers, and checks each array against the binary file before it makes room for it:
 
-| Input | Error |
-|---|---|
-| UUIDs differ | `PairMismatch` |
-| no document UUID | `PairMismatch` |
-| array inside UUID | `InvalidValue` |
-| array past file end | `TruncatedSource` |
-| offset with Base64 text | `InvalidStructure` |
-| zlib without encoded length | `MissingValue` |
-| zlib stream size differs | `DecodedSizeMismatch` |
-| binary file changed | `StaleSource` |
-| limit passed | `LimitExceeded` |
+| What is wrong               | Error                 |
+| --------------------------- | --------------------- |
+| two different UUIDs         | `PairMismatch`        |
+| no document UUID            | `PairMismatch`        |
+| array past the file's end   | `TruncatedSource`     |
+| array inside the UUID       | `InvalidValue`        |
+| offset and Base64 text both | `InvalidStructure`    |
+| zlib without encoded length | `MissingValue`        |
+| zlib with another size      | `DecodedSizeMismatch` |
+| binary file changed         | `StaleSource`         |
 
-- "Array inside UUID" is an array whose offset is below 16, and "array past file end" one whose bytes do not all lie in the binary file.
-- A binary file whose 16 bytes are the declared UUID with its first three fields byte-reversed, as a Microsoft GUID lies in memory, is a mismatch like any other; the diagnostic says that this is what it found.
-- `Options.uuid = .ignore` skips the UUID comparison, for a pair you know belongs together.
-- An array with both an external offset and Base64 text has two sources of values, and nothing says which is right.
-- An array of no values is not read, wherever it says it lies.
-- The count of values is the external array length. For an uncompressed array the external encoded length decides nothing, but it is still read as a number, like the offset and the array length: text that is not a whole number is `InvalidValue`, and one below zero or past 64 bits `Overflow`. For a zlib array it is the number of bytes to read.
-- A missing type or compression term, a type zmz cannot read, or two terms that disagree are the errors they are for mzML arrays ([Binary arrays](Binary-arrays)).
+`Options.uuid = .ignore` skips the comparison, for a pair you know belongs together. The report, `reader.diagnostic()`, is an [`imzml.Diagnostic`](Errors-and-diagnostics): it names the file, the record, the array, and the place or the two UUIDs. If the binary file starts with the declared UUID in the byte order of a Windows GUID, the report says so.
 
-After a failure `reader.diagnostic()` holds an `imzml.Diagnostic`: which file the failure is in, the record and array, and the place, limit, or UUIDs involved. A failure in the document carries the mzML report whole ([Errors and diagnostics](Errors-and-diagnostics)).
+`IndexedReader.build` checks the UUIDs and leaves the arrays to the reads that use them, so one bad offset costs one pixel and not the image.
 
-## Typed values on request
+## The imaging terms
 
-The imaging parameters are ordinary `cvParam` elements, and zmz keeps them as written. These functions read them as typed values from the nodes the mzML reader returns, looking through parameter groups:
+Every parameter is still on its node as written. These functions read the imaging ones as typed values, and return null for what a file does not say:
 
 ```zig
-const uuid = try imzml.uuid(header);          // ?imzml.Uuid
-const mode = try imzml.mode(header);          // ?imzml.Mode: .continuous or .processed
-const sums = try imzml.checksums(header);     // .md5, .sha1, .sha256, each as written or null
-const image = try imzml.image(header);        // ?imzml.Image: pixel counts, dimensions, pixel sizes
-const position = try imzml.position(record, header.groups);  // ?imzml.Position
-const place = try imzml.External.read(array_node, header.groups);  // ?imzml.External
-```
-
-- A term the file does not carry is `null`; a term that occurs twice is `RepeatedParameter`; a value that cannot be read is an error. Nothing is guessed.
-- `Uuid.parse` accepts the forms writers produce: with or without hyphens, in either case, with or without braces. `Uuid.text()` writes hyphens and no braces, as imzML 1.1.1 asks, in lower case; 1.1.1 leaves the case free.
-- Positions are returned as written. A file that counts from 0 gives 0, and x without y is `InvalidValue`, not an absent position.
-- Pixel sizes and dimensions keep their unit in the returned parameter. `IMS:1000047` meant "image shape" before imzML 1.1.1 and "pixel size y" since; zmz returns its value under `pixel_size_y` and cannot tell which the file meant.
-- `External` is an array's place: `offset`, `count`, `encoded_length`, `storage` (the six types), `compression` (`none` or `zlib`), and `role`. It is `null` for an array kept in the document.
-
-## Finding a pixel
-
-```zig
-var index = try imzml.IndexedReader.build(
-    gpa,
-    .{ .file = .{ .handle = document, .io = io } },
-    .{ .file = .{ .handle = binary, .io = io } },
-    .{},
-);
-defer index.deinit();
-
-if (index.find(.{ .x = 120, .y = 45 })) |at| {
-    try index.read(at, &arrays); // the m/z array, then the intensity array
+const uuid = try imzml.uuid(header); // ?imzml.Uuid
+const mode = try imzml.mode(header); // ?imzml.Mode: .continuous or .processed
+const sums = try imzml.checksums(header); // .md5, .sha1, .sha256: each as written, or null
+const image = try imzml.image(header); // ?imzml.Image: pixel counts, dimensions, pixel sizes
+const position = try imzml.position(record, header.groups); // ?imzml.Position
+for (record.binaryArrays()) |array_node| {
+    const place = try imzml.External.read(array_node, header.groups); // ?imzml.External
+    _ = place;
 }
 ```
 
-`build` reads the document once and keeps, for every spectrum, its position and the places of its m/z and intensity arrays: 51 bytes a spectrum, so a million pixels take about 49 MiB. After that, lookups and array reads do not read the document. `find` is a binary search, and `read` and `readArray` are one positional read for each array.
-
-- `find` with a z matches a spectrum written in that plane. Without a z it matches any spectrum at x and y and returns the one in the lowest plane, a spectrum with no z first. Nothing in the format forbids two spectra at one pixel and plane; of those `find` returns the first in the document, and `count` says how many spectra match.
-- `position(at)`, `place(at, role)`, and `bounds()` return what the index holds. `bounds()` is the smallest and largest x, y, and z among the spectra, which is what to size an image from when the declared pixel counts are missing or do not match the positions.
-- `record(allocator, at)` returns the spectrum's metadata as an owned mzML record. Its first call reads the document a second time to index its records; a program that reads only arrays never pays for that.
-- A spectrum whose position cannot be read, or that has two m/z or two intensity arrays (`RepeatedArray`), fails `build` with its ordinal: left out, its pixel would look empty. A spectrum that carries no position at all is kept, and is reached by its ordinal.
-- `build` does not check array places against the binary file. A bad place fails the read that uses it, so one damaged array does not make the rest of an image unreachable.
-
-The example [`image.zig`](https://github.com/eneskemalergin/zmz/blob/main/examples/image.zig) uses the index to print the values an ion image is drawn from:
-
-```sh
-zig-out/bin/imzml-image Example_Continuous.imzML 328.2
-```
-
-On `Example_Continuous`, one of the two example pairs the specification names, a 3 by 3 image, its output starts:
-
-```text
-# x 1..3, y 1..3, 9 spectra
-# x y m/z intensity
-1 1 328.16668701171875 0.23222589492797852
-2 1 328.16668701171875 0
-3 1 328.16668701171875 0.04931137338280678
-```
+Sizes keep their unit in the parameter they came from, like every [number](Metadata-and-parameters#the-common-fields). One warning about history: `IMS:1000047` meant "image shape" before imzML 1.1.1 and "pixel size y" since. zmz returns it as `pixel_size_y` and cannot tell which one a file meant.
 
 ## The binary file alone
 
-`imzml.Ibd` is the binary file without a document, for a program that has places from elsewhere or wants to check a file:
+`imzml.Ibd` is the binary file without a document, for a program that has places from elsewhere, or that wants to check the file:
 
 ```zig
 var ibd = try imzml.Ibd.open(.{ .file = .{ .handle = binary, .io = io } });
-try ibd.expect(uuid.?);                                // PairMismatch unless equal
-const values = try ibd.read(place.?, &arrays);         // one array, by its place
-try ibd.verify(gpa, .sha1, sums.sha1.?);               // ChecksumMismatch unless equal
+if (try imzml.uuid(header)) |declared| try ibd.expect(declared); // PairMismatch unless equal
+const sums = try imzml.checksums(header);
+if (sums.sha1) |text| try ibd.verify(allocator, .sha1, text); // ChecksumMismatch unless equal
 ```
 
-`verify` hashes the whole file, UUID included, and compares the digest with the text the document declares, without regard to case. The definition does not say which bytes the checksum covers. The example pairs' checksums are of the whole file, UUID included, and that is what zmz verifies and what its writer writes. zmz never verifies a checksum unasked, because that reads the entire binary file.
+`verify` reads the whole file, UUID included, and zmz never does that unasked. `Ibd.read(place, &arrays)` reads one array by its `External` place.
 
-## Writing a pair
+## What is not there
 
-```zig
-var document_sink = document_file.writer(io, &document_buffer);
-var binary_sink = binary_file.writerStreaming(io, &binary_buffer);
+- **Finding the `.ibd` for you.** You open both files. The document may name the other one, and zmz keeps that name and does not follow it.
+- **Writing** zlib arrays, 8-bit and 16-bit integers, or chromatograms. All of them are read; the narrow integers come back as `i32`.
+- **Other compression** in the binary file, such as MS-Numpress or Zstandard, is `UnsupportedEncoding`.
+- **The imaging vocabulary** is not in the library, whose resolver knows PSI-MS and the units. Its OBO file loads at run time ([Vocabulary](Vocabulary#another-release-or-another-vocabulary)).
+- **Ion images, binning, and normalization** are your program's business. zmz hands over the arrays.
 
-var writer = try imzml.Writer.init(gpa, &document_sink, &binary_sink.interface, .{ .mode = .processed });
-defer writer.deinit();
-try writer.writeHeader(header.*);
-try writer.beginSpectra(null, "processing");
-try writer.writeSpectrum(node, header.groups, .{ .x = 1, .y = 1 }, &.{ .{ .float64 = mz }, .{ .float32 = intensity } });
-try writer.finish();
-try document_sink.interface.flush();
-try binary_sink.interface.flush();
-```
-
-The writer takes the nodes you give it, as [Writing](Writing) describes them, and changes only what makes them a pair:
-
-- In `fileContent`, the UUID, the storage mode, and the checksum replace any the header carries. The UUID is the one you pass or a random one, and the checksum is SHA-1 or MD5.
-- `cvList` gains an entry for the imaging vocabulary when it has none.
-- Each spectrum gets its `index` in this document and `defaultArrayLength="0"`; a position you pass replaces the one on its first scan, or adds a scan list with one scan to a spectrum that has no scan list.
-- Each array gets its offset, array length, and encoded length, `encodedLength="0"`, no `arrayLength`, and an empty `binary`. Its type and compression terms are added when missing and left alone when they are already in effect through a parameter group. Its external data term says true: one that says so is left where it is, one that says anything else is replaced on the array, and a parameter group that says otherwise refuses the spectrum, since the writer cannot change a group.
-
-Arrays go into the binary file one after another, little-endian and uncompressed, in the type of the slice you pass. The checksum belongs near the top of the document and is known only at the end, so the document is written to a file and `finish` writes the digest over a placeholder.
-
-In `.continuous` mode the first m/z array is written once. Every later spectrum must pass the same values and gets the same place; other values are `InvalidOptions`, because the mode would then be a lie.
-
-A pair is copied by passing each spectrum the reader returns, with its decoded arrays, to `writeSpectrum`. Copied this way, with the source's storage mode and UUID passed in `Options`, the two example pairs come out with binary files equal to the originals byte for byte.
-
-A call this writer refuses itself (a slice whose type contradicts the array's terms, a count of slices that differs from the arrays, a second m/z or intensity array in one spectrum, which the index could not read by pixel, a term it would have to change inside a parameter group) writes nothing to either file, and the writer goes on. An error from the mzML writer underneath, such as one spectrum more than the count the list was opened with, or a failure of either output, stops it: later calls return `FailedState`.
-
-## Checking real files
-
-```sh
-zig build check-imzml -Doptimize=ReleaseFast -- Example_Continuous.imzML
-```
-
-`check-imzml` reads a pair end to end, compares lookups by pixel with the forward read, and verifies each declared checksum. On the same example pair it prints:
-
-```text
-Example_Continuous.imzML: spectra=9 chromatograms=0 arrays=18 values=151182 lookups=3 uuid=matches mode=continuous mz_places=1 sha1=matches
-oddities: no_position=0 outside_declared_counts=0 repeated_positions=0 inline_arrays=0 no_external_data=0 encoded_length_differs=0 overlapping_arrays=0 unused_bytes=0
-```
-
-What a reader can get past it counts on the second line. A pair whose UUIDs differ or whose declared checksum does not match is still read to the end, and the run exits with status 1; what the library refuses stops it at that pair. [Development](Development#checking-real-files) describes the fields.
-
-## Speed
-
-On one core, the benchmark's generated image of 8,000 pixels with 400 values in each array reads forward with every array in 56 ms, as a processed pair (48 MiB, document and binary file together) or as a continuous one (24 MiB); peak memory is about 1.5 MiB for both. Building the index and reading every tenth pixel through it takes 40 ms. Read without its arrays (`next(null)`), the same pair takes about half as long; that half is the document, which holds about 1.5 kB of XML for each spectrum. `zig build bench` repeats the measurement ([Performance](Performance#measuring)).
-
-## Limits
-
-`DecodedArrays.Options.array_bytes` (192 MiB) bounds one array and `record_array_bytes` (512 MiB) all the arrays of one record, as for mzML; a zlib array's compressed bytes are bounded by `array_bytes` too, and one that declares more than 1,032 times its compressed bytes, the most DEFLATE can give, is refused before memory is sized for it. The index holds at most `records` spectra (4,000,000) in `index_bytes` (256 MiB). The document is read under the mzML reader's own limits ([Limits and safety](Limits-and-safety)). Reading forward never holds anything the size of the binary file: its memory is bounded by the largest record, under the limits above. The index adds its 51 bytes a spectrum. Arrays may lie over the same bytes, as the m/z array of a continuous pair does, so the values a pair gives can be many times the size of its two files: the limits bound each record, not their sum.
-
-## Not supported yet
-
-- Writing zlib arrays, the 8-bit and 16-bit integer types, or chromatograms, all of which are read. An array compressed any other way is neither read nor written.
-- Finding the binary file for you: both files are opened by the caller, and the document's external binary URI term is kept as written and not followed.
-- The imaging vocabulary bundled with the library: `cv.Resolver` knows PSI-MS and the Unit Ontology, and `Vocabulary.parseObo` loads the imaging vocabulary's OBO file at run time ([Vocabulary](Vocabulary)).
-- Checking that a file carries every term the imzML mapping requires. A missing term reads as absent.
-- Ion images, binning, or any other processing: the index hands over the arrays, and what is computed from them is the caller's.
+The arrays of a pair may overlap, as the shared m/z array does, so a small file can hold far more values than bytes. [Limits](Limits-and-safety) bound each record, not their sum.
