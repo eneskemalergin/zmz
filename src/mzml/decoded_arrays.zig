@@ -270,7 +270,7 @@ pub fn beginValues(
 /// Scratch of exactly `bytes` bytes for one array's compressed payload, bounded by `array_bytes`
 /// (`LimitExceeded`) and valid until the next decode call or `releaseScratch`.
 pub fn payloadScratch(self: *DecodedArrays, bytes: usize) Error![]u8 {
-    if (bytes > self.options.array_bytes) return self.gatheredLimit(bytes);
+    if (bytes > self.options.array_bytes) return self.limitError(.array_bytes, self.options.array_bytes, bytes);
     self.gathered.clearRetainingCapacity();
     try self.gathered.ensureTotalCapacityPrecise(self.allocator, bytes);
     self.gathered.items.len = bytes;
@@ -311,18 +311,20 @@ const Range = struct { start: usize, end: usize };
 pub fn snapshotRanges(self: *DecodedArrays) std.mem.Allocator.Error!void {
     self.ranges.clearRetainingCapacity();
     try self.ranges.ensureTotalCapacity(self.allocator, self.outputs.items.len + 3);
-    for ([_][]u8{ self.window.allocatedSlice(), self.gathered.allocatedSlice(), self.unpacked.allocatedSlice() }) |buffer| {
-        if (buffer.len != 0) self.ranges.appendAssumeCapacity(.{ .start = @intFromPtr(buffer.ptr), .end = @intFromPtr(buffer.ptr) + buffer.len });
-    }
-    for (self.outputs.items) |output| {
-        const bytes = std.mem.sliceAsBytes(output.words.allocatedSlice());
-        if (bytes.len != 0) self.ranges.appendAssumeCapacity(.{ .start = @intFromPtr(bytes.ptr), .end = @intFromPtr(bytes.ptr) + bytes.len });
-    }
+    for ([_][]u8{ self.window.allocatedSlice(), self.gathered.allocatedSlice(), self.unpacked.allocatedSlice() }) |buffer|
+        self.addRange(buffer);
+    for (self.outputs.items) |output| self.addRange(std.mem.sliceAsBytes(output.words.allocatedSlice()));
     std.mem.sort(Range, self.ranges.items, {}, struct {
         fn less(_: void, a: Range, b: Range) bool {
             return a.start < b.start;
         }
     }.less);
+}
+
+fn addRange(self: *DecodedArrays, bytes: []const u8) void {
+    if (bytes.len == 0) return;
+    const start = @intFromPtr(bytes.ptr);
+    self.ranges.appendAssumeCapacity(.{ .start = start, .end = start + bytes.len });
 }
 
 // Whether bytes overlap a buffer of the snapshot; the buffers are disjoint, so their ends are
@@ -389,6 +391,11 @@ fn text(self: *DecodedArrays, bytes: []const u8) Error!void {
     };
 }
 
+fn limitError(self: *DecodedArrays, name: Diagnostic.Limit, maximum: usize, needed: usize) error{LimitExceeded} {
+    self.failure = .{ .stage = .array, .detail = .{ .limit = .{ .name = name, .maximum = maximum, .needed = needed } } };
+    return error.LimitExceeded;
+}
+
 // Decodes Base64 in pieces whose bytes always fit the window and hands them to Numpress.
 fn numpressText(self: *DecodedArrays, bytes: []const u8) Error!void {
     const piece = base64.Decoder.pieceFor(WINDOW);
@@ -423,23 +430,12 @@ fn beginArrayWith(self: *DecodedArrays, encoding: model.Encoding, length: usize,
     output.length = 0;
     output.bytes = 0;
     const bytes = std.math.mul(usize, length, output.primitive().size()) catch return error.LengthOverflow;
-    if (bytes > self.options.array_bytes) {
-        self.failure = .{
-            .stage = .array,
-            .detail = .{ .limit = .{ .name = .array_bytes, .maximum = self.options.array_bytes, .needed = bytes } },
-        };
-        return error.LimitExceeded;
-    }
+    if (bytes > self.options.array_bytes) return self.limitError(.array_bytes, self.options.array_bytes, bytes);
     const words = bytes / 8 + @intFromBool(bytes % 8 != 0);
     const whole = words *| 8;
     const record_bytes = self.record_bytes +| whole;
-    if (record_bytes > self.options.record_array_bytes) {
-        self.failure = .{
-            .stage = .array,
-            .detail = .{ .limit = .{ .name = .record_array_bytes, .maximum = self.options.record_array_bytes, .needed = record_bytes } },
-        };
-        return error.LimitExceeded;
-    }
+    if (record_bytes > self.options.record_array_bytes)
+        return self.limitError(.record_array_bytes, self.options.record_array_bytes, record_bytes);
     // A slot keeps a buffer large enough for its array, so records of similar shape reuse their
     // pages instead of mapping them again. A slot too small is freed and allocated at exactly its
     // array's size, without copying, since decoding overwrites it. What all slots hold stays
@@ -556,7 +552,7 @@ fn gatherText(self: *DecodedArrays, source: anytype) !void {
     self.gathered.clearRetainingCapacity();
     // Buffers that grew past RETAINED_BYTES for an outlier array are not kept for the next one.
     defer {
-        if (self.gathered.capacity > RETAINED_BYTES) self.gathered.clearAndFree(self.allocator);
+        self.releaseScratch();
         if (self.unpacked.capacity > RETAINED_BYTES) self.unpacked.clearAndFree(self.allocator);
     }
     while (try source.next()) |bytes| {
@@ -571,10 +567,11 @@ fn gatherText(self: *DecodedArrays, source: anytype) !void {
                 self.failure = .{ .stage = .base64 };
                 return err;
             }
-            return self.gatheredLimit(self.gathered.items.len +| room +| 1);
+            return self.limitError(.array_bytes, self.options.array_bytes, self.gathered.items.len +| room +| 1);
         };
         self.gathered.items.len += self.decoder.take().len;
-        if (self.gathered.items.len > self.options.array_bytes) return self.gatheredLimit(self.gathered.items.len);
+        if (self.gathered.items.len > self.options.array_bytes)
+            return self.limitError(.array_bytes, self.options.array_bytes, self.gathered.items.len);
     }
     output.text = self.decoder.finish() catch |err| {
         self.failure = .{ .stage = .base64 };
@@ -612,15 +609,6 @@ fn gatherText(self: *DecodedArrays, source: anytype) !void {
             return err;
         },
     }
-}
-
-fn gatheredLimit(self: *DecodedArrays, needed: usize) Error {
-    self.failure = .{ .stage = .array, .detail = .{ .limit = .{
-        .name = .array_bytes,
-        .maximum = self.options.array_bytes,
-        .needed = needed,
-    } } };
-    return error.LimitExceeded;
 }
 
 // Decodes a shuffled payload's planes straight into the values' storage, then unshuffles them

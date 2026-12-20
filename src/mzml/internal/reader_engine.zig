@@ -299,6 +299,13 @@ fn attributeError(self: *Engine, err: Error, attribute: Diagnostic.Attribute) Er
     return err;
 }
 
+// A failure of the array being read, in its declarations or its values.
+fn arrayError(self: *Engine, err: Error) Error!noreturn {
+    self.capture(err, .array, .none);
+    self.failure.?.element = .binary_data_array;
+    return err;
+}
+
 fn integerAttribute(self: *Engine, node: model.Node, attribute: Diagnostic.Attribute) Error!?usize {
     const value = node.attribute(attribute.xmlName()) orelse return null;
     return cv.parseInteger(usize, value) catch |err| return try self.attributeError(err, attribute);
@@ -909,11 +916,8 @@ fn parseNodeFor(
             }
             if (self.decoded_arrays) |output| {
                 decode_array = child_payload == .retain;
-                if (decode_array) output.beginArray(node.*, self.record_default_length, self.header.groups, position) catch |err| {
-                    self.capture(err, .array, .none);
-                    self.failure.?.element = .binary_data_array;
-                    return @as(Error!void, err);
-                };
+                if (decode_array) output.beginArray(node.*, self.record_default_length, self.header.groups, position) catch |err|
+                    return try self.arrayError(err);
                 child_payload = .skip;
             }
             self.decode_binary = decode_array;
@@ -951,18 +955,12 @@ fn parseNodeFor(
                         array_terms = .{};
                         _ = array_terms.?.add(self.param_scratch.items[params_start..run_start], self.header.groups) catch {};
                     }
-                    _ = array_terms.?.add(self.param_scratch.items[run_start..], self.header.groups) catch |err| {
-                        self.capture(err, .array, .none);
-                        self.failure.?.element = .binary_data_array;
-                        return @as(Error!void, err);
-                    };
+                    _ = array_terms.?.add(self.param_scratch.items[run_start..], self.header.groups) catch |err|
+                        return try self.arrayError(err);
                     // The array's role is read from all of its parameters, as it is for a record
                     // read first and decoded after.
-                    self.decoded_arrays.?.setRole(model.arrayRole(node.*, self.header.groups) catch |err| {
-                        self.capture(err, .array, .none);
-                        self.failure.?.element = .binary_data_array;
-                        return @as(Error!void, err);
-                    });
+                    self.decoded_arrays.?.setRole(model.arrayRole(node.*, self.header.groups) catch |err|
+                        return try self.arrayError(err));
                 }
                 continue;
             }

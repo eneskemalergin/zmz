@@ -85,12 +85,10 @@ fn openHeader(self: *Reader) Error!*const model.Header {
     var binary = Ibd.open(self.source) catch |err| return self.fail(err, .open, .binary, .none);
     if (self.options.uuid == .check) {
         const declared = parameters.uuid(header) catch |err| return self.fail(err, .read_header, .document, .none);
-        if (declared) |value| {
-            binary.expect(value) catch |err| {
-                self.failure = binary.diagnostic();
-                return err;
-            };
-        } else return self.fail(error.PairMismatch, .open, .document, .{ .pair = .{ .declared = null, .found = binary.uuid() } });
+        binary.expectDeclared(declared) catch |err| {
+            self.failure = binary.diagnostic();
+            return err;
+        };
     }
     self.binary = binary;
     return header;
@@ -123,7 +121,6 @@ pub fn nextItem(self: *Reader, output: ?*DecodedArrays) Error!?model.Item {
         if (arrays.busy) return error.InvalidState;
         arrays.reset();
     }
-    if (self.failure != null) return error.FailedState;
     const header = try self.openHeader();
     const item = self.inner.nextItem() catch |err| return self.failDocument(err, .read_record);
     const record = switch (item orelse return null) {
@@ -170,10 +167,7 @@ fn decode(self: *Reader, record: model.Record, groups: []const cv.Group, output:
             try output.decodeRetained(node, record.default_array_length, groups, position);
             continue;
         };
-        // Two sources of values for one array cannot both be right.
-        if (node.child(.binary)) |element| if (element.text) |text| {
-            if (std.mem.trim(u8, text, cv.XML_WHITESPACE).len != 0) return error.InvalidStructure;
-        };
+        try External.refuseInline(node);
         external = true;
         try binary.fill(place, output, position);
     };

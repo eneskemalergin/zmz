@@ -136,38 +136,22 @@ pub fn buildWithDiagnostic(
     };
     errdefer self.deinit();
 
-    const buffer: []u8 = if (document == .file) try allocator.alloc(u8, BUFFER_BYTES) else &.{};
+    const buffer: []u8 = if (document == .file) try allocator.alloc(u8, seekable.Stream.BUFFER_BYTES) else &.{};
     defer allocator.free(buffer);
-    var fixed = std.Io.Reader.fixed(if (document == .bytes) document.bytes else &.{});
-    var file_reader: std.Io.File.Reader = undefined;
-    const input = switch (document) {
-        .bytes => &fixed,
-        .file => |file| input: {
-            file_reader = file.handle.reader(file.io, buffer);
-            file_reader.mode = .positional_simple;
-            break :input &file_reader.interface;
-        },
-    };
+    var input: seekable.Stream = .init(document, buffer);
     var reader_options = options.reader;
     reader_options.payload = .retain;
     reader_options.array_selector = null;
-    var reader = try StreamReader.init(allocator, input, reader_options);
+    var reader = try StreamReader.init(allocator, input.reader(), reader_options);
     defer reader.deinit();
     const source_header = reader.readHeader() catch |err| {
         if (reader.diagnostic()) |report| failure.* = Diagnostic.ofDocument(report, .build_index);
         return @as(Error!IndexedReader, err);
     };
-    if (options.uuid == .check) {
-        if (try parameters.uuid(source_header)) |declared| {
-            opened.expect(declared) catch |err| {
-                failure.* = opened.diagnostic();
-                return @as(Error!IndexedReader, err);
-            };
-        } else {
-            failure.* = Diagnostic.init(error.PairMismatch, .open, .document, .{ .pair = .{ .declared = null, .found = opened.uuid() } });
-            return error.PairMismatch;
-        }
-    }
+    if (options.uuid == .check) opened.expectDeclared(try parameters.uuid(source_header)) catch |err| {
+        failure.* = opened.diagnostic();
+        return @as(Error!IndexedReader, err);
+    };
     self.binary = opened;
 
     var positioned: usize = 0;
@@ -328,8 +312,6 @@ pub fn record(self: *IndexedReader, allocator: std.mem.Allocator, at: usize) Err
     };
 }
 
-const BUFFER_BYTES = 64 * 1024;
-
 fn enter(self: *IndexedReader) error{InvalidState}!void {
     if (self.active) return error.InvalidState;
     self.active = true;
@@ -448,10 +430,7 @@ fn rowOf(spectrum: model.Record, groups: []const cv.Group, failure: *?Diagnostic
             failure.*.?.array_position = array_position;
         };
         const found = try External.read(node, groups) orelse continue;
-        // Two sources of values for one array cannot both be right.
-        if (node.child(.binary)) |element| if (element.text) |text| {
-            if (std.mem.trim(u8, text, cv.XML_WHITESPACE).len != 0) return error.InvalidStructure;
-        };
+        try External.refuseInline(node);
         if (found.role != .mz and found.role != .intensity) continue;
         const values = std.math.cast(u32, found.count) orelse return error.LimitExceeded;
         // A zlib array's encoded length is the bytes to read. An uncompressed array's decides

@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
+const formatInteger = @import("../number.zig").formatInteger;
 const base64 = @import("../binary/base64.zig");
 const arrays = @import("../binary/arrays.zig");
 const Sha1 = @import("../binary/sha1.zig").Sha1;
@@ -414,8 +415,8 @@ fn openList(self: *Writer, kind: model.Kind, count: ?usize, attributes: []const 
     if (kind != .spectrum_list and kind != .chromatogram_list) return error.InvalidOptions;
     if (self.list_kind == kind or self.list_kind == .chromatogram_list) return error.InvalidStructure;
     if (count == null and self.file_sink == null) return error.InvalidOptions;
-    var buffer: [32]u8 = undefined;
-    const text = if (count) |value| buffer[0..std.fmt.printInt(&buffer, value, 10, .lower, .{})] else PLACEHOLDER;
+    var buffer: [20]u8 = undefined;
+    const text = if (count) |value| formatInteger(&buffer, value) else PLACEHOLDER;
     try self.startKnown(kind.xmlName(), attributes, false);
     try self.engine.attribute("count", text);
     self.count_offset = if (count == null)
@@ -581,8 +582,8 @@ fn planSource(self: *Writer, source: arrays.Source, payloads: anytype) Error!Pla
             inline else => |values| try arrays.wireBound(@typeInfo(@TypeOf(values)).pointer.child, values.len, source.options.pipeline),
         };
         longest = arrays.compressBound(source.options.pipeline, longest);
-        var digits: [32]u8 = undefined;
-        const width = std.fmt.printInt(&digits, try base64.encodedSize(longest), 10, .lower, .{});
+        var digits: [20]u8 = undefined;
+        const width = formatInteger(&digits, try base64.encodedSize(longest)).len;
         return .{ .source = .{ .payload = source, .text_length = null, .width = width } };
     }
     if (source.options.pipeline.compression() == .none) {
@@ -620,13 +621,10 @@ fn planStream(self: *Writer, stream: ValueStream) Error!Plan {
     // Only Numpress, refused above, takes a fixed point: the check `Builder.prepareStreamArray`
     // makes, for a stream built directly.
     if (stream.options.fixed_point != null) return error.UnexpectedFixedPoint;
-    const size: usize = switch (stream.primitive) {
-        inline else => |tag| @sizeOf(@typeInfo(@FieldType(arrays.Values, @tagName(tag))).pointer.child),
-    };
-    const bytes = std.math.mul(usize, stream.count, size) catch return error.LimitExceeded;
+    const bytes = std.math.mul(usize, stream.count, stream.primitive.size()) catch return error.LimitExceeded;
     if (!compressed) return .{ .stream = .{ .payload = stream, .text_length = try self.textLength(bytes) } };
-    var digits: [32]u8 = undefined;
-    const width = std.fmt.printInt(&digits, try base64.encodedSize(arrays.compressBound(pipeline, bytes)), 10, .lower, .{});
+    var digits: [20]u8 = undefined;
+    const width = formatInteger(&digits, try base64.encodedSize(arrays.compressBound(pipeline, bytes))).len;
     return .{ .stream = .{ .payload = stream, .text_length = null, .width = width } };
 }
 
@@ -639,9 +637,7 @@ fn writeStream(self: *Writer, stream: ValueStream) Error!void {
     var buffer: [3 * 4096]u8 = undefined;
     var out: Base64Out = .{ .engine = &self.engine, .writer = .{ .vtable = &Base64Out.vtable, .buffer = &buffer } };
     const compressor = if (stream.encoder) |encoder| try encoder.compressorFor(stream.options.pipeline) else null;
-    const size: usize = switch (stream.primitive) {
-        inline else => |tag| @sizeOf(@typeInfo(@FieldType(arrays.Values, @tagName(tag))).pointer.child),
-    };
+    const size = stream.primitive.size();
     const destination = if (compressor) |selected| switch (selected) {
         .zlib => |state| state.startWriter(&out.writer),
         // The count was checked against the record when the stream was planned.
@@ -657,9 +653,7 @@ fn writeStream(self: *Writer, stream: ValueStream) Error!void {
             inline else => |values| std.mem.sliceAsBytes(values),
         };
         if (self.engine.overlapsOutput(bytes)) return error.OverlappingBuffers;
-        const count = switch (piece) {
-            inline else => |values| values.len,
-        };
+        const count = bytes.len / size;
         if (count > stream.count - total) return try self.sizeError(error.CountMismatch, stream.count, total + count, .values);
         destination.writeAll(bytes) catch return out.failure orelse error.WriteFailed;
         total += count;
@@ -670,10 +664,7 @@ fn writeStream(self: *Writer, stream: ValueStream) Error!void {
     };
     out.writer.flush() catch return out.failure orelse error.WriteFailed;
     try self.engine.binaryEnd();
-    const end = self.engine.byteOffset() orelse return error.LimitExceeded;
-    self.source_text_length = end - start;
-    if (self.source_text_length > self.limits.text_bytes)
-        return try self.limitError(.array, .text_bytes, self.limits.text_bytes, self.source_text_length);
+    try self.endText(start);
 }
 
 // Streams a source as Base64 into the open binary element and records its text length.
@@ -694,6 +685,11 @@ fn writeSource(self: *Writer, source: arrays.Source) Error!void {
         out.writer.flush() catch return out.failure orelse error.WriteFailed;
         try self.engine.binaryEnd();
     }
+    try self.endText(start);
+}
+
+// Records the length of the Base64 text written since `start`, which was not known before.
+fn endText(self: *Writer, start: u64) Error!void {
     const end = self.engine.byteOffset() orelse return error.LimitExceeded;
     self.source_text_length = end - start;
     if (self.source_text_length > self.limits.text_bytes)
@@ -732,8 +728,8 @@ const Base64Out = struct {
 // Writes value over its placeholder of width digits, zero-padded: in the sink's buffer when
 // the placeholder is still there, otherwise at its file position.
 fn patchDigits(self: *Writer, offset: u64, value: usize, width: usize) Error!void {
-    var buffer: [32]u8 = undefined;
-    const text = buffer[0..std.fmt.printInt(&buffer, value, 10, .lower, .{})];
+    var buffer: [20]u8 = undefined;
+    const text = formatInteger(&buffer, value);
     // Only an undercounted bound could overflow the placeholder.
     if (text.len > width) return error.InvalidState;
     var padded = PLACEHOLDER.*;
@@ -801,8 +797,8 @@ fn writeArrayAttributes(self: *Writer, attrs: []const model.Attribute, text_leng
 }
 
 fn writeEncodedLength(self: *Writer, text_length: ?usize, width: usize) Error!?u64 {
-    var buffer: [32]u8 = undefined;
-    const value = if (text_length) |length| buffer[0..std.fmt.printInt(&buffer, length, 10, .lower, .{})] else PLACEHOLDER[0..width];
+    var buffer: [20]u8 = undefined;
+    const value = if (text_length) |length| formatInteger(&buffer, length) else PLACEHOLDER[0..width];
     try self.engine.attribute("encodedLength", value);
     if (text_length != null) return null;
     return (self.engine.byteOffset() orelse return error.LimitExceeded) - 1 - width;
@@ -1145,8 +1141,8 @@ fn writeIndex(self: *Writer, state: *Index) Error!void {
                     if (state.historical_ids.items[i].native_id) |id| try self.engine.attributeTrusted("nativeID", id, false);
                     if (state.historical_ids.items[i].spot_id) |id| try self.engine.attributeTrusted("spotID", id, false);
                 }
-                var text: [32]u8 = undefined;
-                try self.engine.text(text[0..std.fmt.printInt(&text, entry_offset, 10, .lower, .{})]);
+                var text: [20]u8 = undefined;
+                try self.engine.text(formatInteger(&text, entry_offset));
                 try self.engine.endElement();
             }
             try self.engine.endElement();
@@ -1154,8 +1150,8 @@ fn writeIndex(self: *Writer, state: *Index) Error!void {
     }
     try self.engine.endElement();
     try self.engine.startElement("indexListOffset");
-    var text: [32]u8 = undefined;
-    try self.engine.text(text[0..std.fmt.printInt(&text, offset, 10, .lower, .{})]);
+    var text: [20]u8 = undefined;
+    try self.engine.text(formatInteger(&text, offset));
     try self.engine.endElement();
     try self.engine.startElement("fileChecksum");
     try self.engine.text("");

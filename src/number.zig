@@ -1,11 +1,11 @@
 //! Strict decimal spellings shared by every format: XML Schema boolean, integer, and float lexical
 //! forms after surrounding white space is trimmed. No comma, hexadecimal, or digit separator is
-//! accepted; `cv` re-exports these functions.
+//! accepted. The module is internal; `cv` re-exports the parsers.
 
 const std = @import("std");
 
-/// The white space trimmed around a value: XML's, which also covers a text line's CR.
-const WHITESPACE = " \t\r\n";
+// The white space trimmed around a value: XML's, which also covers a text line's CR.
+pub const WHITESPACE = " \t\r\n";
 
 pub const ValueError = error{ MissingValue, EmptyValue, InvalidValue, Overflow };
 
@@ -60,6 +60,11 @@ pub fn parseFloat(comptime T: type, value: ?[]const u8) ValueError!T {
     const result = std.fmt.parseFloat(T, bytes) catch return error.InvalidValue;
     if (!std.math.isFinite(result)) return error.Overflow;
     return result;
+}
+
+// Writes an integer that a document states, such as a count, a length, or an offset.
+pub fn formatInteger(buffer: *[20]u8, value: u64) []const u8 {
+    return buffer[0..std.fmt.printInt(buffer, value, 10, .lower, .{})];
 }
 
 fn lexical(value: ?[]const u8) error{ MissingValue, EmptyValue }![]const u8 {

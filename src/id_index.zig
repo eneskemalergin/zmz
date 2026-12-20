@@ -110,7 +110,7 @@ pub const IdIndex = struct {
             const previous = &self.previous_numbers.?;
             self.encoded.appendAssumeCapacity(CHANGES);
             for (numbers.values[0..numbers.len], previous.values[0..numbers.len]) |value, before|
-                appendVarint(&self.encoded, zigzag(@as(i64, @intCast(value)) - @as(i64, @intCast(before))));
+                appendVarint(&self.encoded, changeOf(value, before));
             previous.* = numbers.*;
         } else {
             self.encoded.appendAssumeCapacity(WHOLE);
@@ -339,7 +339,7 @@ fn parseRun(run: []const u8) ?u64 {
 fn changesLength(numbers: *const Numbers, previous: *const Numbers) usize {
     var length: usize = 1;
     for (numbers.values[0..numbers.len], previous.values[0..numbers.len]) |value, before|
-        length += varintLength(zigzag(@as(i64, @intCast(value)) - @as(i64, @intCast(before))));
+        length += varintLength(changeOf(value, before));
     return length;
 }
 
@@ -362,8 +362,10 @@ fn wholeLength(len: usize) usize {
     return 1 + varintLength(len) + len;
 }
 
-fn zigzag(value: i64) u64 {
-    return @bitCast((value << 1) ^ (value >> 63));
+// An integer's change from the previous ID's, as it is stored: small for a small change either way.
+inline fn changeOf(value: u64, before: u64) u64 {
+    const change = @as(i64, @intCast(value)) - @as(i64, @intCast(before));
+    return @bitCast((change << 1) ^ (change >> 63));
 }
 
 fn unzigzag(value: u64) i64 {

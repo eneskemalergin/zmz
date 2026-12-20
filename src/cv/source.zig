@@ -1,13 +1,14 @@
 //! Defines source vocabulary identities, ordered parameters, and lexical values. Every slice
 //! borrows from its owner, and text keeps its source spelling.
 //!
-//! `XML_WHITESPACE`, `sameId`, and `idKey` are internal: the readers, the builder, and the resolver
-//! match group and declaration IDs with them.
+//! `XML_WHITESPACE`, `sameId`, `idKey`, `termNumber`, `referencedGroup`, and `nextEntry` are
+//! internal: the readers, the builder, and the resolver match IDs and terms and expand groups with
+//! them.
 
 const std = @import("std");
 const number = @import("../number.zig");
 
-pub const XML_WHITESPACE = " \t\r\n";
+pub const XML_WHITESPACE = number.WHITESPACE;
 
 /// Attribute text after XML normalization. Names may include a source prefix;
 /// `namespace_uri` identifies its namespace. Declarations use the XMLNS URI.
@@ -185,28 +186,30 @@ pub const EffectiveIterator = struct {
             const entry = &self.entries[self.position];
             self.position += 1;
             if (entry.* != .group_ref) return entry;
-            const id = entry.group_ref.ref orelse return error.MissingGroup;
-            if (entry.group_ref.position) |position| if (position < self.groups.len and sameId(id, self.groups[position].id)) {
-                self.expanded = self.groups[position].entries;
-                self.expanded_position = 0;
-                continue;
-            };
-            var found: ?[]const Entry = null;
-            for (self.groups) |group| {
-                try self.charge();
-                if (sameId(id, group.id)) {
-                    if (found != null) return error.DuplicateGroup;
-                    found = group.entries;
-                }
-            }
-            self.expanded = found orelse return error.MissingGroup;
+            self.expanded = try referencedGroup(entry.group_ref, self.groups, &self.remaining_work);
             self.expanded_position = 0;
         }
     }
 };
 
-// The iterator's next parameter where it lies in the inputs: internal, for the library's own
-// passes, which read a few of its fields.
+// The parameters of the group a reference names: the group at the reference's position when its ID
+// matches, and otherwise the one group with that ID, whose search spends a unit of `work` a group.
+pub fn referencedGroup(ref: GroupRef, groups: []const Group, work: *usize) ExpansionError![]const Entry {
+    const id = ref.ref orelse return error.MissingGroup;
+    if (ref.position) |position| if (position < groups.len and sameId(id, groups[position].id)) return groups[position].entries;
+    var found: ?[]const Entry = null;
+    for (groups) |group| {
+        if (work.* == 0) return error.ExpansionLimit;
+        work.* -= 1;
+        if (!sameId(id, group.id)) continue;
+        if (found != null) return error.DuplicateGroup;
+        found = group.entries;
+    }
+    return found orelse error.MissingGroup;
+}
+
+// The iterator's next parameter where it lies in the inputs, for the library's own passes, which
+// read a few of its fields.
 pub fn nextEntry(iterator: *EffectiveIterator) ExpansionError!?*const Entry {
     if (iterator.failed) |failure| return failure;
     return iterator.advance() catch |failure| {

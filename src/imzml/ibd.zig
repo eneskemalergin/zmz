@@ -5,9 +5,13 @@
 //! nothing of the file but its size, its stamp, and its first 16 bytes. Every read is checked
 //! against the file before any storage is sized, so a document cannot make a read allocate more
 //! than its bytes in the file can fill. Do not use one `Ibd` from two threads at once.
+//!
+//! `check`, `fill`, `expectDeclared`, and `Hasher` are internal: the readers and the writer of this
+//! namespace use them.
 
 const std = @import("std");
 const seekable = @import("../input.zig");
+const XML_WHITESPACE = @import("../cv/source.zig").XML_WHITESPACE;
 const zlib = @import("../binary/zlib.zig");
 const model = @import("../mzml/model.zig");
 const DecodedArrays = @import("../mzml/decoded_arrays.zig");
@@ -86,6 +90,13 @@ pub fn expect(self: *Ibd, declared: Uuid) error{PairMismatch}!void {
     return error.PairMismatch;
 }
 
+// `expect` for what a document declares: one that declares no UUID is `PairMismatch` too.
+pub fn expectDeclared(self: *Ibd, declared: ?Uuid) error{PairMismatch}!void {
+    if (declared) |value| return self.expect(value);
+    self.failure = Diagnostic.init(error.PairMismatch, .open, .document, .{ .pair = .{ .declared = null, .found = self.first } });
+    return error.PairMismatch;
+}
+
 /// Reads one array into `output`, replacing its earlier results, and returns the values, which
 /// last as that owner's arrays do; `output.get(0)` returns the same array. The narrow integer
 /// types are returned as `int32`. An array of no values is not read, wherever it says it lies.
@@ -121,18 +132,14 @@ pub fn verify(self: *Ibd, allocator: std.mem.Allocator, kind: ChecksumKind, text
         self.failure = Diagnostic.init(err, .verify, .binary, .none);
     };
     var declared: [32]u8 = undefined;
-    const digits = std.mem.trim(u8, text, " \t\r\n");
+    const digits = std.mem.trim(u8, text, XML_WHITESPACE);
     if (digits.len != 2 * kind.size()) return error.InvalidValue;
     const expected = std.fmt.hexToBytes(declared[0..kind.size()], digits) catch return error.InvalidValue;
 
     const buffer = try allocator.alloc(u8, 64 * 1024);
     defer allocator.free(buffer);
     try self.check(.verify);
-    var hasher: Hasher = switch (kind) {
-        .md5 => .{ .md5 = .init(.{}) },
-        .sha1 => .{ .sha1 = .{} },
-        .sha256 => .{ .sha256 = .init(.{}) },
-    };
+    var hasher: Hasher = .init(kind);
     var offset: u64 = 0;
     while (offset < self.size) {
         const piece = buffer[0..@min(buffer.len, self.size - offset)];
@@ -145,18 +152,27 @@ pub fn verify(self: *Ibd, allocator: std.mem.Allocator, kind: ChecksumKind, text
     if (!std.mem.eql(u8, expected, hasher.final(&digest))) return error.ChecksumMismatch;
 }
 
-const Hasher = union(ChecksumKind) {
+// The digest of a binary file while its bytes are read or written.
+pub const Hasher = union(ChecksumKind) {
     md5: std.crypto.hash.Md5,
     sha1: Sha1,
     sha256: std.crypto.hash.sha2.Sha256,
 
-    fn update(self: *Hasher, bytes: []const u8) void {
+    pub fn init(kind: ChecksumKind) Hasher {
+        return switch (kind) {
+            .md5 => .{ .md5 = .init(.{}) },
+            .sha1 => .{ .sha1 = .{} },
+            .sha256 => .{ .sha256 = .init(.{}) },
+        };
+    }
+
+    pub fn update(self: *Hasher, bytes: []const u8) void {
         switch (self.*) {
             inline else => |*state| state.update(bytes),
         }
     }
 
-    fn final(self: *Hasher, digest: *[32]u8) []const u8 {
+    pub fn final(self: *Hasher, digest: *[32]u8) []const u8 {
         switch (self.*) {
             .md5 => |*state| state.final(digest[0..16]),
             .sha1 => |*state| digest[0..20].* = state.finalResult(),
@@ -211,13 +227,11 @@ fn readInto(self: *Ibd, place: External, output: *DecodedArrays, source_position
     const count: usize = place.count;
     const narrow = std.math.mul(usize, count, place.storage.size()) catch return error.LengthOverflow;
     if (place.offset < HEADER_BYTES or place.offset > self.size or stored > self.size - place.offset) {
-        self.failure = Diagnostic.init(
-            if (place.offset < HEADER_BYTES) error.InvalidValue else error.TruncatedSource,
-            .read_array,
-            .binary,
-            .{ .place = .{ .offset = place.offset, .needed = stored, .size = self.size } },
-        );
-        return if (place.offset < HEADER_BYTES) error.InvalidValue else error.TruncatedSource;
+        const err = if (place.offset < HEADER_BYTES) error.InvalidValue else error.TruncatedSource;
+        self.failure = Diagnostic.init(err, .read_array, .binary, .{
+            .place = .{ .offset = place.offset, .needed = stored, .size = self.size },
+        });
+        return @as(ReadError!void, err);
     }
     if (place.compression == .zlib and narrow > stored *| MAX_EXPANSION) return error.DecodedSizeMismatch;
     const bytes = try output.beginValues(encoding, count, place.role, source_position);

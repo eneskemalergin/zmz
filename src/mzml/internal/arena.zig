@@ -31,6 +31,11 @@ const Chunk = struct {
     fn bytes(self: *Chunk) [*]u8 {
         return @ptrCast(self);
     }
+
+    // The whole chunk, as the child allocator gave it.
+    fn memory(self: *Chunk) []align(16) u8 {
+        return @alignCast(self.bytes()[0..self.size]);
+    }
 };
 
 const HEADER = std.mem.alignForward(usize, @sizeOf(Chunk), 16);
@@ -44,7 +49,7 @@ pub fn deinit(self: *Arena) void {
     var chunk = self.chunks;
     while (chunk) |current| {
         chunk = current.next;
-        self.freeChunk(current);
+        self.child.free(current.memory());
     }
     self.* = undefined;
 }
@@ -56,10 +61,10 @@ pub fn reset(self: *Arena, limit: usize) void {
     var chunk = newest.next;
     while (chunk) |current| {
         chunk = current.next;
-        self.freeChunk(current);
+        self.child.free(current.memory());
     }
     if (newest.size > limit) {
-        self.freeChunk(newest);
+        self.child.free(newest.memory());
         self.chunks = null;
     } else {
         newest.next = null;
@@ -144,8 +149,7 @@ fn allocInNewChunk(self: *Arena, len: usize, alignment: Alignment) ?[*]u8 {
 // growth is geometric, so a run of small requests past the end asks the child once, not once each.
 fn extend(self: *Arena, chunk: *Chunk, fits: usize) bool {
     const grown = @max(fits, chunk.size +| chunk.size / 2);
-    const memory: []align(16) u8 = @alignCast(chunk.bytes()[0..chunk.size]);
-    if (!self.child.resize(memory, grown)) return false;
+    if (!self.child.resize(chunk.memory(), grown)) return false;
     chunk.size = grown;
     return true;
 }
@@ -198,8 +202,7 @@ fn move(self: *Arena, chunk: *Chunk, start: usize, fits: usize, alignment: Align
     @branchHint(.cold);
     if (start != HEADER or alignment.toByteUnits() > 16) return null;
     const grown = @max(fits, chunk.size +| chunk.size / 2);
-    const memory: []align(16) u8 = @alignCast(chunk.bytes()[0..chunk.size]);
-    const moved: *Chunk = @ptrCast((self.child.remap(memory, grown) orelse return null).ptr);
+    const moved: *Chunk = @ptrCast((self.child.remap(chunk.memory(), grown) orelse return null).ptr);
     moved.size = grown;
     self.chunks = moved;
     self.end = fits;
@@ -211,11 +214,6 @@ fn free(context: *anyopaque, memory: []u8, alignment: Alignment, ret_addr: usize
     _ = ret_addr;
     const self: *Arena = @ptrCast(@alignCast(context));
     if (self.isLast(memory)) self.end -= memory.len;
-}
-
-fn freeChunk(self: *Arena, chunk: *Chunk) void {
-    const memory: []align(16) u8 = @alignCast(chunk.bytes()[0..chunk.size]);
-    self.child.free(memory);
 }
 
 // --- Tests ---

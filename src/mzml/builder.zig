@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
+const formatInteger = @import("../number.zig").formatInteger;
 const TextTable = @import("../text_table.zig").TextTable;
 const arrays = @import("../binary/arrays.zig");
 const encoding = @import("../binary/encoding.zig");
@@ -110,11 +111,12 @@ pub fn node(self: *Builder, source: model.Node) copy.Error!model.Node {
 
 /// Generates a schema list's count from its children and copies their complete content.
 pub fn list(self: *Builder, kind: model.Kind, children: []const model.Node) copy.Error!model.Node {
-    var count: [32]u8 = undefined;
-    return self.node(.{ .kind = kind, .attributes = &.{.{
-        .name = "count",
-        .value = count[0..std.fmt.printInt(&count, children.len, 10, .lower, .{})],
-    }}, .children = children });
+    var count: [20]u8 = undefined;
+    return self.node(.{
+        .kind = kind,
+        .attributes = &.{.{ .name = "count", .value = formatInteger(&count, children.len) }},
+        .children = children,
+    });
 }
 
 /// Constructs a `cv` declaration from explicit source identity and version fields. `id`,
@@ -160,23 +162,20 @@ pub fn record(
     if (binary_arrays.len != 0) {
         const array_nodes = try copier.alloc(model.Node, binary_arrays.len);
         for (binary_arrays, array_nodes) |array, *destination| destination.* = array.node;
-        var count_text: [32]u8 = undefined;
+        var count_text: [20]u8 = undefined;
         var list_node = try copier.node(.{
             .kind = .binary_data_array_list,
-            .attributes = &.{.{
-                .name = "count",
-                .value = count_text[0..std.fmt.printInt(&count_text, binary_arrays.len, 10, .lower, .{})],
-            }},
+            .attributes = &.{.{ .name = "count", .value = formatInteger(&count_text, binary_arrays.len) }},
         }, schema.MAX_DEPTH);
         list_node.children = array_nodes;
         record_children[children.len] = list_node;
     }
-    var index_text: [32]u8 = undefined;
-    var length_text: [32]u8 = undefined;
+    var index_text: [20]u8 = undefined;
+    var length_text: [20]u8 = undefined;
     var result = try copier.node(.{ .kind = kind, .attributes = &.{
         .{ .name = "id", .value = id },
-        .{ .name = "index", .value = index_text[0..std.fmt.printInt(&index_text, index, 10, .lower, .{})] },
-        .{ .name = "defaultArrayLength", .value = length_text[0..std.fmt.printInt(&length_text, default_length, 10, .lower, .{})] },
+        .{ .name = "index", .value = formatInteger(&index_text, index) },
+        .{ .name = "defaultArrayLength", .value = formatInteger(&length_text, default_length) },
     }, .params = params }, schema.MAX_DEPTH);
     result.children = record_children;
     return .{ .node = result, .id = result.attribute("id").?, .index = index, .default_array_length = default_length };
@@ -338,8 +337,8 @@ pub fn reencoding(self: *Builder, source: model.Header, targets: []const model.E
             replacements[next - source_groups.len] = .{ .source_id = group.id, .encoding = key, .id = id };
             next += 1;
         };
-        var count_buffer: [32]u8 = undefined;
-        const count_text = try copier.text(count_buffer[0..std.fmt.printInt(&count_buffer, total, 10, .lower, .{})]);
+        var count_buffer: [20]u8 = undefined;
+        const count_text = try copier.text(formatInteger(&count_buffer, total));
         const attributes = try copier.alloc(model.Attribute, list_node.attributes.len + 1);
         @memcpy(attributes[0..list_node.attributes.len], list_node.attributes);
         var found = false;
@@ -395,8 +394,8 @@ fn prepareArrayFromInner(
     _ = try reencodedParams(params, source.params, groups, target, replacements, params.len);
     for (params) |*entry| entry.* = try copier.entry(entry.*);
     const is_default = counted.is_default;
-    var array_length: [32]u8 = undefined;
-    const length_text = array_length[0..std.fmt.printInt(&array_length, values.len, 10, .lower, .{})];
+    var length_buffer: [20]u8 = undefined;
+    const length_text = formatInteger(&length_buffer, values.len);
     const add_array_length = !is_default and source.attribute("arrayLength") == null;
     const added: usize = @intFromBool(add_array_length);
     const attributes = try copier.alloc(
@@ -452,14 +451,15 @@ fn arrayMetadata(self: *Builder, comptime T: type, value_count: usize, options: 
     const is_default = isDefaultRole(options.role.accession.?);
     const primitive = encoding.primitiveTerm(encoding.Primitive.of(T));
     const codec = encoding.codecTerm(options.encoding.pipeline);
-    var count: [32]u8 = undefined;
-    var attrs = [_]model.Attribute{
-        .{ .name = "arrayLength", .value = count[0..std.fmt.printInt(&count, value_count, 10, .lower, .{})] },
-        .{ .name = "dataProcessingRef", .value = options.data_processing_ref orelse "" },
-    };
-    var attribute_count: usize = if (is_default) 0 else 1;
-    if (options.data_processing_ref != null) {
-        attrs[attribute_count] = attrs[1];
+    var length_text: [20]u8 = undefined;
+    var attrs: [2]model.Attribute = undefined;
+    var attribute_count: usize = 0;
+    if (!is_default) {
+        attrs[attribute_count] = .{ .name = "arrayLength", .value = formatInteger(&length_text, value_count) };
+        attribute_count += 1;
+    }
+    if (options.data_processing_ref) |ref| {
+        attrs[attribute_count] = .{ .name = "dataProcessingRef", .value = ref };
         attribute_count += 1;
     }
     const value: ?[]const u8 = if (options.empty_values) "" else null;
@@ -582,7 +582,7 @@ fn reencodedParams(
     for (params, 0..) |entry, position| {
         if (entry == .group_ref and (entry.group_ref.xml != null or replacements != null)) {
             const id = entry.group_ref.ref orelse return error.MissingGroup;
-            const entries = try referencedGroup(entry.group_ref, id, groups, &work);
+            const entries = try cv.referencedGroup(entry.group_ref, groups, &work);
             var retained = entry;
             if (changedGroupEncoding(entries, target)) |key| {
                 retained.group_ref.ref = replacement: {
@@ -608,22 +608,6 @@ fn reencodedParams(
         }
     }
     return result;
-}
-
-// The group a reference names, found as `cv.EffectiveIterator` finds it: the group at the
-// reference's position when its ID matches, otherwise the one group with that ID, a repeated ID
-// being `DuplicateGroup`. Each comparison spends one unit of `work`.
-fn referencedGroup(ref: cv.GroupRef, id: []const u8, groups: []const cv.Group, work: *usize) cv.ExpansionError![]const cv.Entry {
-    if (ref.position) |hint| if (hint < groups.len and cv.sameId(id, groups[hint].id)) return groups[hint].entries;
-    var found: ?[]const cv.Entry = null;
-    for (groups) |group| {
-        if (work.* == 0) return error.ExpansionLimit;
-        work.* -= 1;
-        if (!cv.sameId(id, group.id)) continue;
-        if (found != null) return error.DuplicateGroup;
-        found = group.entries;
-    }
-    return found orelse error.MissingGroup;
 }
 
 fn makeCopier(self: *Builder) copy.Copier {

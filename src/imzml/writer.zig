@@ -22,11 +22,11 @@
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
+const formatInteger = @import("../number.zig").formatInteger;
 const arrays = @import("../binary/arrays.zig");
 const encoding = @import("../binary/encoding.zig");
 const model = @import("../mzml/model.zig");
 const MzmlWriter = @import("../mzml/writer.zig");
-const Sha1 = @import("../binary/sha1.zig").Sha1;
 const Diagnostic = @import("diagnostic.zig");
 const External = @import("external.zig");
 const Ibd = @import("ibd.zig");
@@ -66,7 +66,7 @@ options: Options,
 id: Uuid,
 // Edited copies of the caller's nodes, for one call.
 scratch: std.heap.ArenaAllocator,
-hasher: Hasher,
+hasher: Ibd.Hasher,
 // Bytes written to the binary file so far, which is where the next array starts.
 written: u64 = 0,
 // In continuous mode, the first spectrum's m/z array: its place and its bytes, to compare with.
@@ -79,33 +79,6 @@ failure: ?Diagnostic = null,
 refusal: ?Diagnostic = null,
 /// Set while a public call runs, so that a call made from the caller's code it runs is refused.
 active: bool = false,
-
-const Hasher = union(enum) {
-    md5: std.crypto.hash.Md5,
-    sha1: Sha1,
-
-    fn update(self: *Hasher, bytes: []const u8) void {
-        switch (self.*) {
-            inline else => |*state| state.update(bytes),
-        }
-    }
-
-    // The digest as lower-case hexadecimal digits.
-    fn finalText(self: *Hasher, text: *[40]u8) []const u8 {
-        switch (self.*) {
-            .md5 => |*state| {
-                var digest: [16]u8 = undefined;
-                state.final(&digest);
-                text[0..32].* = std.fmt.bytesToHex(digest, .lower);
-                return text[0..32];
-            },
-            .sha1 => |*state| {
-                text.* = std.fmt.bytesToHex(state.finalResult(), .lower);
-                return text;
-            },
-        }
-    }
-};
 
 /// Takes the document's file writer, at offset zero of an empty file, and the binary file's
 /// writer. Nothing is written until `writeHeader`. Call deinit even after a failure.
@@ -126,7 +99,7 @@ pub fn init(allocator: std.mem.Allocator, document: *std.Io.File.Writer, binary:
         .options = options,
         .id = id,
         .scratch = .init(allocator),
-        .hasher = if (options.checksum == .md5) .{ .md5 = .init(.{}) } else .{ .sha1 = .{} },
+        .hasher = .init(options.checksum),
     };
 }
 
@@ -345,7 +318,7 @@ pub fn writeSpectrum(
                 .offset = offset,
                 .count = bytes.len / primitive.size(),
                 .encoded_length = bytes.len,
-                .storage = storageOf(primitive),
+                .storage = External.storageOf(primitive),
                 .compression = .none,
                 .role = declared.role,
             };
@@ -440,8 +413,10 @@ pub fn finish(self: *Writer) Error!void {
     errdefer |err| self.refuse(err, .finish, null);
     if (self.phase != .header and self.phase != .spectra) return error.InvalidState;
     if (self.phase == .spectra) self.inner.endList() catch |err| return try self.failDocument(err, .finish);
-    var text: [40]u8 = undefined;
-    self.inner.patchMarked(self.hasher.finalText(&text)) catch |err| return try self.failDocument(err, .finish);
+    var digest: [32]u8 = undefined;
+    var text: [2 * digest.len]u8 = undefined;
+    const checksum = std.fmt.bufPrint(&text, "{x}", .{self.hasher.final(&digest)}) catch unreachable;
+    self.inner.patchMarked(checksum) catch |err| return try self.failDocument(err, .finish);
     self.inner.finish() catch |err| return try self.failDocument(err, .finish);
     self.phase = .done;
 }
@@ -460,15 +435,6 @@ fn append(self: *Writer, bytes: []const u8) std.Io.Writer.Error!void {
 fn bytesOf(values: arrays.Values) []const u8 {
     return switch (values) {
         inline else => |slice| std.mem.sliceAsBytes(slice),
-    };
-}
-
-fn storageOf(primitive: model.Primitive) External.Storage {
-    return switch (primitive) {
-        .float32 => .float32,
-        .float64 => .float64,
-        .int32 => .int32,
-        .int64 => .int64,
     };
 }
 
@@ -587,7 +553,7 @@ fn withVocabulary(arena: std.mem.Allocator, list: model.Node) (std.mem.Allocator
     children[list.children.len] = .{ .kind = .cv, .attributes = &VOCABULARY };
     result.children = children;
     var buffer: [20]u8 = undefined;
-    const count = try arena.dupe(u8, buffer[0..std.fmt.printInt(&buffer, children.len, 10, .lower, .{})]);
+    const count = try arena.dupe(u8, formatInteger(&buffer, children.len));
     result.attributes = try withAttribute(arena, list.attributes, "count", count, null);
     return result;
 }

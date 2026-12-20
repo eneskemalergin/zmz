@@ -207,15 +207,20 @@ fn run(self: *Reader, start_which: Which) Error!bool {
             const end: usize = if (available[at] == '\r' and available[at + 1] == '\n') at + 2 else at + 1;
             if (end - position > self.options.limits.line_bytes) return self.lineLimit(end - position);
             const part = self.partOf(which);
-            const part_start = part.bytes.items.len + position;
-            const line: RawLine = .{ .text = available[position..at], .part_start = part_start, .line_end = part_start + (end - position), .input_offset = self.offset, .number = self.line_number };
+            const line = self.rawLine(available[position..at], part.bytes.items.len + position, end - position);
             // The header's first marker starts a block in `current`, so copy what came before it.
             if (which == .head and Block.classify(stripBom(line).text, false) == .begin) {
                 try self.copy(which, available[0..position]);
                 _ = self.head.finish();
                 self.current.reset(true, line.number, line.input_offset);
                 self.advance(end - position);
-                _ = try self.addLine(&self.current, .{ .text = line.text, .part_start = 0, .line_end = end - position, .input_offset = line.input_offset, .number = line.number });
+                _ = try self.addLine(&self.current, .{
+                    .text = line.text,
+                    .part_start = 0,
+                    .line_end = end - position,
+                    .input_offset = line.input_offset,
+                    .number = line.number,
+                });
                 try self.copy(.current, available[position..end]);
                 self.input.toss(end);
                 self.stage = .in_block;
@@ -271,6 +276,11 @@ const RawLine = struct {
     number: u64,
 };
 
+// The next line, of `len` bytes with its ending, which the part's bytes hold from `start` on.
+inline fn rawLine(self: *const Reader, text: []const u8, start: usize, len: usize) RawLine {
+    return .{ .text = text, .part_start = start, .line_end = start + len, .input_offset = self.offset, .number = self.line_number };
+}
+
 const Continued = union(enum) { more, eof, line: RawLine };
 
 // Reads more of the pending line; a line once its end is found.
@@ -321,7 +331,7 @@ fn extendPending(self: *Reader, which: Which, available: []const u8, take: usize
 
 fn takePending(self: *Reader, part: *Part, start: usize, text_end: usize) RawLine {
     const line_len = part.bytes.items.len - start;
-    const line: RawLine = .{ .text = part.bytes.items[start..text_end], .part_start = start, .line_end = part.bytes.items.len, .input_offset = self.offset, .number = self.line_number };
+    const line = self.rawLine(part.bytes.items[start..text_end], start, line_len);
     self.pending = null;
     self.pending_cr = false;
     self.advance(line_len);
@@ -355,8 +365,13 @@ fn handle(self: *Reader, which: *Which, line: RawLine) Error!bool {
         self.current.reset(true, line.number, line.input_offset);
         try self.current.bytes.appendSlice(self.allocator, head.bytes.items[line.part_start..line.line_end]);
         head.bytes.shrinkRetainingCapacity(line.part_start);
-        const moved: RawLine = .{ .text = self.current.bytes.items[0..line.text.len], .part_start = 0, .line_end = line.line_end - line.part_start, .input_offset = line.input_offset, .number = line.number };
-        _ = try self.addLine(&self.current, moved);
+        _ = try self.addLine(&self.current, .{
+            .text = self.current.bytes.items[0..line.text.len],
+            .part_start = 0,
+            .line_end = line.line_end - line.part_start,
+            .input_offset = line.input_offset,
+            .number = line.number,
+        });
         _ = head.finish();
         which.* = .current;
         self.stage = .in_block;

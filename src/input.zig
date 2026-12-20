@@ -10,6 +10,33 @@ pub const Source = union(enum) {
     file: struct { handle: std.Io.File, io: std.Io },
 };
 
+// The forward input an index is built from: the bytes themselves, or a file read through `buffer`.
+// Its reader points into it, so it stays where it was made.
+pub const Stream = union(enum) {
+    bytes: std.Io.Reader,
+    file: std.Io.File.Reader,
+
+    pub const BUFFER_BYTES = 64 * 1024;
+
+    pub fn init(source: Source, buffer: []u8) Stream {
+        switch (source) {
+            .bytes => |bytes| return .{ .bytes = .fixed(bytes) },
+            .file => |file| {
+                var opened = file.handle.reader(file.io, buffer);
+                opened.mode = .positional_simple;
+                return .{ .file = opened };
+            },
+        }
+    }
+
+    pub fn reader(self: *Stream) *std.Io.Reader {
+        return switch (self.*) {
+            .bytes => |*bytes| bytes,
+            .file => |*file| &file.interface,
+        };
+    }
+};
+
 /// The stat of a file source (null for bytes); a source that is not a regular file is refused.
 pub fn stamp(source: Source) (std.Io.File.StatError || error{UnsupportedSource})!?std.Io.File.Stat {
     const stat = switch (source) {

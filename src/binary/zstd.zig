@@ -39,6 +39,8 @@ pub const Decoder = struct {
 
     /// As `decompress`, with these tables.
     pub fn decode(self: *Decoder, output: []u8, source: []const u8) DecompressError![]u8 {
+        if (overlaps(output, source)) return error.OverlappingBuffers;
+        if (zlib.zstdFast(output, source)) |result| return result;
         return decodeWith(self.state, output, source);
     }
 };
@@ -51,10 +53,10 @@ pub fn decompress(output: []u8, source: []const u8) DecompressError![]u8 {
     // The x86-64-v3 decoder keeps its own tables on its stack, so these are reserved only when
     // it does not run, never both.
     if (zlib.zstdFast(output, source)) |result| return result;
-    return decodePortable(output, source);
+    return decodeOnStack(output, source);
 }
 
-noinline fn decodePortable(output: []u8, source: []const u8) DecompressError![]u8 {
+noinline fn decodeOnStack(output: []u8, source: []const u8) DecompressError![]u8 {
     var state: zipir.zstd.SliceDecoder = .{};
     return decodeWith(&state, output, source);
 }
@@ -115,11 +117,7 @@ pub const Compressor = struct {
     /// Destination must not call this compressor while it writes.
     pub fn startWriter(self: *Compressor, destination: *std.Io.Writer, size: ?u64) std.Io.Writer.Error!*std.Io.Writer {
         self.open = .none;
-        try self.state.init(destination, .{ .preset = switch (self.preset) {
-            .fast => .fast,
-            .even => .even,
-            .dense => .dense,
-        } });
+        try self.state.init(destination, .{ .preset = zlib.presetOf(self.preset) });
         if (size) |bytes| self.state.pledge(bytes);
         self.open = .writer;
         return &self.state.writer;
@@ -161,9 +159,6 @@ const BLOCK_MAX = 128 * 1024;
 const BLOCK_PARTS = 16;
 
 fn decodeWith(state: *zipir.zstd.SliceDecoder, output: []u8, source: []const u8) DecompressError![]u8 {
-    if (overlaps(output, source)) return error.OverlappingBuffers;
-    // The x86-64-v3 build of the same decoder, where the CPU runs it (see zlib.zig).
-    if (zlib.zstdFast(output, source)) |result| return result;
     const length = state.decode(source, output) catch |err| return switch (err) {
         error.Truncated => error.TruncatedInput,
         error.DictionaryUnsupported => error.UnsupportedDictionary,

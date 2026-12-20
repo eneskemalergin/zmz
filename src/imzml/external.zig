@@ -3,6 +3,9 @@
 //! The place comes from the array's own imaging terms and never from `arrayLength`,
 //! `defaultArrayLength`, or `encodedLength`, which an imzML document writes as zero. Nothing here
 //! reads the binary file or checks a place against it.
+//!
+//! `declared`, `Declared`, `storageOf`, and `refuseInline` are internal: the readers and the writer
+//! of this namespace use them.
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
@@ -155,6 +158,24 @@ pub fn byteLength(self: External) error{ MissingValue, LengthOverflow }!u64 {
     return std.math.mul(u64, self.count, self.storage.size()) catch error.LengthOverflow;
 }
 
+// How values of one of mzML's types are stored.
+pub fn storageOf(primitive: model.Primitive) Storage {
+    return switch (primitive) {
+        .float32 => .float32,
+        .float64 => .float64,
+        .int32 => .int32,
+        .int64 => .int64,
+    };
+}
+
+// An array with a place in the binary file has no values in the document: two sources of values for
+// one array cannot both be right.
+pub fn refuseInline(array: model.Node) error{InvalidStructure}!void {
+    const binary = array.child(.binary) orelse return;
+    const text = binary.text orelse return;
+    if (std.mem.trim(u8, text, cv.XML_WHITESPACE).len != 0) return error.InvalidStructure;
+}
+
 // What an accession declares about how an array is stored. A type or compression that cannot be
 // read from a binary file is `unsupported`.
 const Term = union(enum) { other, storage: Storage, compression: Compression, unsupported };
@@ -166,12 +187,7 @@ fn termOf(accession: cv.Accession) Term {
         else => .other,
     };
     return switch (encoding.encodingTerm(accession.raw) orelse return .other) {
-        .primitive => |primitive| .{ .storage = switch (primitive) {
-            .float32 => .float32,
-            .float64 => .float64,
-            .int32 => .int32,
-            .int64 => .int64,
-        } },
+        .primitive => |primitive| .{ .storage = storageOf(primitive) },
         .compression => |pipeline| switch (pipeline) {
             .none => .{ .compression = .none },
             .zlib => .{ .compression = .zlib },

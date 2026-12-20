@@ -122,20 +122,11 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     const buffer_bytes: usize = if (options.policy == .open_embedded) HEADER_BUFFER_BYTES else BUFFER_BYTES;
     const buffer: []u8 = if (source == .file) try allocator.alloc(u8, buffer_bytes) else &.{};
     defer allocator.free(buffer);
-    var fixed = std.Io.Reader.fixed(if (source == .bytes) source.bytes else &.{});
-    var file_reader: std.Io.File.Reader = undefined;
-    const input = switch (source) {
-        .bytes => &fixed,
-        .file => |file| blk: {
-            file_reader = file.handle.reader(file.io, buffer);
-            file_reader.mode = .positional_simple;
-            break :blk &file_reader.interface;
-        },
-    };
+    var input: seekable.Stream = .init(source, buffer);
     var reader_options = options.reader;
     reader_options.payload = .skip;
     reader_options.retain_index = false;
-    var reader = try Engine.init(allocator, input, reader_options);
+    var reader = try Engine.init(allocator, input.reader(), reader_options);
     defer reader.deinit();
     errdefer if (self.failure == null) {
         self.failure = reader.diagnostic();
@@ -171,7 +162,7 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     }
     // All entries are in: what the lists and tables left for more goes back.
     self.entry_list.shrinkAndFree(allocator, self.entry_list.items.len);
-    for (&self.ids) |*ids| ids.trim(allocator) catch return try self.limitError(.id_search, text_table.MAX_STEPS, null);
+    for (&self.ids) |*ids| ids.trim(allocator) catch |err| return try self.idError(err);
     self.metadata = owned.Header.init(
         allocator,
         source_header.*,
@@ -304,10 +295,7 @@ fn addEntry(self: *IndexedReader, kind: model.Kind, start: u64, end: u64) Error!
     if (self.entry_list.items.len == 0) self.chromatograms_first = kind == .chromatogram;
     try self.entry_list.ensureUnusedCapacity(self.allocator, 1);
     try self.entry_id.ensureTotalCapacity(self.allocator, @max(self.ids[k].longest, self.pending_id.items.len));
-    self.ids[k].add(self.allocator, self.pending_id.items, self.pending.?) catch |err| switch (err) {
-        error.LimitExceeded => return try self.limitError(.id_search, text_table.MAX_STEPS, null),
-        else => |other| return @as(Error!void, other),
-    };
+    self.ids[k].add(self.allocator, self.pending_id.items, self.pending.?) catch |err| return try self.idError(err);
     self.pending = null;
     self.entry_list.appendAssumeCapacity(.of(start, end));
     self.counts[k] += 1;
@@ -323,10 +311,7 @@ fn expectEntries(self: *IndexedReader, k: usize, more: u64) Error!void {
     const room = self.options.records - self.entry_list.items.len;
     const expected = @min(more, room, self.remaining / (@sizeOf(Stored) + 16));
     try self.entry_list.ensureTotalCapacityPrecise(self.allocator, self.entry_list.items.len + expected);
-    self.ids[k].expect(self.allocator, expected) catch |err| switch (err) {
-        error.LimitExceeded => return try self.limitError(.id_search, text_table.MAX_STEPS, null),
-        error.OutOfMemory => return error.OutOfMemory,
-    };
+    self.ids[k].expect(self.allocator, expected) catch |err| return try self.idError(err);
 }
 
 fn captureAncestors(self: *IndexedReader, reader: *Engine, k: usize) Error!FragmentAncestors {
@@ -969,6 +954,13 @@ fn capture(self: *IndexedReader, err: Error, stage: Diagnostic.Stage, detail: Di
 fn limitError(self: *IndexedReader, name: Diagnostic.Limit, maximum: usize, needed: ?usize) Error!noreturn {
     self.capture(error.LimitExceeded, .index, .{ .limit = .{ .name = name, .maximum = maximum, .needed = needed } });
     return error.LimitExceeded;
+}
+
+// A failure of a kind's ID index, whose one limit is the steps a search takes. Out of line, as every
+// entry passes a call of it.
+noinline fn idError(self: *IndexedReader, err: IdIndex.AddError) Error!noreturn {
+    if (err == error.LimitExceeded) return self.limitError(.id_search, text_table.MAX_STEPS, null);
+    return err;
 }
 
 fn attributeError(self: *IndexedReader, attribute: Diagnostic.Attribute) Error!noreturn {

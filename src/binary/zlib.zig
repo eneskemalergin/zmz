@@ -6,6 +6,9 @@
 //! x86-64-v3 (`kernel_options.as_object`), where the `fast` functions are exported; the module
 //! declares them and calls them on CPUs with those features, and runs its own zipir build
 //! elsewhere. Only C types cross between the two compilations, so no Zig struct layout is shared.
+//!
+//! `gzip.Decompressor.behind`, `presetOf`, and `zstdFast` are internal: the readers find the cause of
+//! a failed read with the first, and `zstd.zig` uses the others.
 
 const std = @import("std");
 const zipir = @import("zipir");
@@ -28,7 +31,7 @@ pub const CompressError = error{ OutputTooSmall, OverlappingBuffers };
 /// between zipir versions; they always decode to the same values.
 pub const Preset = enum { fast, even, dense };
 
-fn presetOf(preset: Preset) zipir.Preset {
+pub fn presetOf(preset: Preset) zipir.Preset {
     return switch (preset) {
         .fast => .fast,
         .even => .even,
@@ -279,8 +282,8 @@ pub const gzip = struct {
             _ = self.state.reader.discardRemaining() catch return self.failure().?;
         }
 
-        /// Internal: the decompressor a reader has in its options, when the reader's input is the
-        /// one it returned, and otherwise null, so that a caller may pass it for a plain file too.
+        // The decompressor a reader has in its options, when the reader's input is the one it
+        // returned, and otherwise null, so that a caller may pass it for a plain file too.
         pub fn behind(input: *const std.Io.Reader, given: ?*Self) ?*Self {
             const self = given orelse return null;
             return if (self.options != null and input == &self.state.reader) self else null;
@@ -521,8 +524,8 @@ fn useFast() bool {
     return FAST_LINKED and core.hasX86_64V3();
 }
 
-/// Internal: decodes a whole Zstandard payload with the x86-64-v3 object when this CPU runs it,
-/// for `zstd.zig`; null otherwise. Same results as zstd's own slice decoder.
+// Decodes a whole Zstandard payload with the x86-64-v3 object when this CPU runs it; null otherwise.
+// Same results as zstd's own slice decoder.
 pub fn zstdFast(output: []u8, source: []const u8) ?(DecompressError![]u8) {
     // FAST_LINKED first, at compile time, so builds without the object never reference it.
     if (!FAST_LINKED or !useFast()) return null;

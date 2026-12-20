@@ -30,9 +30,6 @@ pub const Options = struct {
 pub const Error = Reader.Error || std.Io.File.StatError || std.Io.File.ReadPositionalError ||
     error{ InvalidOptions, UnsupportedSource, StaleSource, AmbiguousId };
 
-// Input buffer size for a source file.
-const BUFFER_BYTES = 64 * 1024;
-
 // Offsets and line numbers take 48 bits, which `buildReporting` checks the source's size against.
 const Entry = packed struct(u128) { offset: u48, first_line: u48, len: u32 };
 
@@ -97,19 +94,10 @@ fn buildReporting(allocator: std.mem.Allocator, source: Source, options: Options
     errdefer failure.* = self.failure;
     if (self.size > std.math.maxInt(u48)) return error.LimitExceeded;
 
-    const buffer: []u8 = if (source == .file) try allocator.alloc(u8, BUFFER_BYTES) else &.{};
+    const buffer: []u8 = if (source == .file) try allocator.alloc(u8, seekable.Stream.BUFFER_BYTES) else &.{};
     defer allocator.free(buffer);
-    var fixed = std.Io.Reader.fixed(if (source == .bytes) source.bytes else &.{});
-    var file_reader: std.Io.File.Reader = undefined;
-    const input = switch (source) {
-        .bytes => &fixed,
-        .file => |file| blk: {
-            file_reader = file.handle.reader(file.io, buffer);
-            file_reader.mode = .positional_simple;
-            break :blk &file_reader.interface;
-        },
-    };
-    var reader = Reader.init(allocator, input, .{ .limits = options.limits }) catch return error.InvalidOptions;
+    var input: seekable.Stream = .init(source, buffer);
+    var reader = Reader.init(allocator, input.reader(), .{ .limits = options.limits }) catch return error.InvalidOptions;
     defer reader.deinit();
     errdefer if (self.failure == null) {
         self.failure = reader.diagnostic();
