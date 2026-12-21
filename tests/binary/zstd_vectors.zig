@@ -1,6 +1,6 @@
-//! Zstandard array vectors for the tests, written by libzstd 1.6.0 (Python's compression.zstd)
-//! and pynumpress 0.1.5 (the C++ MS-Numpress), so no byte comes from zipir or zmz. Shuffled
-//! payloads hold plane i, byte i (little-endian) of every value, before compression.
+//! Zstandard array vectors for the tests, written by libzstd 1.6.0 (Python's compression.zstd) and
+//! pynumpress 0.1.5 (the C++ MS-Numpress), so no byte comes from zipir or zmz. Shuffled payloads
+//! hold plane i, byte i (little-endian) of every value, before compression.
 
 pub const F64_VALUES = [_]f64{ 400.0, 1424.0625, 2448.125, 3472.1875, 4496.25, 5520.3125, 6544.375, 400.4375, 1424.5, 2448.5625, 3472.625, 4496.6875, 5520.75, 6544.8125, 400.875, 1424.9375, 2449.0, 3473.0625, 4497.125, 5521.1875, 6545.25, 401.3125, 1425.375, 2449.4375, 3473.5, 4497.5625, 5521.625, 6545.6875, 401.75, 1425.8125, 2449.875, 3473.9375, 4498.0, 5522.0625, 6546.125, 402.1875, 1426.25, 2450.3125, 3474.375, 4498.4375, 5522.5, 6546.5625, 402.625, 1426.6875, 2450.75, 3474.8125, 4498.875, 5522.9375, 6547.0, 403.0625, 1427.125, 2451.1875, 3475.25, 4499.3125, 5523.375, 6547.4375, 403.5, 1427.5625, 2451.625, 3475.6875, 4499.75, 5523.8125, 6547.875, 403.9375, 1428.0, 2452.0625, 3476.125, 4500.1875, 5524.25, 6548.3125, 404.375, 1428.4375, 2452.5, 3476.5625, 4500.625, 5524.6875, 6548.75, 404.8125, 1428.875, 2452.9375, 3477.0, 4501.0625, 5525.125, 6549.1875, 405.25, 1429.3125, 2453.375, 3477.4375, 4501.5, 5525.5625, 6549.625, 405.6875, 1429.75, 2453.8125, 3477.875, 4501.9375 };
 pub const F64_ZSTD = "KLUv/WQAAtUGAHJKKC2Qpzq/6nznq1Ib9hGbypLAjCa/U6Y4GJXUf42KWL/6UJxjyy233C4OJCgoPgX+1XD6yTrwg6XzSt/gDJWqXRGJ78JEeM9GHbHCD2hRc42CHOrIjwv+Ix9PcEeVySw605EHs5FxeBvbTIOX6KyYZ2wBL1hjCMZ3eQJneJYufAXm4vKLulpphQNeAb7XJc4lvQFYCY6gEoLGj3rXkuvN3S3mYKgQaPzwlTEQEMT2QlV2TCtQtAcd6TC95JSiSEmoudPZZRO/tit2V/Zi4+253Xhv+aQnANgWa2yKsg==";

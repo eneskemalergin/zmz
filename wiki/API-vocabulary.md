@@ -248,6 +248,7 @@ pub const Identity = struct {
 
 - **`lookup`** finds a term by its accession or by an alternate one, and says which.
 - **`isA`** is true for the term itself and for everything above it.
+- **`valueTypes`** follows `has_value_type` from a term to the types its value may have, such as `xsd:float`, and fills `output` with them.
 - **`count`** and **`term(i)`** walk all terms in the order of their accessions.
 - **`parseObo`** reads an OBO file of up to 32 MiB. It borrows the strings of `identity`, which must outlive the result, and copies the rest. Hand `parsed.vocabulary` to a resolver. `namespace` is the prefix of its accessions, such as `IMS`, and `uri`, `declaration_uris`, and the names are how files declare it. A `source_version` that you set must match the file.
 - `Identity` has more fields that record where a vocabulary came from: `repository`, `commit`, `path`, `retrieved`, `license`, `attribution`, `sha256`, `artifact_version`, and `counts`. All have defaults.
@@ -289,5 +290,6 @@ pub const Relationship = struct { kind: []const u8, target: Target, modifiers: [
 
 - Every iterator has a `next()` that returns null at the end, and nothing here allocates. A `TermIterator` gives terms, a `StringIterator` text (`?[]const u8`), and a `TextIterator` a `Text`. A term is valid as long as its vocabulary.
 - **`parents`** and **`ancestors`** follow `is_a`. **`targets("has_units")`** lists the units a term may have: `next()` gives their accessions, `nextTarget()` also the terms, null for one the vocabulary does not hold.
+- **`firstRelease`** and **`obsoleteSince`** are null for what was so before the first release on record, and in a vocabulary without a history.
 - **`formerNames`** gives each earlier name with its `last_release`.
 - **`fields`** lists the stanza of an OBO file as written. It is empty for the bundled vocabularies.

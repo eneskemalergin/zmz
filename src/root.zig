@@ -1,6 +1,8 @@
-//! Exposes the package's format modules and the modules they share. Targets are little-endian and
-//! 64-bit: array bytes are used in place, with no byte swapping, and any size or offset a file
-//! gives fits a `usize`.
+//! The package: its formats `mzml`, `mgf`, and `imzml`, the modules they share, which `mzml`
+//! re-exports as the same declarations, and the `version` that `build.zig.zon` declares.
+//!
+//! Targets are little-endian and 64-bit: the bytes of arrays are used in place, and any size or
+//! offset that a file gives fits a `usize`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -9,7 +11,6 @@ pub const mzml = @import("mzml/mzml.zig");
 pub const mgf = @import("mgf/mgf.zig");
 pub const imzml = @import("imzml/imzml.zig");
 
-// Shared by every format; `zmz.mzml` re-exports the same declarations, which its types use.
 pub const cv = @import("cv/cv.zig");
 pub const base64 = @import("binary/base64.zig");
 pub const zlib = @import("binary/zlib.zig");
@@ -18,7 +19,6 @@ pub const numpress = @import("binary/numpress.zig");
 pub const arrays = @import("binary/arrays.zig");
 pub const sha1 = @import("binary/sha1.zig");
 
-/// The package version, as build.zig.zon declares it.
 pub const version: std.SemanticVersion = std.SemanticVersion.parse(@import("package_options").version) catch
     @compileError("build.zig.zon's version is not a semantic version");
 

@@ -260,7 +260,7 @@ zmz writes well-formed XML with an index that is right, and refuses an element w
 - **`prepareArray` encodes nothing.** It returns the array's metadata and a payload that borrows your values, and the writer encodes while it writes. So the values and the encoder stay as they are until the record is written, and only then may the builder and the encoder be reset.
 - **The role and its unit are yours to state.** zmz does not guess that an `f64` array is m/z.
 - **`builder.record` checks lengths:** each default array (m/z, intensity, time) must have `defaultArrayLength` values.
-- **Lengths of the text** (`encodedLength`) are computed from what is written, whatever the metadata says.
+- **Lengths of the text** (`encodedLength`) are computed from what is written, whatever the metadata says. A file gets the length of a compressed array after its text, in a field as wide as the longest text could need, so it may start with zeros.
 
 ## Three kinds of output
 

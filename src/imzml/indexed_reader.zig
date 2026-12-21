@@ -1,15 +1,11 @@
 //! Finds the spectra of an imzML pair by pixel and reads their arrays from the binary file alone.
 //!
-//! `build` reads the document once and keeps, for every spectrum, its position and the places of
-//! its m/z array and its intensity array: 51 bytes a spectrum. A lookup is a binary search, and a
-//! read is one positional read for each array. Arrays of other roles, chromatograms, and arrays
-//! kept in the document as Base64 text are not in the index; `record` returns a spectrum's
-//! metadata, from which they can be read.
+//! `build` reads the document once and keeps each spectrum's position and the places of its m/z and
+//! intensity arrays. Other arrays, arrays kept in the document, and chromatograms are not in the
+//! index; `record` returns a spectrum's metadata, from which they can be read.
 //!
-//! The index borrows both sources until deinit. Do not copy it, and do not use one index from
-//! two threads at once: reads share its report and the binary file's. A read or `record` made
-//! while another runs, from the caller's allocator, returns `InvalidState` and changes nothing,
-//! the report included.
+//! The index borrows both sources until `deinit`, must not be copied, and serves one thread. A call
+//! made while another runs, as from the allocator, returns `InvalidState` and changes nothing.
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
@@ -31,33 +27,21 @@ const IndexedReader = @This();
 pub const Source = seekable.Source;
 
 pub const Options = struct {
-    /// Whether the document's UUID must equal the binary file's first 16 bytes, as the forward
-    /// reader checks it.
     uuid: enum { check, ignore } = .check,
-    /// The most spectra the index holds.
     records: usize = 4_000_000,
-    /// Bounds the index's rows, 51 bytes a spectrum.
     index_bytes: usize = 256 * 1024 * 1024,
-    /// The document's limits. `payload` and `array_selector` are not used: every array's terms
-    /// are read.
     reader: StreamReader.Options = .{},
 };
 
-/// The array of a spectrum that the index holds a place for.
 pub const Role = enum { mz, intensity };
 
-/// The smallest and largest coordinates among the spectra that have a position; `z` is null when
-/// none of them has one.
 pub const Bounds = struct { x: [2]u32, y: [2]u32, z: ?[2]u32 };
 
 pub const Error = StreamReader.Error || MzmlIndex.Error || Ibd.ReadError || External.Error || owned.Error ||
     error{ PairMismatch, RepeatedArray };
 
-/// Bytes charged to `index_bytes` for one spectrum: its row and its place in the search order.
 pub const ROW_BYTES = 51;
 
-// One spectrum. Each array's place is three columns and a byte that packs its storage and
-// compression, so a row has no padding.
 const Row = struct {
     x: u32,
     y: u32,
@@ -88,26 +72,18 @@ document_stamp: ?std.Io.File.Stat,
 options: Options,
 binary: Ibd,
 rows: std.MultiArrayList(Row) = .empty,
-// The spectra that have a position, sorted by x, y, z (none first), and document order.
 order: []u32 = &.{},
 extent: ?Bounds = null,
 metadata: ?owned.Header = null,
-// The mzML index of the document, built by the first `record` call.
 records: ?MzmlIndex = null,
 failure: ?Diagnostic = null,
-// Set while a read or `record` runs, so that one made from the allocator it calls is refused.
 active: bool = false,
 
-/// Reads the document once and opens the binary file. A spectrum whose position cannot be read,
-/// whose array terms cannot be read, or that has two m/z or two intensity arrays
-/// (`RepeatedArray`) fails the build: a pixel missing from the index would be a wrong answer.
-/// Places are not checked against the binary file here; each read checks its own.
 pub fn build(allocator: std.mem.Allocator, document: Source, binary: Source, options: Options) Error!IndexedReader {
     var failure: ?Diagnostic = null;
     return buildWithDiagnostic(allocator, document, binary, options, &failure);
 }
 
-/// Like `build`, filling `failure` with the report when it fails.
 pub fn buildWithDiagnostic(
     allocator: std.mem.Allocator,
     document: Source,
@@ -119,7 +95,6 @@ pub fn buildWithDiagnostic(
     errdefer |err| if (failure.* == null) {
         failure.* = Diagnostic.init(err, .build_index, .document, .none);
     };
-    // A row's ordinal and its place in the search order are 32 bits.
     if (options.records > std.math.maxInt(u32)) return error.InvalidOptions;
     const stamp = try seekable.documentStamp(document);
     var opened = Ibd.open(binary) catch |err| {
@@ -154,7 +129,6 @@ pub fn buildWithDiagnostic(
     self.binary = opened;
 
     var positioned: usize = 0;
-    // Where the first spectrum starts.
     var first: u64 = 0;
     while (reader.nextRecord() catch |err| {
         if (reader.diagnostic()) |report| failure.* = Diagnostic.ofDocument(report, .build_index);
@@ -195,41 +169,31 @@ pub fn deinit(self: *IndexedReader) void {
     self.* = undefined;
 }
 
-/// How many spectra the document has; ordinals run from zero in document order.
 pub fn len(self: *const IndexedReader) usize {
     return self.rows.len;
 }
 
-/// The document's header, valid until deinit.
 pub fn header(self: *const IndexedReader) *const model.Header {
     return &self.metadata.?.value;
 }
 
-/// The binary file: its UUID, and `verify` for a declared checksum.
 pub fn ibd(self: *IndexedReader) *Ibd {
     return &self.binary;
 }
 
-/// The last failure of a read or of `record`; each call clears it first.
 pub fn diagnostic(self: *const IndexedReader) ?Diagnostic {
     return self.failure;
 }
 
-/// The ordinal of a spectrum at a position, or null when there is none. With `z` given, the
-/// spectrum's z must be written and equal. Without it any spectrum at x and y matches, and the
-/// one returned has the lowest z, a spectrum without z before any with one. Of several equal
-/// matches the first in the document is returned; `count` says how many there are.
 pub fn find(self: *const IndexedReader, wanted: Position) ?usize {
     const range = self.matches(wanted);
     return if (range.len == 0) null else range[0];
 }
 
-/// How many spectra `find` could have returned for this position.
 pub fn count(self: *const IndexedReader, wanted: Position) usize {
     return self.matches(wanted).len;
 }
 
-/// The position of a spectrum, or null when it has none or `at` is past the end.
 pub fn position(self: *const IndexedReader, at: usize) ?Position {
     if (at >= self.rows.len) return null;
     const flags = self.rows.items(.flags)[at];
@@ -237,8 +201,6 @@ pub fn position(self: *const IndexedReader, at: usize) ?Position {
     return .{ .x = self.rows.items(.x)[at], .y = self.rows.items(.y)[at], .z = if (flags.z) self.rows.items(.z)[at] else null };
 }
 
-/// The place of a spectrum's m/z or intensity array, or null when it has no such array in the
-/// binary file or `at` is past the end.
 pub fn place(self: *const IndexedReader, at: usize, role: Role) ?External {
     if (at >= self.rows.len) return null;
     const row = self.rows.get(at);
@@ -257,29 +219,19 @@ pub fn place(self: *const IndexedReader, at: usize, role: Role) ?External {
     };
 }
 
-/// The smallest and largest coordinates the index holds; null when no spectrum has a position.
 pub fn bounds(self: *const IndexedReader) ?Bounds {
     return self.extent;
 }
 
-/// Reads a spectrum's m/z array and its intensity array, in that order, into `output`, replacing
-/// its earlier results; a spectrum that lacks one gives the other alone. `source_position` is 0
-/// for the m/z array and 1 for the intensity array, not their positions in the document. An
-/// ordinal past the end, and a failure, leave `output` empty. Checks and limits are `Ibd.read`'s.
 pub fn read(self: *IndexedReader, at: usize, output: *DecodedArrays) Error!void {
     return self.readRoles(at, &.{ .mz, .intensity }, output);
 }
 
-/// Reads one array of a spectrum and returns its values, which `output.get(0)` also holds; null
-/// when the spectrum has no such array in the binary file or `at` is past the end.
 pub fn readArray(self: *IndexedReader, at: usize, role: Role, output: *DecodedArrays) Error!?DecodedArrays.Values {
     try self.readRoles(at, &.{role}, output);
     return if (output.get(0)) |array| array.values else null;
 }
 
-/// Returns a spectrum's metadata as an independent owner, or null past the end. The first call
-/// reads the document a second time to index its records, and keeps that index; a document that
-/// no longer holds the spectra the index was built from is `StaleSource`.
 pub fn record(self: *IndexedReader, allocator: std.mem.Allocator, at: usize) Error!?owned.Record {
     try self.enter();
     defer self.active = false;
@@ -345,12 +297,9 @@ fn readRoles(self: *IndexedReader, at: usize, roles: []const Role, output: *Deco
     output.complete();
 }
 
-// The spectra `wanted` matches, in the order `find` prefers them.
 fn matches(self: *const IndexedReader, wanted: Position) []const u32 {
     const Key = struct { index: *const IndexedReader, wanted: Position };
     const range = std.sort.equalRange(u32, self.order, Key{ .index = self, .wanted = wanted }, struct {
-        // Orders the wanted position against a row: by x, then y, and with a z wanted, by z, a
-        // row without one sorting before any z.
         fn order(key: Key, ordinal: u32) std.math.Order {
             const rows = &key.index.rows;
             const x = rows.items(.x)[ordinal];
@@ -365,17 +314,12 @@ fn matches(self: *const IndexedReader, wanted: Position) []const u32 {
     return self.order[range[0]..range[1]];
 }
 
-// Rows to make room for when `held` are full and one more spectrum ends `taken` bytes after the
-// first began, with `left` bytes after it: SAMPLE at first, then for all that are to come. The
-// spectra of an image are much alike, so SAMPLE of them tell, and rows are copied whenever the list
-// grows.
 fn moreRows(held: usize, declared: ?usize, taken: u64, left: u64) usize {
     if (held == 0) return @max(1, @min(declared orelse SAMPLE, SAMPLE));
     return @max(held / 8, seekable.recordsToCome(held + 1, declared, taken, left)) + 1;
 }
 const SAMPLE = 64;
 
-// Lists the spectra that have a position in search order, and takes their extent.
 fn sort(self: *IndexedReader, positioned: usize) std.mem.Allocator.Error!void {
     self.order = try self.allocator.alloc(u32, positioned);
     var next: usize = 0;
@@ -437,8 +381,6 @@ fn rowOf(spectrum: model.Record, groups: []const cv.Group, failure: *?Diagnostic
         try External.refuseInline(node);
         if (found.role != .mz and found.role != .intensity) continue;
         const values = std.math.cast(u32, found.count) orelse return error.LimitExceeded;
-        // A zlib array's encoded length is the bytes to read. An uncompressed array's decides
-        // nothing, so one that does not fit is not kept.
         const encoded: ?u32 = if (found.encoded_length) |length| std.math.cast(u32, length) else null;
         if (found.compression == .zlib and found.encoded_length != null and encoded == null) return error.LimitExceeded;
         const kind: Kind = .{ .storage = found.storage, .zlib = found.compression == .zlib, .has_encoded = encoded != null };
@@ -474,7 +416,6 @@ test "[unit] - [imzML index]: makes room for a few rows, then for all that are t
     try std.testing.expectEqual(SAMPLE, moreRows(0, null, 500, 1 << 30));
     try std.testing.expectEqual(9, moreRows(0, 9, 500, 1 << 30));
     try std.testing.expectEqual(1, moreRows(0, 0, 500, 1 << 30));
-    // 64 rows of 100 spectra as long as one another, of a longer list, and after one long spectrum.
     try std.testing.expectEqual(36, moreRows(64, 100, 65 * 500, 35 * 500));
     try std.testing.expectEqual(38, moreRows(64, 5000, 65 * 500, 35 * 500));
     try std.testing.expectEqual(101, moreRows(800, null, 1 << 30, 100 * 500));

@@ -1,5 +1,5 @@
-//! Exposes the public MGF (Mascot Generic Format) library API: a reader that keeps every line as
-//! written and reads values on request, a writer, and an index by position and title.
+//! The MGF (Mascot Generic Format) API: a reader that keeps every line as written and reads values
+//! on request, a writer, and an index by position and title.
 
 pub const Reader = @import("reader.zig");
 pub const Writer = @import("writer.zig");

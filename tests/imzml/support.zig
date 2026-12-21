@@ -16,13 +16,9 @@ pub const ZLIB = "MS:1000574";
 pub const MZ = "MS:1000514";
 pub const INTENSITY = "MS:1000515";
 
-// The UUID the definition gives as its example, and the bytes it says a binary file starts with.
 pub const UUID_TEXT = "5233f9e6-09b9-4a00-ab01-af5df4be3815";
 pub const UUID: imzml.Uuid = .{ .bytes = .{ 0x52, 0x33, 0xf9, 0xe6, 0x09, 0xb9, 0x4a, 0x00, 0xab, 0x01, 0xaf, 0x5d, 0xf4, 0xbe, 0x38, 0x15 } };
 
-// One array of a record: the bytes that go into the binary file and the terms that describe
-// them. A null field leaves its term out; `offset` overrides where the terms say it lies, and
-// `stored = false` keeps the bytes out of the file.
 pub const Array = struct {
     bytes: []const u8 = &.{},
     count: ?u64 = null,
@@ -32,10 +28,8 @@ pub const Array = struct {
     encoded_length: ?u64 = null,
     offset: ?u64 = null,
     stored: bool = true,
-    // Base64 text for the `binary` element; with `external = false` the array has no offset.
     text: []const u8 = "",
     external: bool = true,
-    // For an array kept in the document: its `arrayLength`.
     array_length: ?usize = null,
 
     pub fn of(comptime T: type, values: []const T, role: ?[]const u8) Array {
@@ -69,9 +63,7 @@ pub const Pair = struct {
     in_chromatograms: bool = false,
 
     pub const Options = struct {
-        // The text of the UUID term; null leaves the term out.
         uuid_text: ?[]const u8 = UUID_TEXT,
-        // The first 16 bytes of the binary file.
         uuid_bytes: [16]u8 = UUID.bytes,
         mode: ?[]const u8 = "IMS:1000031",
     };
@@ -119,10 +111,8 @@ pub const Pair = struct {
         self.chromatograms += 1;
     }
 
-    // Closes the document; `self.document.items` and `self.ibd.items` are then the pair.
     pub fn finish(self: *Pair) !void {
         const body = self.body.written();
-        // Spectra come first in the body, then chromatograms.
         const split = std.mem.indexOf(u8, body, "<chromatogram ") orelse body.len;
         try self.document.appendSlice(self.allocator, self.header.written());
         var count: [64]u8 = undefined;
@@ -164,7 +154,6 @@ pub const Pair = struct {
     }
 };
 
-// A reader over a finished pair held in memory.
 pub const Opened = struct {
     input: std.Io.Reader,
     reader: imzml.Reader,

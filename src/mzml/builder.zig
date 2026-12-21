@@ -1,10 +1,9 @@
-//! Constructs owned mzML metadata and encoded arrays within a byte limit.
+//! Makes mzML nodes, records, headers, and encoded arrays, within a byte limit.
 //!
-//! Returned metadata is copied from its inputs and lasts until reset or deinit. A prepared payload
-//! is an `arrays.Source` that borrows its values and the encoder until the record is written.
-//! Failed operations may consume arena capacity; reset releases it and invalidates earlier
-//! views. Do not copy an initialized builder: a copy shares its arena, and both `deinit`s would
-//! free it.
+//! What it returns is copied from its inputs and lasts until `reset` or `deinit`; a prepared
+//! payload borrows its values and its encoder until the record is written. Arrays and reencodings
+//! from before a `reset` are refused. A failed call may hold memory until then. A builder must not
+//! be copied.
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
@@ -28,35 +27,24 @@ pub const Error = owned.Error || schema.Error || arrays.OptionsError || model.En
     GroupRewriteRequired,
 };
 
-/// The caller chooses the role, its unit, and the encoding; none is inferred.
 pub const ArrayOptions = struct {
     role: cv.Param,
-    /// Document-local declaration ID used by the emitted primitive and codec terms.
     cv_ref: []const u8,
     encoding: arrays.EncodeOptions = .{},
     data_processing_ref: ?[]const u8 = null,
-    /// Writes `value=""` on the primitive and codec terms generated here, as ProteoWizard does;
-    /// by default they have no value attribute.
     empty_values: bool = false,
 };
 
-/// Array metadata with its known value count, used to check the enclosing record length.
 pub const Array = struct {
     node: model.Node,
     length: usize,
     is_default: bool,
-    /// Arrays may only be attached to records in this owner, before its next reset.
     owner: *const Builder,
     generation: usize,
 };
 
-/// Array metadata and the payload the writer encodes while writing it. The values and the
-/// encoder stay borrowed until the record is written.
 pub const PreparedArray = struct { array: Array, payload: Writer.ArrayPayload };
 
-/// Prepared header and reference replacements, owned by the creating builder.
-/// Write header before records and keep this owner alive through the last preparation.
-/// Use a separate builder for arrays that are reset between records.
 pub const Reencoding = struct {
     header: model.Header,
     source_groups: []const cv.Group,
@@ -64,8 +52,6 @@ pub const Reencoding = struct {
     owner: *const Builder,
     generation: usize,
 
-    /// Like `builder.prepareArrayFrom`, moving references to the prepared group definitions.
-    /// `InvalidState` once the creating builder was reset.
     pub fn prepareArray(
         self: Reencoding,
         builder: *Builder,
@@ -83,7 +69,6 @@ pub const Reencoding = struct {
 arena: Arena,
 limits: owned.Limits,
 remaining: usize,
-// Counts resets, so arrays and reencodings from before one are refused.
 generation: usize = 0,
 
 pub fn init(allocator: std.mem.Allocator, limits: owned.Limits) Builder {
@@ -95,21 +80,18 @@ pub fn deinit(self: *Builder) void {
     self.* = undefined;
 }
 
-/// Invalidates all views and releases arena storage, ready for another record or header.
 pub fn reset(self: *Builder) void {
     self.arena.reset(0);
     self.remaining = self.limits.bytes;
     self.generation +%= 1;
 }
 
-/// Copies a node, including any binary text, within the byte limit and MAX_DEPTH.
 pub fn node(self: *Builder, source: model.Node) copy.Error!model.Node {
     var copier = self.makeCopier();
     defer self.remaining = copier.remaining;
     return copier.node(source, schema.MAX_DEPTH);
 }
 
-/// Generates a schema list's count from its children and copies their complete content.
 pub fn list(self: *Builder, kind: model.Kind, children: []const model.Node) copy.Error!model.Node {
     var count: [20]u8 = undefined;
     return self.node(.{
@@ -119,8 +101,6 @@ pub fn list(self: *Builder, kind: model.Kind, children: []const model.Node) copy
     });
 }
 
-/// Constructs a `cv` declaration from explicit source identity and version fields. `id`,
-/// `full_name`, and `uri` are required (`InvalidOptions` otherwise).
 pub fn cvDeclaration(self: *Builder, declaration: cv.Declaration) (copy.Error || error{InvalidOptions})!model.Node {
     if (declaration.id == null or declaration.full_name == null or declaration.uri == null)
         return error.InvalidOptions;
@@ -133,10 +113,6 @@ pub fn cvDeclaration(self: *Builder, declaration: cv.Declaration) (copy.Error ||
     return self.node(.{ .kind = .cv, .attributes = attrs[0..if (declaration.version == null) @as(usize, 3) else 4] });
 }
 
-/// Builds a spectrum or chromatogram with new id, index, and `defaultArrayLength` attributes, for
-/// `writeRecordWithArrays` with the arrays' payloads. Arrays from another builder, or prepared
-/// before this builder's last reset, are `InvalidState`; default arrays must match
-/// `default_length`. To keep a source record's attributes, edit a view of its node instead.
 pub fn record(
     self: *Builder,
     kind: model.Kind,
@@ -181,17 +157,13 @@ pub fn record(
     return .{ .node = result, .id = result.attribute("id").?, .index = index, .default_array_length = default_length };
 }
 
-/// Copies header metadata and derives group entries from the copied definitions.
 pub fn header(self: *Builder, source: model.Header) (owned.Error || schema.Error)!model.Header {
     try schema.checkHeader(source);
     var copier = self.makeCopier();
     defer self.remaining = copier.remaining;
-    // Only the metadata: list descriptors and the index flag are reader state.
     return copier.header(.{ .document = source.document, .run = source.run, .namespace_uri = source.namespace_uri });
 }
 
-/// Builds a `cvParam` whose value is the number in XML Schema spelling, with the caller's
-/// accession, name, and unit as given.
 pub fn number(self: *Builder, parameter: cv.Param, value: f64) copy.Error!cv.Param {
     var buffer: [64]u8 = undefined;
     var param = parameter;
@@ -203,10 +175,6 @@ pub fn number(self: *Builder, parameter: cv.Param, value: f64) copy.Error!cv.Par
     return result.params[0].cv;
 }
 
-/// Builds array metadata for `count` values the writer pulls from `next` in pieces while it
-/// writes the record, so the caller never holds the array whole (`Writer.ValueStream`). The
-/// metadata is as `prepareArray` builds it. Numpress and the shuffle, which need the whole
-/// array, are `InvalidOptions`; zlib and Zstandard need `encoder` and file output.
 pub fn prepareStreamArray(
     self: *Builder,
     comptime T: type,
@@ -233,11 +201,6 @@ pub fn prepareStreamArray(
     };
 }
 
-/// Builds array metadata with its primitive and codec terms, and a payload that the writer
-/// encodes while writing (with encoder's compressor or buffer when needed). Options are
-/// checked here; Numpress value errors surface when the record is written. Default arrays
-/// (m/z, intensity, time) omit `arrayLength`; others carry it. The metadata has no
-/// `encodedLength`: the writer writes it first, from the text it writes.
 pub fn prepareArray(
     self: *Builder,
     comptime T: type,
@@ -254,11 +217,6 @@ pub fn prepareArray(
     };
 }
 
-/// Prepares values under a copy of the source array's metadata, like `prepareArray`, replacing its
-/// primitive, codec, and `arrayLength` and keeping other fields in order; the writer replaces
-/// `encodedLength`. Bare group references become local parameters; changing an annotated group's
-/// encoding needs a `Reencoding` header and otherwise returns `GroupRewriteRequired`. If a default
-/// array omits `arrayLength`, update the record's `defaultArrayLength` when the length changes.
 pub fn prepareArrayFrom(
     self: *Builder,
     comptime T: type,
@@ -271,8 +229,6 @@ pub fn prepareArrayFrom(
     return self.prepareArrayFromInner(T, values, source, groups, options, encoder, null);
 }
 
-/// Copies a header and adds a group definition for each requested output encoding, keeping
-/// the originals for unchanged arrays; equivalent replacements share one definition.
 pub fn reencoding(self: *Builder, source: model.Header, targets: []const model.Encoding) (owned.Error || schema.Error)!Reencoding {
     var header_copy = try self.header(source);
     const source_groups = header_copy.groups;
@@ -294,7 +250,6 @@ pub fn reencoding(self: *Builder, source: model.Header, targets: []const model.E
     const total = std.math.add(usize, source_groups.len, count) catch return error.LimitExceeded;
     const groups = try copier.alloc(cv.Group, total);
     @memcpy(groups[0..source_groups.len], source_groups);
-    // Every group ID in use, including those of extra group lists, so each new ID is checked once.
     var used_ids: Arena = .init(self.arena.child);
     defer used_ids.deinit();
     var used: TextTable = .{};
@@ -487,7 +442,6 @@ fn arrayMetadata(self: *Builder, comptime T: type, value_count: usize, options: 
 const GroupEncoding = struct { primitive: ?model.Primitive = null, pipeline: ?arrays.Pipeline = null };
 const GroupReplacement = struct { source_id: []const u8, encoding: GroupEncoding, id: []const u8 };
 
-// Extra group lists are not expanded, but their IDs must not be reused.
 fn addExtraGroupIds(
     allocator: std.mem.Allocator,
     header_value: model.Header,
@@ -562,7 +516,6 @@ fn isDefaultParam(entry: cv.Entry) bool {
     return isDefaultRole(entry.cv.accession orelse return false);
 }
 
-// Default m/z, intensity, and time arrays take the record's defaultArrayLength.
 fn isDefaultRole(accession: cv.Accession) bool {
     return accession.eql(model.Terms.MZ_ARRAY) or accession.eql(model.Terms.INTENSITY_ARRAY) or accession.eql(model.Terms.TIME_ARRAY);
 }

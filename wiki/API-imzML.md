@@ -181,7 +181,7 @@ pub const Image = struct {
 ```
 
 - **`position`** wants x and y together, and z if there is one. x alone is `InvalidValue`.
-- **`image`** reads the first `scanSettings`, **`imageOf`** the one you name.
+- **`image`** reads the first `scanSettings`, **`imageOf`** the one you name. Some writers put the largest coordinate into `pixels_x` and `pixels_y`, and files older than imzML 1.1.1 may hold another quantity in `pixel_size_y`.
 - **`imzml.Terms`** has the accessions: `UUID`, `CONTINUOUS`, `PROCESSED`, `IBD_MD5`, `IBD_SHA1`, `IBD_SHA256`, `EXTERNAL_BINARY_URI`, `EXTERNAL_DATA`, `EXTERNAL_OFFSET`, `EXTERNAL_ARRAY_LENGTH`, `EXTERNAL_ENCODED_LENGTH`, `POSITION_X`, `POSITION_Y`, `POSITION_Z`, `MAX_COUNT_OF_PIXELS_X`, `MAX_COUNT_OF_PIXELS_Y`, `MAX_DIMENSION_X`, `MAX_DIMENSION_Y`, `PIXEL_SIZE_X`, `PIXEL_SIZE_Y`, `INT8`, and `INT16`.
 
 ## External

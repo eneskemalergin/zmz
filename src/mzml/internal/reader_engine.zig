@@ -1,7 +1,14 @@
-//! Implements forward mzML reading and the private fragment operations used by indexing.
+//! Reads mzML forward: the header, then records or items, whose arrays it keeps as text, decodes,
+//! or skips. The indexed reader parses single records with it, from their own bytes behind the
+//! opening tags of their ancestors.
 //!
-//! `Limits`, `Payload`, `Selection`, `ArraySelector`, and `Options` reach callers through
-//! `StreamReader`; everything else here serves the readers only.
+//! A header lasts as long as the engine, a record until the next one is read. Caller code runs
+//! inside a call (the selection, the input, the allocator), so `active` marks one in progress and a
+//! call made back is refused. An array's text is decoded before it counts as read, so errors keep
+//! the order of the text.
+//!
+//! Internal, but for `Limits`, `Payload`, `Selection`, `ArraySelector`, and `Options`, which reach
+//! callers through `StreamReader`.
 
 const std = @import("std");
 const text_table = @import("../../text_table.zig");
@@ -19,7 +26,6 @@ const Arena = @import("arena.zig");
 
 const Engine = @This();
 
-/// Byte limits count stored slices, excluding allocator bookkeeping and scratch capacity.
 pub const Limits = struct {
     attributes: usize = 64,
     attribute_bytes: usize = 1024 * 1024,
@@ -27,52 +33,29 @@ pub const Limits = struct {
     record_bytes: usize = 256 * 1024 * 1024,
     nodes: usize = 100_000,
     list_entries: usize = 100_000,
-    /// Parameters in one parameter group: every element that references a group reads them again.
     group_params: usize = 1_000,
-    /// Also bounds the text of the index's offset, `indexListOffset`, and `fileChecksum` elements.
     binary_text_bytes: usize = 256 * 1024 * 1024,
 };
 
-/// Whether ordinary reads keep each array's binary text; other XML is always kept.
 pub const Payload = enum { retain, skip };
 
-/// What a selection callback sees. Every slice borrows only for the call.
 pub const Selection = struct {
-    /// The `binaryDataArray` for select, the record for `select_record`: its attributes and the
-    /// unexpanded parameters read so far, without text. For `select_record`, also the children
-    /// read so far, each complete, in source order.
     node: model.Node,
-    /// Zero-based array position within the record; zero for `select_record`.
     position: usize = 0,
-    /// The header's parameter groups, for lookups such as `node.parameter`.
     groups: []const cv.Group,
 };
 
-/// Chooses arrays after their leading parameters and before their binary text.
-/// Keep `user_data` valid while reading. Reentering the reader, or reusing the decoded output it
-/// fills, returns `InvalidState` and leaves the read in progress unharmed. A returned error
-/// fails the read with a diagnostic. Later checks can still fail a selected array.
 pub const ArraySelector = struct {
     user_data: ?*anyopaque = null,
     select: *const fn (?*anyopaque, Selection) model.MetadataError!Payload,
-    /// Called once before the array list, only for a record that has one. Returning skip skips
-    /// every array without calling select. It sees the children before the array list, such as
-    /// the precursors; neither callback sees later parameters or children, and selection never
-    /// removes metadata.
     select_record: ?*const fn (?*anyopaque, Selection) model.MetadataError!Payload = null,
 };
 
 pub const Options = struct {
     limits: Limits = .{},
     payload: Payload = .retain,
-    /// Chooses the arrays whose text ordinary reads keep (with payload retain) or whose
-    /// values decoded reads decode.
     array_selector: ?ArraySelector = null,
-    /// Retains the index trailer within header limits for `StreamReader.indexTrailer()`.
     retain_index: bool = false,
-    /// The decompressor whose `startReader` returned the input, kept in place while reading. The
-    /// end of the records then also checks the rest of the gzip file, and the diagnostic of a
-    /// damaged one, whose reads return `ReadFailed`, names the cause. Ignored for other inputs.
     gzip: ?*zlib.gzip.Decompressor = null,
 };
 
@@ -91,8 +74,6 @@ header_store: Storage,
 record_store: Storage,
 header: model.Header = undefined,
 header_ready: bool = false,
-// The groups that references in records resolve against, and each unique ID's position in
-// them (REPEATED_ID for a repeated ID), built once per groups slice.
 reference_groups: []const cv.Group = &.{},
 group_ids: TextTable = .{},
 group_positions: std.ArrayList(usize) = .empty,
@@ -109,7 +90,6 @@ list_scopes: [2]?Scope = .{ null, null },
 child_scratch: std.ArrayList(model.Node) = .empty,
 param_scratch: std.ArrayList(cv.Entry) = .empty,
 decoded_arrays: ?*DecodedArrays = null,
-// The in-scope namespace declarations built for one scope and storage (scopeDeclarations).
 scope_declarations: struct {
     storage: ?*const Storage = null,
     resets: usize = 0,
@@ -117,10 +97,7 @@ scope_declarations: struct {
     attributes: []const model.Attribute = &.{},
 } = .{},
 record_default_length: ?usize = null,
-// The current binaryDataArray's encodedLength, a size hint for its retained text.
 encoded_length: ?usize = null,
-// A call is in progress. Caller code runs inside it (selection callbacks, the input reader,
-// the allocator); reentering would reset storage the parse still uses.
 active: bool = false,
 decode_binary: bool = false,
 fragment_ancestors: ?xml.Ancestors = null,
@@ -230,8 +207,6 @@ fn nextTreeRecord(self: *Engine) Error!?model.Record {
     return self.nextRecordFor(.tree);
 }
 
-// Reads the next item or record, decoding its arrays into output; results become visible
-// only once the record completes.
 fn nextDecoded(self: *Engine, comptime T: type, comptime next: fn (*Engine) Error!?T, output: *DecodedArrays) Error!?T {
     if (output.busy) return error.InvalidState;
     output.reset();
@@ -246,7 +221,6 @@ fn nextDecoded(self: *Engine, comptime T: type, comptime next: fn (*Engine) Erro
     return value;
 }
 
-// A parsed spectrum or chromatogram node, whose id the parser has checked.
 fn recordOf(self: *Engine, node: model.Node) Error!model.Record {
     return .{
         .node = node,
@@ -299,7 +273,6 @@ fn attributeError(self: *Engine, err: Error, attribute: Diagnostic.Attribute) Er
     return err;
 }
 
-// A failure of the array being read, in its declarations or its values.
 fn arrayError(self: *Engine, err: Error) Error!noreturn {
     self.capture(err, .array, .none);
     self.failure.?.element = .binary_data_array;
@@ -339,7 +312,6 @@ fn enterScope(self: *Engine) Error!void {
     self.scope_count += 1;
 }
 
-// Reads the document's element up to the start of its run.
 fn readDocument(self: *Engine) Error!model.Node {
     try self.enterScope();
     var node: model.Node = .{ .kind = .mzml };
@@ -365,7 +337,6 @@ fn readDocument(self: *Engine) Error!model.Node {
     return node;
 }
 
-// Reads the run up to its first list, or to its end.
 fn readRun(self: *Engine) Error!model.Node {
     var node: model.Node = .{ .kind = .run };
     try self.startNodeFor(&node, &self.header_store, true);
@@ -388,8 +359,6 @@ fn readRun(self: *Engine) Error!model.Node {
     return node;
 }
 
-// What the document's element or the run holds, while it is read: its children, how many parameters
-// it has, and, once they do not all come before the children, the order of everything.
 const HeaderParts = struct {
     children: std.ArrayList(model.Node) = .empty,
     params: usize = 0,
@@ -512,7 +481,6 @@ fn nextItemInner(self: *Engine, comptime retention: Retention, comptime retain_x
         },
     };
     if (self.header.indexed and !self.options.retain_index) {
-        // The checksum that covers the records lies after the index.
         if (self.options.gzip) |gz| gz.finish() catch return error.ReadFailed;
         self.done = true;
         return null;
@@ -533,7 +501,6 @@ fn nextItemInner(self: *Engine, comptime retention: Retention, comptime retain_x
 fn consumeEnd(self: *Engine, kind_value: model.Kind, advance: bool) Error!void {
     const event = if (self.cursor.current) |*current| current else return error.UnexpectedEnd;
     if (event.data != .end_element) return error.InvalidStructure;
-    // The cursor matches every end tag with its element, and what was inside this one is read.
     std.debug.assert(std.mem.eql(u8, event.data.end_element.name.expanded.local, kind_value.xmlName()));
     if (kind_value == .run) self.header.run.end_offset = event.span.end;
     if (kind_value == .mzml) self.header.document.end_offset = event.span.end;
@@ -568,8 +535,6 @@ fn firstChildKind(self: *Engine, parent: model.Kind, seen: std.EnumSet(model.Kin
 
 // --- Indexed fragments ---
 
-// Returned records use the requested allocator; parser and list scratch remain owned by this
-// reader. No source bytes remain borrowed.
 pub fn readFragment(
     self: *Engine,
     allocator: std.mem.Allocator,
@@ -581,8 +546,6 @@ pub fn readFragment(
     reuse_ancestors: bool,
     expected: FragmentTarget,
 ) FragmentError!owned.Record {
-    // IndexedReader keeps a lookup reader that never reads a header, captures at most four
-    // ancestors, and looks up only spectra and chromatograms placed after their prefix.
     std.debug.assert(!self.header_ready and ancestors <= 4 and physical_start >= prefix_length);
     std.debug.assert(expected.kind == .spectrum or expected.kind == .chromatogram);
     try self.enter();
@@ -635,9 +598,6 @@ pub fn readFragment(
     return .{ .arena = arena, .value = record };
 }
 
-// The stored offset must lead to a record's opening tag. Text, an end tag, or the middle of a
-// character there is the offset's fault, and the rule it broke stays as the detail. Markup that
-// opens there and does not parse is the document's.
 fn offsetFault(self: *Engine, err: xml.Error) FragmentError!noreturn {
     switch (err) {
         error.InvalidEncoding => {},
@@ -649,8 +609,6 @@ fn offsetFault(self: *Engine, err: xml.Error) FragmentError!noreturn {
     return error.InvalidIndex;
 }
 
-// Bytes start with the original indexed-wrapper opening, followed by the index offset, checksum,
-// wrapper closing tag, and EOF.
 pub fn parseFooter(
     allocator: std.mem.Allocator,
     bytes: []const u8,
@@ -685,8 +643,6 @@ pub fn parseFooter(
     return .{ .arena = arena, .nodes = nodes };
 }
 
-// Locates a chromatogram-list opening after the final indexed spectrum. The caller supplies
-// original ancestors and source bytes; the cursor is left on no input.
 pub fn resumeFollowingList(
     self: *Engine,
     input: *std.Io.Reader,
@@ -694,13 +650,11 @@ pub fn resumeFollowingList(
     physical_start: u64,
     prefix_length: usize,
 ) FragmentError!void {
-    // openEmbedded calls this on its own reader, with the spectrum list open and its context.
     std.debug.assert(self.active_list == .spectrum_list and ancestors == self.scope_count + 1);
     std.debug.assert(physical_start >= prefix_length);
     const replacement = try xml.Cursor.init(self.allocator, input, self.options.limits.attributes, self.options.limits.attribute_bytes);
     self.cursor.deinit();
     self.cursor = replacement;
-    // The input is the caller's for this call only; the cursor must not keep it.
     defer self.cursor.detachFragment();
     errdefer |err| self.fail(err, .open_index);
     try self.cursor.advance(false);
@@ -708,7 +662,6 @@ pub fn resumeFollowingList(
         if ((self.cursor.current orelse return error.UnexpectedEnd).data != .start_element) return error.InvalidStructure;
         try self.cursor.advance(false);
     }
-    // The index promised a spectrum here and a chromatogram list after the spectra.
     if (try self.kind() != .spectrum) return error.InvalidIndex;
     var budget: usize = std.math.maxInt(usize);
     try self.cursor.skipElement(&budget);
@@ -720,7 +673,6 @@ pub fn resumeFollowingList(
     scope.end = std.math.add(u64, scope.end, physical_start - prefix_length) catch return error.LimitExceeded;
 }
 
-// For an empty spectrum list preceding chromatograms when opening an index.
 pub fn finishEmptySpectrumList(self: *Engine) FragmentError!void {
     std.debug.assert(self.active_list == .spectrum_list);
     errdefer |err| self.fail(err, .open_index);
@@ -732,7 +684,6 @@ pub fn finishEmptySpectrumList(self: *Engine) FragmentError!void {
 const FragmentError = Error || error{InvalidIndex};
 const FragmentTarget = struct { kind: model.Kind, id: []const u8 };
 
-// Parsed indexed-wrapper children. Release its arena once.
 const ParsedFooter = struct {
     arena: Arena,
     nodes: [2]model.Node,
@@ -764,7 +715,6 @@ fn shiftOffsets(node: *model.Node, delta: u64) Error!void {
 
 // --- Element parsing ---
 
-// Reads the current start tag into a node that has only its kind.
 fn startNodeFor(self: *Engine, node: *model.Node, storage: *Storage, comptime retain: bool) Error!void {
     if (storage.nodes == self.options.limits.nodes) return try self.limitError(.metadata, .nodes, self.options.limits.nodes, null);
     storage.nodes += 1;
@@ -779,11 +729,8 @@ fn startNodeFor(self: *Engine, node: *model.Node, storage: *Storage, comptime re
     );
 }
 
-// Memory a record's storage and scratch lists keep for the next record. Above a normal record's
-// metadata, so reading reuses it, and far below an outlier's, which is released after it.
 const RETAINED_BYTES = 1024 * 1024;
 
-// Frees a scratch list that grew past RETAINED_BYTES; it is empty between records.
 fn releaseScratch(self: *Engine) void {
     inline for (.{ &self.child_scratch, &self.param_scratch }) |list| {
         std.debug.assert(list.items.len == 0);
@@ -791,25 +738,14 @@ fn releaseScratch(self: *Engine) void {
     }
 }
 
-// The most retained binary text reserved from its declared encodedLength before the first
-// fragment arrives; longer text grows as it is appended. It covers the largest arrays of common
-// instrument files, while a declaration that lies cannot make an array reserve more, and the
-// unused part of each reservation counts against the room later arrays of the record may reserve.
 const RESERVE_BYTES = 2 * 1024 * 1024;
 
-// An element's text events, one logical fragment per next(). DecodedArrays pulls binary text
-// through it, so a payload decodes as it is read. Each fragment is checked against the text
-// limit before it is handed out and retained only on the following call, after its consumer
-// has decoded it, so errors keep the order of decoding each fragment as it arrives. Skipped
-// text may come in pieces of a fragment; the size is checked where each fragment ends, so the
-// verdict and the size reported are the same as for whole fragments.
 const TextSource = struct {
     reader: *Engine,
     storage: *Storage,
     retain: bool,
     text: std.ArrayList(u8) = .empty,
     size: usize = 0,
-    // The fragment handed out last, still owned by the cursor until it advances.
     pending: ?[]const u8 = null,
     started: bool = false,
     ended: bool = false,
@@ -844,10 +780,7 @@ const TextSource = struct {
     }
 };
 
-// Reads the content of an element that holds text, keeping it in `node` or only counting it.
-// Inline: it has one caller, once for each such element.
 inline fn parseText(self: *Engine, node: *model.Node, storage: *Storage, kind_value: model.Kind, retain: bool) Error!void {
-    // Text that is only counted may come in pieces.
     self.cursor.text_pieces = !retain and !self.decode_binary;
     errdefer self.cursor.text_pieces = false;
     try self.cursor.advance(true);
@@ -855,7 +788,6 @@ inline fn parseText(self: *Engine, node: *model.Node, storage: *Storage, kind_va
     if (kind_value == .binary) {
         const hint = self.encoded_length;
         self.encoded_length = null;
-        // Reserved once, from a declaration that is never trusted for more than RESERVE_BYTES.
         if (retain) if (hint) |declared| try source.text.ensureTotalCapacityPrecise(
             storage.arena.allocator(),
             @min(declared, self.options.limits.binary_text_bytes, storage.limit -| storage.used -| storage.unused, RESERVE_BYTES),
@@ -872,7 +804,6 @@ inline fn parseText(self: *Engine, node: *model.Node, storage: *Storage, kind_va
     }
 }
 
-// Reads into `node` the element whose start is current, of the kind the caller found it to be.
 fn parseNodeFor(
     self: *Engine,
     node: *model.Node,
@@ -885,7 +816,6 @@ fn parseNodeFor(
 ) Error!void {
     if (depth > schema.MAX_DEPTH) return try self.limitError(.metadata, .depth, schema.MAX_DEPTH, depth);
     if (kind_value == .binary_data_array) {
-        // A hint only: an absent or invalid value gives none, and is never an error here.
         const declared = if (payload == .retain) self.cursor.current.?.data.start_element.attribute(null, "encodedLength") else null;
         self.encoded_length = if (declared) |attribute| cv.parseInteger(usize, attribute.value) catch null else null;
     }
@@ -945,7 +875,6 @@ fn parseNodeFor(
                 @min(4, self.options.limits.list_entries, (storage.limit -| storage.used) / @sizeOf(model.Node)),
             );
         var child_count: usize = 0;
-        // The array's encoding terms classified so far, so each later run is classified once.
         var array_terms: ?encoding.Terms = null;
         while (self.cursor.current) |*event| {
             if (event.data == .end_element) break;
@@ -1002,15 +931,12 @@ fn parseNodeFor(
     try self.consumeEnd(kind_value, advance_after);
 }
 
-// What becomes of the arrays of the record read so far, by the caller's choice.
 fn selectRecord(self: *Engine, record: model.Node) Error!Payload {
     const selector = self.options.array_selector orelse return .retain;
     const select = selector.select_record orelse return .retain;
     return select(selector.user_data, .{ .node = record, .groups = self.header.groups });
 }
 
-// What becomes of the text of the array whose leading parameters are read, by the caller's choice.
-// A decoded read keeps no text; there `decode_binary` says that the array was chosen.
 fn selectArray(self: *Engine, array: *const model.Node, position: usize) Error!Payload {
     var chosen: Payload = .retain;
     if (self.options.array_selector) |selector|
@@ -1022,13 +948,9 @@ fn selectArray(self: *Engine, array: *const model.Node, position: usize) Error!P
     return .skip;
 }
 
-// Parameters after the binary element of a decoded array, from `run_start` on: they must agree with
-// the bytes already decoded, and the array's role is read from all of its parameters, as it is for
-// a record read first and decoded after. `known` is what an earlier such call returned.
 noinline fn checkLateParams(self: *Engine, array: *const model.Node, run_start: usize, known: ?encoding.Terms) Error!encoding.Terms {
     const groups = self.header.groups;
     var terms = known orelse before: {
-        // The terms before the first late run decoded the array, so they classify completely.
         var first: encoding.Terms = .{};
         _ = first.add(array.params[0..run_start], groups) catch {};
         break :before first;
@@ -1041,21 +963,17 @@ noinline fn checkLateParams(self: *Engine, array: *const model.Node, run_start: 
 const ParamField = enum { cv_ref, accession, name, value, unit_cv_ref, unit_accession, unit_name, value_type, ref };
 const ParamValues = std.EnumArray(ParamField, ?[]const u8);
 const ParamKind = std.meta.Tag(cv.Entry);
-// Compared in order, each against a name of known length, so a match costs one length check per
-// earlier entry and one fixed-size comparison; the common fields come first.
 const PARAM_ATTRIBUTES = [_]struct { []const u8, ParamField }{
     .{ "cvRef", .cv_ref },       .{ "accession", .accession },   .{ "name", .name },
     .{ "value", .value },        .{ "unitCvRef", .unit_cv_ref }, .{ "unitAccession", .unit_accession },
     .{ "unitName", .unit_name }, .{ "type", .value_type },       .{ "ref", .ref },
 };
-// The most common first, for the same reason.
 const PARAM_ELEMENTS = [_]struct { []const u8, ParamKind }{
     .{ "cvParam", .cv },
     .{ "userParam", .user },
     .{ "referenceableParamGroupRef", .group_ref },
 };
 
-// Whether a kind of parameter has a field. Any other attribute is kept as the parameter's XML.
 fn hasField(kind_value: ParamKind, field: ParamField) bool {
     return switch (field) {
         .ref => kind_value == .group_ref,
@@ -1065,7 +983,6 @@ fn hasField(kind_value: ParamKind, field: ParamField) bool {
     };
 }
 
-// Each kind of parameter as an element the cursor can read in place, its values by field.
 const PLAIN_PARAMS = blk: {
     var elements: [PARAM_ELEMENTS.len]xml.PlainElement = undefined;
     for (PARAM_ELEMENTS, &elements) |param, *element| {
@@ -1088,8 +1005,6 @@ fn paramKind(self: *const Engine, start: *const xml.StartElement) ?ParamKind {
 
 fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *usize) Error!void {
     const entries = &self.param_scratch;
-    // The event is read where the cursor keeps it, not copied: it was just written there, and a
-    // wider copy would wait on those stores.
     while (self.cursor.current) |*event| {
         if (event.data != .start_element) break;
         const start = &event.data.start_element;
@@ -1109,7 +1024,6 @@ fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *
             inline else => |*param| param.xml = extra,
         };
         if (!has_content) {
-            // An empty parameter's end event carries nothing, so the cursor closes it in place.
             self.cursor.closeEmpty();
             try self.takeParams(storage, retain, count);
             try self.cursor.advance(false);
@@ -1154,7 +1068,6 @@ fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *
     }
 }
 
-// Adds a parameter to the scratch list, its values moved into storage in one allocation.
 fn addParam(self: *Engine, storage: *Storage, selected: ParamKind, values: *const ParamValues, comptime retain: bool) Error!void {
     const position = if (selected == .group_ref) try self.groupPosition(values.get(.ref)) else null;
     if (!retain) return;
@@ -1164,7 +1077,6 @@ fn addParam(self: *Engine, storage: *Storage, selected: ParamKind, values: *cons
     };
     var kept: KeptBytes = .{ .rest = (try storage.alloc(u8, length)).ptr };
     const entries = &self.param_scratch;
-    // Written in its place: an entry built elsewhere is copied in wide parts from narrow stores.
     const entry = try entries.addOne(self.allocator);
     entry.* = switch (selected) {
         .group_ref => .{ .group_ref = .{ .ref = kept.add(values.get(.ref)), .position = position } },
@@ -1184,7 +1096,6 @@ fn addParam(self: *Engine, storage: *Storage, selected: ParamKind, values: *cons
     };
 }
 
-// Texts as they are moved into storage, one after the other.
 const KeptBytes = struct {
     rest: [*]u8,
 
@@ -1205,9 +1116,6 @@ const KeptBytes = struct {
     }
 };
 
-// The parameters that come next, as long as the cursor can read them in place. It stops before
-// anything else, which the caller reads through the cursor's events, so every limit and fault is
-// found there.
 fn takeParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *usize) Error!void {
     if (retain and self.cursor.hasAdditionalNamespaces()) return;
     var values: ParamValues = undefined;
@@ -1218,8 +1126,6 @@ fn takeParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *u
     }
 }
 
-// Inline: called for every attribute of every parameter, and as a call its optional result went
-// through the stack as two byte stores read back as one word, a store-forwarding stall on each.
 inline fn parameterAttribute(name: *const xml.ExpandedName, selected: ParamKind) ?ParamField {
     if (name.namespace_uri != null) return null;
     const field = inline for (PARAM_ATTRIBUTES) |entry| {
@@ -1236,7 +1142,6 @@ fn copyParamExtra(self: *Engine, storage: *Storage, start: xml.StartElement, sel
 
 const REPEATED_ID = std.math.maxInt(usize);
 
-// The position of the group a reference names, when its ID is unique in reference_groups.
 fn groupPosition(self: *Engine, ref: ?[]const u8) Error!?usize {
     const groups = self.reference_groups;
     const id = ref orelse return null;
@@ -1291,8 +1196,6 @@ fn copyAttributes(
     return result;
 }
 
-// The in-scope declarations, then the element's own attributes (a parameter's fields excluded).
-// Nodes and parameters in one scope share the declarations, copied once into storage.
 fn copyForeignAttributes(self: *Engine, storage: *Storage, start: xml.StartElement, parameter: ?ParamKind) Error![]const model.Attribute {
     const scope = try self.scopeDeclarations(storage);
     var own: usize = 0;
@@ -1316,7 +1219,6 @@ fn copyForeignAttributes(self: *Engine, storage: *Storage, start: xml.StartEleme
     return result;
 }
 
-// Every in-scope binding as an xmlns attribute, with xmlns="" when no default is bound.
 fn scopeDeclarations(self: *Engine, storage: *Storage) Error![]const model.Attribute {
     const cache = &self.scope_declarations;
     if (cache.storage == storage and cache.resets == storage.resets and cache.scope == self.cursor.namespace_scope)
@@ -1429,13 +1331,8 @@ const Storage = struct {
     nodes: usize = 0,
     arrays: usize = 0,
     exceeded: bool = false,
-    // The bytes the failed request would have needed, when known.
     needed: ?usize = null,
-    // Counts resets, so a slice cached from this storage is not reused after one.
     resets: usize = 0,
-    // Capacity reserved for retained binary text and left unused, which later reservations leave
-    // room for, so the record's reservations stay within its limit. Not part of `used`: the
-    // limit's verdict counts stored bytes.
     unused: usize = 0,
 
     fn init(allocator: std.mem.Allocator, limit: usize) Storage {
@@ -1479,8 +1376,6 @@ const Storage = struct {
 
 // --- Tests ---
 
-// Reads one record after a synthetic ancestor prefix, with offsets relative to physical_start in
-// the original source.
 fn parseFragment(
     allocator: std.mem.Allocator,
     bytes: []const u8,

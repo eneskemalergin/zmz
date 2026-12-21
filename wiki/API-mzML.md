@@ -265,7 +265,7 @@ pub const Namespace = struct { prefix: []const u8, uri: []const u8 };
 - **`next`** returns the next start tag, end tag, or run of text, null at the end of the document. Its slices are valid until the next call. An empty element gives a start and an end event.
 - **Text** may come in several pieces: at character references, and every 64 KiB.
 - **`span`** counts bytes of the file. **`kindOf`** maps a name to the `model.Kind` of an mzML element, null for others.
-- **`namespaceAt`** walks the namespaces in scope: start `position` at 0.
+- **`namespaceAt`** walks the namespaces in scope: start `position` at 0. At an end event they are those of the element around it.
 
 ## Record
 
@@ -599,6 +599,7 @@ pub fn diagnostic(self: *const Writer) ?Diagnostic
 - **`writeRecord`** writes a node with the Base64 text it holds (`PayloadNotRetained` without). **`writeRecordWithArrays`** writes one payload for each array. In **`writeRecordWithSelectedArrays`** a null keeps an array's own text.
 - **`writeItem`** writes whatever `nextItem` returned.
 - **`finish`** closes the document. It does not flush your sink.
+- **`outputPosition`** is the number of bytes written so far, null after the output has failed.
 - Records need consecutive `index` attributes from 0 (`InvalidIndex`).
 - Arguments are borrowed until the call returns, and the sink until `deinit`. After a failure every call returns `FailedState`.
 

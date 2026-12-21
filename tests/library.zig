@@ -39,7 +39,6 @@ fn is(comptime name: []const u8) bool {
     return comptime std.mem.eql(u8, group, name);
 }
 
-// Package-level tests, in one group only.
 const package = struct {
     test "[unit] - [package]: reports the version build.zig.zon declares" {
         var buffer: [64]u8 = undefined;
@@ -53,7 +52,6 @@ const package = struct {
     }
 
     test "[unit] - [package]: keeps every published diagnostic number" {
-        // The table in the wiki's Errors and diagnostics page; a published number is never reused.
         const published = [_]struct { []const u8, u16 }{
             .{ "out_of_memory", 1 },              .{ "limit_exceeded", 2 },           .{ "xml_encoding_unavailable", 3 },
             .{ "array_encoding_unavailable", 4 }, .{ "missing_attribute", 5 },        .{ "invalid_base64", 6 },
@@ -74,7 +72,6 @@ const package = struct {
             try std.testing.expectEqual(entry[1], @intFromEnum(id));
         }
         try std.testing.expectEqual(null, std.enums.fromInt(Id, 30));
-        // Every format shares the numbers.
         try std.testing.expect(zmz.mzml.Diagnostic.Id == zmz.mgf.Diagnostic.Id);
         try std.testing.expect(zmz.mzml.Diagnostic.Id == zmz.imzml.Diagnostic.Id);
     }

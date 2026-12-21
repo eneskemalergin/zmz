@@ -1,16 +1,10 @@
-//! Exercises reading, value interpretation, byte-exact copying, and indexed lookups on explicit MGF
-//! files.
+//! Checks explicit MGF files: reads every block and every value, copies every part and compares the
+//! copy with the file, looks up the first, middle, and last block, and prints the totals.
 //!
-//! For each file it builds the index, streams every block and reads every value (precursors,
-//! charges, retention times, scans, and peaks with their fragment charges), copies every part
-//! through the writer and compares the copy's hash with the file's, compares the first, middle, and
-//! last block with their indexed lookups, and prints the totals. A value that does not parse is
-//! counted in `invalid_values`, the first one in the file named with its line and field, and the
-//! rest of the file is still checked. A peak's third column is read as a fragment charge; one that
-//! is not a charge may be an annotation or a malformed charge, which cannot be told apart, so its
-//! block is counted in `unread_third_columns`, not as an invalid value. No offset leads into a gzip
-//! file, so one is neither indexed nor looked up, and the rest is checked. Any other failure stops
-//! at that file, prints the file, its error, and the saved diagnostic, and exits with status 1.
+//! A value that does not parse is counted, the first one named with its line and field, and the
+//! rest of the file is still checked. A third column that is no charge may be an annotation, so its
+//! block is counted apart. A gzip file has no lookups, since no offset leads into it. Any other
+//! failure stops at that file and exits with status 1.
 
 const std = @import("std");
 const mgf = @import("zmz").mgf;
@@ -62,8 +56,6 @@ const Totals = struct {
     unread_third_columns: usize = 0,
     first_invalid: ?mgf.Diagnostic = null,
 
-    // Counts a value that did not parse and keeps its report when it is the earliest in the file.
-    // Blocks arrive in file order, so only reports of one block compete, by their line.
     fn invalid(self: *Totals, report: ?mgf.Diagnostic) void {
         self.invalid_values += 1;
         const found = report orelse return;
@@ -95,7 +87,6 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, report:
     errdefer if (report.* == null) {
         report.* = reader.diagnostic() orelse if (built) |*index| index.diagnostic() else null;
     };
-    // Damage can break the text before the reader meets the checksum that proves it.
     errdefer if (decompressor) |*gz| if (gz.failure() == null) {
         gz.finish() catch |cause| std.debug.print("the gzip file is damaged: {s}\n", .{@errorName(cause)});
     };
@@ -130,7 +121,6 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, report:
     try writer.copy(reader.trailer());
     try writer.finish();
 
-    // The copy's bytes hash like the file's, decompressed.
     var file_hash: std.crypto.hash.sha2.Sha256 = .init(.{});
     var read_buffer: [64 * 1024]u8 = undefined;
     var again = file.reader(io, &read_buffer);
@@ -147,9 +137,6 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, report:
     return totals;
 }
 
-// Reads every value of one block, counting each that does not parse. A block keeps only the first
-// report its accessors save, so each accessor reads its own copy of the block and every failure
-// reports its own line.
 fn readValues(
     allocator: std.mem.Allocator,
     block: *const mgf.Block,
@@ -171,7 +158,6 @@ fn readValues(
             totals.precursors += 1;
         }
     }
-    // A CHARGE list may hold any number of items: the buffer doubles until the list fits.
     try charges.resize(allocator, @max(charges.items.len, 64));
     while (true) {
         var copy = block.*;
@@ -224,7 +210,6 @@ fn readValues(
         };
         totals.peaks += read;
     }
-    // The third column as fragment charges; a peak without one reads as zero.
     var copy = block.*;
     if (copy.readPeaks(.{ .mz = mz.items, .intensity = intensity.items, .charge = charge.items })) |_| {
         for (charge.items) |value| totals.fragment_charges += @intFromBool(value != 0);

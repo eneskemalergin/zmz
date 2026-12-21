@@ -1,9 +1,10 @@
-//! Generates `src/binary/libm_data.zig` from musl's copies of ARM optimized-routines `exp_data.c` and
-//! `log_data.c` (MIT, Copyright (c) 2018 Arm Limited): the tables glibc's `exp` and `log` use.
+//! Generates `src/binary/libm_data.zig` from musl's copies of ARM optimized-routines `exp_data.c`
+//! and `log_data.c` (MIT, Copyright (c) 2018 Arm Limited): the tables that glibc's `exp` and `log`
+//! use.
 //!
-//! `zig build libm-data -- MUSL_MATH_DIR OUTPUT.zig` reads `src/math` of a musl source tree that has
-//! both files (Zig 0.15 bundles one under `lib/libc/musl/src/math`; Zig 0.16 bundles only
-//! `exp_data.c`) and writes a new file; an existing output is refused.
+//! `zig build libm-data -- MUSL_MATH_DIR OUTPUT.zig` reads `src/math` of a musl source tree that
+//! has both files, which Zig 0.16's own does not, and writes a new file; one that exists is
+//! refused.
 
 const std = @import("std");
 
@@ -21,7 +22,6 @@ pub fn main(init: std.process.Init) !void {
     var output: std.Io.Writer.Allocating = .init(allocator);
     try render(allocator, &output.writer, exp, log);
     const file = try std.Io.Dir.cwd().createFile(init.io, args[2], .{ .exclusive = true });
-    // A partial file would be refused as existing by the next run.
     errdefer std.Io.Dir.cwd().deleteFile(init.io, args[2]) catch {};
     defer file.close(init.io);
     try file.writeStreamingAll(init.io, output.written());
@@ -61,21 +61,21 @@ fn render(allocator: std.mem.Allocator, w: *std.Io.Writer, exp: []const u8, log:
     try w.writeAll("\npub const exp_invln2n: f64 = 0x1.71547652b82fep0 * 128.0;\npub const exp_shift: f64 = 0x1.8p52;\n");
     try w.print("pub const exp_negln2hin: f64 = {s};\n", .{try scalar(exp, "negln2hiN")});
     try w.print("pub const exp_negln2lon: f64 = {s};\n", .{try scalar(exp, "negln2loN")});
-    try w.writeAll("/// C2 to C5.\npub const exp_poly = [4]f64{ ");
+    try w.writeAll("pub const exp_poly = [4]f64{ ");
     try list(w, exp_poly);
-    try w.writeAll(" };\n/// Pairs of (tail bits, scale bits) for 2^(i/128).\npub const exp_tab = [256]u64{\n");
+    try w.writeAll(" };\npub const exp_tab = [256]u64{\n");
     for (exp_tab) |value| try w.print("    {s},\n", .{value});
     try w.writeAll("};\n\n");
     try w.print("pub const log_ln2hi: f64 = {s};\n", .{try scalar(log, "ln2hi")});
     try w.print("pub const log_ln2lo: f64 = {s};\n", .{try scalar(log, "ln2lo")});
-    try w.writeAll("/// A[0] to A[4]; the first coefficient, 1, is implicit.\npub const log_poly = [5]f64{ ");
+    try w.writeAll("pub const log_poly = [5]f64{ ");
     try list(w, log_poly);
-    try w.writeAll(" };\n/// B[0] to B[10] for inputs near 1.\npub const log_poly1 = [11]f64{ ");
+    try w.writeAll(" };\npub const log_poly1 = [11]f64{ ");
     try list(w, log_poly1);
-    try w.writeAll(" };\npub const LogEntry = struct { a: f64, b: f64 };\n/// (invc, logc) per subinterval.\npub const log_tab = [128]LogEntry{\n");
-    try entries(w, log_tab);
-    try w.writeAll("};\n/// (chi, clo) per subinterval, for the build without FMA.\npub const log_tab2 = [128]LogEntry{\n");
-    try entries(w, log_tab2);
+    try w.writeAll(" };\npub const log_tab = [128]struct { invc: f64, logc: f64 }{\n");
+    try entries(w, log_tab, "invc", "logc");
+    try w.writeAll("};\npub const log_tab2 = [128]struct { chi: f64, clo: f64 }{\n");
+    try entries(w, log_tab2, "chi", "clo");
     try w.writeAll("};\n");
 }
 
@@ -83,11 +83,12 @@ fn list(w: *std.Io.Writer, values: []const []const u8) !void {
     for (values, 0..) |value, i| try w.print("{s}{f}", .{ if (i == 0) "" else ", ", float(value) });
 }
 
-fn entries(w: *std.Io.Writer, values: []const []const u8) !void {
-    for (0..values.len / 2) |i| try w.print("    .{{ .a = {f}, .b = {f} }},\n", .{ float(values[2 * i]), float(values[2 * i + 1]) });
+fn entries(w: *std.Io.Writer, values: []const []const u8, comptime first: []const u8, comptime second: []const u8) !void {
+    for (0..values.len / 2) |i| {
+        try w.print("    .{{ ." ++ first ++ " = {f}, ." ++ second ++ " = {f} }},\n", .{ float(values[2 * i]), float(values[2 * i + 1]) });
+    }
 }
 
-// A C hex float as a Zig float literal: 0x1p-1 and 0x1.8p52 already are; 0x0 needs a point.
 const Float = struct {
     text: []const u8,
 
@@ -101,14 +102,12 @@ fn float(text: []const u8) Float {
     return .{ .text = text };
 }
 
-// The number after `.NAME = ` in a C designated initializer.
 fn scalar(text: []const u8, name: []const u8) ![]const u8 {
     var key: [64]u8 = undefined;
     const start = (std.mem.indexOf(u8, text, try std.fmt.bufPrint(&key, ".{s} = ", .{name})) orelse return error.MissingTable) + name.len + 4;
     return number(text, start) orelse error.MissingTable;
 }
 
-// The numbers inside `.NAME = { ... }`, comments removed; exactly `expected` of them.
 fn block(allocator: std.mem.Allocator, text: []const u8, name: []const u8, expected: usize) ![]const []const u8 {
     var key: [64]u8 = undefined;
     const open = (std.mem.indexOf(u8, text, try std.fmt.bufPrint(&key, ".{s} = {{", .{name})) orelse return error.MissingTable) + name.len + 4;
@@ -136,8 +135,6 @@ fn block(allocator: std.mem.Allocator, text: []const u8, name: []const u8, expec
     return values.items;
 }
 
-// A hex number at `start`: an optional minus, 0x, hex digits and points, and an optional binary
-// exponent.
 fn number(text: []const u8, start: usize) ?[]const u8 {
     var i = start;
     if (i < text.len and text[i] == '-') i += 1;
@@ -162,7 +159,6 @@ test "[unit] - [libm-data]: reads C hex numbers, table bodies, and writes Zig fl
     try std.testing.expectEqualStrings("-0x1.62e42fefa0000p-8", number("-0x1.62e42fefa0000p-8,", 0).?);
     try std.testing.expectEqualStrings("0x3ff0000000000000", number("0x3ff0000000000000, ", 0).?);
     try std.testing.expectEqualStrings("0x1p-1", number("0x1p-1}", 0).?);
-    // A `p` without digits is not an exponent.
     try std.testing.expectEqualStrings("0x1.8", number("0x1.8p,", 0).?);
     try std.testing.expectEqual(null, number("x0x1", 0));
     try std.testing.expectEqual(null, number("0x,", 0));

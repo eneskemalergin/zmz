@@ -1,13 +1,12 @@
-//! SHA-1 for the indexedmzML checksum. Whole blocks use the x86 SHA extensions when the
-//! CPU has them, about 2.7 times std's scalar rounds; both paths give the same digest.
+//! SHA-1 for the checksum of indexed mzML, with std's interface, state, and padding. Whole blocks
+//! take the x86 SHA extensions when the CPU has them, with the same digest; that code is compiled
+//! by the LLVM backend only.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const kernel = @import("kernel_options");
 const core = @import("core.zig");
 
-/// Streaming SHA-1 with std's update and `finalResult`. It keeps std's state, partial block,
-/// and padding; only whole blocks take the SHA extension path.
 pub const Sha1 = struct {
     inner: std.crypto.hash.Sha1 = .init(.{}),
 
@@ -37,17 +36,10 @@ pub const Sha1 = struct {
     }
 };
 
-// HACK: Zig's self-hosted x86 backend cannot assemble vector memory operands; drop the
-// stage2_llvm check when it can.
 const USE_SHA_NI = builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm and kernel.dispatch;
 
-// pshufb mask reversing 16 bytes, so four big-endian words load with W0 in lane 3.
 const REVERSE: [16]u8 align(16) = .{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
 
-// One block is 20 groups of four rounds. xmm0 holds ABCD; E alternates between xmm1 and
-// xmm2, the other register saving ABCD for the next group's E. Schedule vector W[k] lives in
-// xmm3 + k % 4: group g adds W[g], starts W[g + 3] (sha1msg1), folds W[g] into W[g + 2]
-// (pxor), and finishes W[g + 1] (sha1msg2). The round function changes every five groups.
 const ROUNDS = rounds: {
     const w = [_][]const u8{ "%%xmm3", "%%xmm4", "%%xmm5", "%%xmm6" };
     var text: []const u8 = "";
@@ -64,7 +56,6 @@ const ROUNDS = rounds: {
     break :rounds text;
 };
 
-// Callers check core.hasSha first: these instructions need SHA and SSSE3.
 noinline fn compress(state: *[5]u32, data: []const u8) void {
     var abcd: [4]u32 align(16) = state[0..4].*;
     var e: [4]u32 align(16) = .{ 0, 0, 0, state[4] };

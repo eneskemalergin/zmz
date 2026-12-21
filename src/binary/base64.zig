@@ -1,6 +1,11 @@
-//! Encodes and decodes padded Base64 in caller-owned buffers without allocating. Input and output
-//! must be disjoint (`OverlappingBuffers` otherwise), and output after a failure is unspecified. On
-//! x86-64, AVX2 is used when available and touches nothing outside the given slices.
+//! Encodes and decodes padded Base64 in caller-owned buffers, without allocating. Decoding skips
+//! XML white space. Input and output must not overlap (`OverlappingBuffers`), and output after a
+//! failure is unspecified.
+//!
+//! `Decoder` takes text in fragments. It is a plain value, so a copy restores an earlier state.
+//! `take` hands out what is decoded and starts over at the front of the output, so a small window
+//! serves a long text. On x86-64 whole blocks take AVX2 kernels when the CPU has it; they are
+//! compiled by the LLVM backend only.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -19,27 +24,17 @@ pub const DecodeError = error{
 };
 pub const EncodeError = error{ OutputTooSmall, LengthOverflow, OverlappingBuffers };
 
-/// Successful input and output counts; significant bytes include padding.
 pub const Counts = struct {
     text_bytes: usize = 0,
     significant_bytes: usize = 0,
     decoded_bytes: usize = 0,
 };
 
-/// Decodes XML text given in fragments into a borrowed output, keeping at most one incomplete
-/// quartet between updates; fragments are borrowed only during update. Failures are sticky.
-/// counts is current after every successful update and final after finish; output holds the
-/// whole payload only after finish. A Decoder is a plain value: a copy taken before an update
-/// restores the state from before it.
-///
-/// `take` hands out the bytes decoded since the last take and reuses output from its start,
-/// so a window that holds one update's bytes replaces a buffer for the whole payload.
 pub const Decoder = struct {
     pub const Error = DecodeError || error{ AlreadyFinished, FailedState };
 
     output: []u8,
     counts: Counts = .{},
-    // Decoded bytes already handed out by take; output index = decoded_bytes - taken.
     taken: usize = 0,
     quartet: [4]u8 = undefined,
     quartet_len: u3 = 0,
@@ -51,7 +46,6 @@ pub const Decoder = struct {
         return .{ .output = output };
     }
 
-    /// Consumes one text fragment. Empty fragments are valid before finish.
     pub noinline fn update(self: *Decoder, text: []const u8) UpdateError!void {
         if (self.failed) return error.FailedState;
         if (self.finished) return error.AlreadyFinished;
@@ -59,29 +53,21 @@ pub const Decoder = struct {
         return self.consume(text);
     }
 
-    /// Returns the bytes decoded since the last take; the next update writes from output's
-    /// start again. The slice is valid until the next update.
     pub fn take(self: *Decoder) []u8 {
         const n = self.counts.decoded_bytes - self.taken;
         self.taken = self.counts.decoded_bytes;
         return self.output[0..n];
     }
 
-    /// Decodes later updates into `output`, from its start, as `take` does. Bytes not yet taken
-    /// are dropped; call `take` first.
     pub fn retarget(self: *Decoder, output: []u8) void {
         self.output = output;
         self.taken = self.counts.decoded_bytes;
     }
 
-    /// Returns the text characters per update that always fit a window of `window` bytes with
-    /// `take`: a quartet left from the previous update has at most 3 characters, so 4 per 3 bytes
-    /// fit. A window under 3 bytes gives 0, which fits nothing: give it 3 bytes or more.
     pub fn pieceFor(window: usize) usize {
         return window / 3 * 4;
     }
 
-    /// Checks the final quartet and returns the counts; call it once.
     pub fn finish(self: *Decoder) error{ TruncatedInput, AlreadyFinished, FailedState }!Counts {
         if (self.failed) return error.FailedState;
         if (self.finished) return error.AlreadyFinished;
@@ -102,7 +88,6 @@ pub const Decoder = struct {
         FailedState,
     };
 
-    // One fragment without the sticky-state checks, which the one-shot decode does not need.
     fn consume(self: *Decoder, text: []const u8) !void {
         if (overlaps(self.output, text)) return error.OverlappingBuffers;
         if (text.len > std.math.maxInt(usize) - self.counts.text_bytes) return error.LengthOverflow;
@@ -172,7 +157,6 @@ pub fn encodedSize(source_len: usize) error{LengthOverflow}!usize {
     return std.math.mul(usize, groups, 4) catch error.LengthOverflow;
 }
 
-/// Writes canonical padded Base64.
 pub fn encode(output: []u8, source: []const u8) EncodeError![]u8 {
     if (overlaps(output, source)) return error.OverlappingBuffers;
     const required = try encodedSize(source.len);
@@ -181,8 +165,6 @@ pub fn encode(output: []u8, source: []const u8) EncodeError![]u8 {
     return output[0..required];
 }
 
-/// Decodes XML text, allowing XML whitespace between Base64 characters, and returns the
-/// written prefix of output. Decoding past output's capacity fails with `OutputTooSmall`.
 pub fn decode(output: []u8, source: []const u8) DecodeError![]u8 {
     var decoder = Decoder.init(output);
     try decoder.consume(source);
@@ -190,8 +172,6 @@ pub fn decode(output: []u8, source: []const u8) DecodeError![]u8 {
     return output[0..decoder.counts.decoded_bytes];
 }
 
-// HACK: Zig's self-hosted x86 backend cannot assemble vector memory operands; drop the
-// stage2_llvm check when it can.
 const USE_AVX2 = builtin.cpu.arch == .x86_64 and kernel.dispatch and builtin.zig_backend == .stage2_llvm;
 
 const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -347,8 +327,6 @@ const AVX2_DECODE: [8][32]u8 align(32) = .{
     @bitCast([_]u32{ 0, 1, 2, 4, 5, 6, 3, 7 }),
 };
 
-// Pointer-only assembly keeps AVX instructions out of the baseline calling convention.
-// Each encoding block reads 28 bytes for 24 input bytes; the loop requires 32 remaining.
 noinline fn encodeAvx2(input: []const u8, output: []u8) usize {
     const groups = (input.len - 8) / 24;
     var source: usize = undefined;
@@ -425,8 +403,6 @@ noinline fn encodeAvx2(input: []const u8, output: []u8) usize {
     return groups * 24;
 }
 
-// A failed block writes nothing. The scalar prefix handles its first exceptional group.
-// The two stores write exactly 24 bytes, including when output ends at that block.
 noinline fn decodeAvx2(input: []const u8, output: []u8) usize {
     var source: usize = undefined;
     var destination: usize = undefined;

@@ -10,8 +10,6 @@ const Draws = @import("../mzml/support.zig").Draws;
 const fuzzSeeded = @import("../mzml/support.zig").fuzzSeeded;
 const underSmith = @import("../mzml/support.zig").underSmith;
 
-// The one thing wrong with a generated array, if anything. Each has one outcome whatever the
-// rest of the pair holds, so the model knows the error to expect.
 const Defect = enum {
     none,
     no_count,
@@ -40,15 +38,11 @@ const Defect = enum {
     }
 };
 
-// What the model says of one array: the bytes of the values a read returns, or its error, and
-// where its bytes end in the binary file (zero for an array that is not read from it).
 const Modeled = struct {
     defect: Defect = .none,
     primitive: mzml.model.Primitive = .float32,
     values: []const u8 = &.{},
     end: u64 = 0,
-    // The role the index knows the array by; null for another role and for an array kept in
-    // the document, neither of which the index holds.
     role: ?imzml.IndexedReader.Role = null,
     external: bool = true,
 };
@@ -69,7 +63,6 @@ const Generator = struct {
         return result;
     }
 
-    // The values a read returns for stored bytes: the narrow integers widened, the rest as stored.
     fn decoded(self: Generator, storage: Storage, stored: []const u8) ![]const u8 {
         const size = storage.size();
         if (size >= 4) return stored;
@@ -93,7 +86,6 @@ const Generator = struct {
             1 => support.INTENSITY,
             else => null,
         };
-        // An array kept in the document, as mzML keeps it.
         if (defect == .none and draws.chance(1, 8)) {
             const raw = try self.bytes(8 * draws.index(5));
             const text = try self.arena.alloc(u8, try zmz.base64.encodedSize(raw.len));
@@ -123,7 +115,6 @@ const Generator = struct {
             .type_term = TYPE_TERMS[kind],
             .compression = if (zlib) support.ZLIB else support.NO_COMPRESSION,
             .role = role,
-            // The encoded length rules only a zlib array; for the others any value may be written.
             .encoded_length = if (zlib) stored.len else switch (draws.index(3)) {
                 0 => null,
                 1 => stored.len,
@@ -149,14 +140,11 @@ const Generator = struct {
             .zlib_no_length => spec.encoded_length = null,
         }
         if (defect == .zlib_wrong_count) spec.count = if (count > 1 and draws.chance(1, 2)) count - 1 else count + 1;
-        // An array of no values is not read, so where it claims to lie, and whether a zlib one
-        // states its encoded length, change nothing.
         if (defect == .none and count == 0 and draws.chance(1, 2)) {
             spec.offset = if (draws.chance(1, 2)) draws.index(16) else (1 << 40) + @as(u64, draws.value(u16));
             spec.stored = false;
             if (draws.chance(1, 2)) spec.encoded_length = null;
         }
-        // An array of no values is never read, so it has no end in the file to run past.
         const end: u64 = if (spec.stored and count != 0) self.pair.ibd.items.len + stored.len else 0;
         return .{ spec, .{
             .defect = defect,
@@ -183,8 +171,6 @@ const MAX_ARRAYS = 4;
 
 const Context = struct { compressor: *zmz.zlib.Compressor };
 
-// Generates a pair, reads it, and requires each array's values or the first failing array's
-// error exactly; then changes bytes of the document and requires a clean outcome twice alike.
 fn readGeneratedPair(context: Context, draws: Draws) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -210,8 +196,6 @@ fn readGeneratedPair(context: Context, draws: Draws) anyerror!void {
         var specs: [MAX_ARRAYS]support.Array = undefined;
         lengths[s] = draws.index(MAX_ARRAYS + 1);
         for (0..lengths[s]) |a| {
-            // The offset an array gets is the file's length when it is written, so each array is
-            // generated and written before the next.
             const made = try generator.array();
             specs[a] = made[0];
             model[s][a] = made[1];
@@ -225,7 +209,6 @@ fn readGeneratedPair(context: Context, draws: Draws) anyerror!void {
     }
     try pair.finish();
 
-    // Sometimes the binary file is cut short, anywhere from nothing to its whole length.
     const size: usize = if (draws.chance(1, 4)) draws.index(pair.ibd.items.len + 1) else pair.ibd.items.len;
     const ibd = pair.ibd.items[0..size];
     const ignore = draws.chance(1, 3);
@@ -238,7 +221,6 @@ fn readGeneratedPair(context: Context, draws: Draws) anyerror!void {
     var input = std.Io.Reader.fixed(pair.document.items);
     var reader = try imzml.Reader.init(std.testing.allocator, &input, .{ .bytes = ibd }, options);
     defer reader.deinit();
-    // A changed document may declare any length; the limit keeps what it can claim small.
     var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{ .array_bytes = 1 << 20 });
     defer decoded.deinit();
 
@@ -253,7 +235,6 @@ fn readGeneratedPair(context: Context, draws: Draws) anyerror!void {
     }
     const header = try reader.readHeader();
     for (0..spectra) |s| {
-        // The first array that cannot be read decides the record.
         const failure: ?struct { anyerror, usize } = for (model[s][0..lengths[s]], 0..) |array, a| {
             if (selecting and a % 2 == 0) continue;
             switch (array.defect) {
@@ -294,8 +275,6 @@ fn readGeneratedPair(context: Context, draws: Draws) anyerror!void {
 
     try expectIndexed(&pair, ibd, ignore, model[0..spectra], lengths[0..spectra]);
 
-    // The same pair with bytes of its document changed, or its end cut off: any outcome is a
-    // record or an error with a report, and reading it again gives the same.
     const document = try arena.dupe(u8, pair.document.items);
     for (0..draws.valueRangeAtMost(u32, 1, 4)) |_| document[draws.index(document.len)] = draws.value(u8);
     const cut = if (draws.chance(1, 6)) document[0..draws.index(document.len + 1)] else document;
@@ -315,9 +294,6 @@ fn readGeneratedPair(context: Context, draws: Draws) anyerror!void {
     try std.testing.expectEqual(outcomes[0], outcomes[1]);
 }
 
-// Builds the index over a generated pair and requires what the model says: the first spectrum
-// the build cannot place and its error, or every spectrum found by its pixel and its two arrays
-// read alike.
 fn expectIndexed(
     pair: *const support.Pair,
     ibd: []const u8,
@@ -362,7 +338,6 @@ fn expectIndexed(
     defer decoded.deinit();
     for (model, lengths, 0..) |arrays, length, s| {
         try std.testing.expectEqual(@as(?usize, s), index.find(.{ .x = @intCast(s + 1), .y = 1 }));
-        // The m/z array first, then the intensity array, whatever order the document has them in.
         var held: [2]?Modeled = .{ null, null };
         for (arrays[0..length]) |array| {
             if (array.external) if (array.role) |role| {

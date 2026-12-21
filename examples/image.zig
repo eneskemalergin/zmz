@@ -1,11 +1,10 @@
-//! Prints, for every pixel of an imzML image, the intensity at the m/z nearest a requested one:
-//! the values an ion image is drawn from.
+//! Prints, for every pixel of an imzML image, the intensity at the m/z nearest a requested one: the
+//! values an ion image is drawn from.
 //!
-//! An imzML data set is two files. This program takes the document and expects the binary file
-//! beside it, under the same name with the extension `.ibd`, which is where writers put it. It
-//! builds the index by pixel, then reads each spectrum's arrays from the binary file alone. In a
-//! continuous pair every spectrum has the same m/z array at the same place, so the nearest m/z
-//! is looked for once.
+//! It takes the document and expects the binary file beside it, under the same name with the
+//! extension `.ibd`. The index finds the pixels, and each spectrum's arrays come from the binary
+//! file alone. The spectra of a continuous pair share one m/z array, so the nearest m/z is looked
+//! for once.
 
 const std = @import("std");
 const zmz = @import("zmz");
@@ -28,7 +27,6 @@ pub fn main(init: std.process.Init) !void {
     const binary = try std.Io.Dir.cwd().openFile(init.io, binary_path, .{});
     defer binary.close(init.io);
 
-    // The build compares the two files' UUIDs, so a binary file of another data set stops here.
     var report: ?imzml.Diagnostic = null;
     var index = imzml.IndexedReader.buildWithDiagnostic(
         init.gpa,
@@ -50,12 +48,10 @@ pub fn main(init: std.process.Init) !void {
     }
     try output.interface.writeAll("# x y m/z intensity\n");
 
-    // Two owners, so the m/z values stay valid while intensities are read.
     var mz_arrays = mzml.DecodedArrays.init(init.gpa, .{});
     defer mz_arrays.deinit();
     var intensity_arrays = mzml.DecodedArrays.init(init.gpa, .{});
     defer intensity_arrays.deinit();
-    // The m/z array last searched, by its place in the binary file, and what was found in it.
     var searched: ?imzml.External = null;
     var nearest: ?Nearest = null;
 
@@ -69,7 +65,6 @@ pub fn main(init: std.process.Init) !void {
         }
         const found = nearest orelse continue;
         const intensity = (try index.readArray(at, .intensity, &intensity_arrays)) orelse continue;
-        // A spectrum whose two arrays differ in length has no intensity for that m/z.
         const value = numberAt(intensity, found.index) orelse continue;
         try output.interface.print("{d} {d} {d} {d}\n", .{ position.x, position.y, found.mz, value });
     }
@@ -78,7 +73,6 @@ pub fn main(init: std.process.Init) !void {
 
 const Nearest = struct { index: usize, mz: f64 };
 
-// Arrays keep the type the file stores, so each read matches on the union.
 fn numberAt(values: mzml.DecodedArrays.Values, index: usize) ?f64 {
     return switch (values) {
         .float32 => |numbers| if (index < numbers.len) numbers[index] else null,
@@ -88,7 +82,6 @@ fn numberAt(values: mzml.DecodedArrays.Values, index: usize) ?f64 {
     };
 }
 
-// The value nearest the target, by a scan: nothing says an m/z array is sorted.
 fn nearestTo(values: mzml.DecodedArrays.Values, target: f64) ?Nearest {
     var best: ?Nearest = null;
     var index: usize = 0;

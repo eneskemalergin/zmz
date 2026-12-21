@@ -11,11 +11,9 @@ const allocator = std.testing.allocator;
 const INDEXED = @embedFile("../mzml/data/writer_indexed.mzML");
 const PEAKS = "COM=run\nBEGIN IONS\nTITLE=a\n1 2\n3 4\nEND IONS\nBEGIN IONS\nTITLE=b\n5 6\nEND IONS\n;end\n";
 
-// Header bytes with no optional field, and with every one: extra bytes, a name, a comment.
 const PLAIN = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff";
 const FULL = "\x1f\x8b\x08\x1f\x01\x02\x03\x04\x00\x03" ++ "\x05\x00extra" ++ "name\x00" ++ "comment\x00";
 
-// One member of stored blocks, with its checksums from std.
 fn writeMember(out: *std.Io.Writer, header: []const u8, bytes: []const u8) !void {
     try out.writeAll(header);
     if (header[3] & 2 != 0) try out.writeInt(u16, @truncate(std.hash.Crc32.hash(header)), .little);
@@ -40,7 +38,6 @@ fn compressed(bytes: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-// Reads a file to its end: its decompressed length, or its failure.
 fn read(bytes: []const u8, options: gzip.Options) !u64 {
     var gz = try gzip.Decompressor.init(allocator);
     defer gz.deinit();
@@ -58,7 +55,6 @@ fn read(bytes: []const u8, options: gzip.Options) !u64 {
 }
 
 test "[unit] - [gzip]: reads every member as one file, whatever its header and the input's pieces" {
-    // `gzip -9n` of a block, as a Huffman stream.
     const gnu = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x03\x73\x72\x75\xf7\xf4\x53\xf0\xf4\xf7\x0b\xe6\x0a\xf1\x0c\xf1\x71" ++
         "\xb5\x4d\xe4\x32\x54\x30\x82\x63\x57\x3f\x17\x88\x24\x00\xea\xdb\xd6\x45\x28\x00\x00\x00";
     var file: std.Io.Writer.Allocating = .init(allocator);
@@ -68,7 +64,6 @@ test "[unit] - [gzip]: reads every member as one file, whatever its header and t
     try file.writer.writeAll(gnu);
     var gz = try gzip.Decompressor.init(allocator);
     defer gz.deinit();
-    // The same storage reads one file after another.
     for ([_]usize{ 0, 1, 7 }) |piece| {
         var buffer: [16]u8 = undefined;
         var pieces: std.testing.Reader = .init(&buffer, &.{.{ .buffer = file.written() }});
@@ -89,7 +84,6 @@ test "[failure] - [gzip]: names what is wrong with a file" {
     const boundary = file.written().len;
     try writeMember(&file.writer, PLAIN, "second");
     const bytes = file.written();
-    // A cut between members leaves a whole file, and one byte past it is no member.
     for (0..bytes.len + 1) |length| {
         const result = read(bytes[0..length], .{});
         if (length == boundary) {
@@ -102,20 +96,23 @@ test "[failure] - [gzip]: names what is wrong with a file" {
         }
     }
     const Change = struct { at: usize, expected: gzip.Error };
+    const magic, const method, const flags = .{ 0, 2, 3 };
     const checksum = FULL.len;
+    const block_length, const block_bytes = .{ checksum + 3, checksum + 7 };
     const trailer = bytes.len - 8;
+    const plain_length = trailer + 4;
     for ([_]Change{
-        .{ .at = 0, .expected = error.InvalidData }, // the magic
-        .{ .at = 2, .expected = error.InvalidData }, // the method
-        .{ .at = 3, .expected = error.InvalidData }, // a reserved flag
+        .{ .at = magic, .expected = error.InvalidData },
+        .{ .at = method, .expected = error.InvalidData },
+        .{ .at = flags, .expected = error.InvalidData },
         .{ .at = checksum, .expected = error.ChecksumMismatch },
-        .{ .at = checksum + 3, .expected = error.InvalidData }, // a stored block's length
-        .{ .at = checksum + 7, .expected = error.ChecksumMismatch }, // its bytes
+        .{ .at = block_length, .expected = error.InvalidData },
+        .{ .at = block_bytes, .expected = error.ChecksumMismatch },
         .{ .at = boundary, .expected = error.TrailingInput },
         .{ .at = trailer, .expected = error.ChecksumMismatch },
         .{ .at = trailer + 3, .expected = error.ChecksumMismatch },
-        .{ .at = trailer + 4, .expected = error.ChecksumMismatch }, // the length
-        .{ .at = trailer + 7, .expected = error.ChecksumMismatch },
+        .{ .at = plain_length, .expected = error.ChecksumMismatch },
+        .{ .at = plain_length + 3, .expected = error.ChecksumMismatch },
     }) |change| {
         bytes[change.at] ^= 0x80;
         defer bytes[change.at] ^= 0x80;
@@ -126,7 +123,6 @@ test "[failure] - [gzip]: names what is wrong with a file" {
     try file.writer.splatByteAll(0, 20);
     try std.testing.expectError(error.TrailingInput, read(file.written(), .{}));
 
-    // A name of more than 1 MiB.
     const long = try allocator.alloc(u8, PLAIN.len + 1024 * 1024 + 1);
     defer allocator.free(long);
     @memset(long, 'n');
@@ -148,12 +144,9 @@ test "[failure] - [gzip]: names what is wrong with a file" {
 
 const Route = enum { records, pixels, events, blocks };
 
-// Everything a reader returns, as one hash; a failure's report goes to `report`.
 fn digest(route: Route, input: *std.Io.Reader, gz: ?*gzip.Decompressor, report: *std.Io.Writer) !u64 {
     var hash: std.hash.Wyhash = .init(0);
     switch (route) {
-        // An imzML reader reads the same document, its arrays kept in it, beside an empty binary
-        // file.
         inline .records, .pixels => |kind| {
             var reader = if (kind == .records)
                 try mzml.StreamReader.init(allocator, input, .{ .gzip = gz })
@@ -208,13 +201,10 @@ test "[integration] - [gzip]: every reader gives what it gives for the plain fil
         var input = std.Io.Reader.fixed(file);
         try std.testing.expectEqual(expected, try digest(route, gz.startReader(&input, .{}), &gz, &report));
         try gz.finish();
-        // Damage is reported by the end of the records, also those of an indexed document, which
-        // end before the file does.
         file[file.len - 8] ^= 1;
         input = std.Io.Reader.fixed(file);
         try std.testing.expectError(error.ReadFailed, digest(route, gz.startReader(&input, .{}), &gz, &report));
         try std.testing.expectError(error.ChecksumMismatch, gz.finish());
-        // A plain file read with that decompressor in the options is not its file.
         for ([_]bool{ false, true }) |unread| {
             var other = std.Io.Reader.fixed(file[0..100]);
             if (unread) _ = gz.startReader(&other, .{});
@@ -248,7 +238,6 @@ test "[failure] - [gzip]: a reader's report names why its gzip input failed" {
             if (case.named and route != .blocks)
                 try std.testing.expect(std.mem.indexOf(u8, report.buffered(), "; stage=input; input_event=") != null);
         }
-        // A failure of the file under the decompressor is no damage.
         var failing = std.Io.Reader.failing;
         var empty: [16]u8 = undefined;
         failing.buffer = &empty;
@@ -277,7 +266,6 @@ test "[failure] - [gzip]: every index refuses a gzip file, and no reader takes o
         try std.testing.expectEqual(.unsupported_source, mgf_report.?.id);
         try std.testing.expectError(error.UnsupportedSource, zmz.imzml.IndexedReader.build(allocator, source, .{ .bytes = "" }, .{}));
     }
-    // An index reads its own source, so it leaves a decompressor in its options alone.
     var gz = try gzip.Decompressor.init(allocator);
     defer gz.deinit();
     var other = std.Io.Reader.fixed(file[0..100]);
@@ -297,7 +285,6 @@ test "[failure] - [gzip]: every index refuses a gzip file, and no reader takes o
     }
 }
 
-// Copies the indexed document, records and arrays as they are, or the peak list.
 fn copyInto(sink: *std.Io.Writer, which: enum { plain, indexed, blocks }) !void {
     var input = std.Io.Reader.fixed(if (which == .blocks) PEAKS else INDEXED);
     if (which == .blocks) {
@@ -332,7 +319,6 @@ test "[integration] - [gzip]: every writer's file decompresses to what it writes
         defer file.deinit();
         try copyInto(try gz.startWriter(&file.writer), which);
         try gz.finishWriter();
-        // Zig's decoder reads the file, one member with no optional field.
         try std.testing.expectEqualStrings("\x1f\x8b\x08\x00\x00\x00\x00\x00", file.written()[0..8]);
         var input = std.Io.Reader.fixed(file.written());
         var window: [std.compress.flate.max_window_len]u8 = undefined;
@@ -357,7 +343,6 @@ test "[failure] - [gzip]: a full sink fails the write, and the storage starts ov
         } else |err| try std.testing.expectEqual(error.WriteFailed, err);
         try std.testing.expectError(error.InvalidState, gz.finishWriter());
     }
-    // More than the compressor holds at once, so a write fails before the end.
     var noise: [128 * 1024]u8 = undefined;
     var prng = std.Random.DefaultPrng.init(1);
     prng.random().bytes(&noise);

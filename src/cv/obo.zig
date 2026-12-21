@@ -1,24 +1,21 @@
-//! Parses OBO 1.2 and 1.4 files into `Vocabulary` tables. Internal: `Vocabulary.parseObo` and the
-//! vocabulary generator call it.
+//! Parses OBO 1.2 and 1.4 files into the tables of `Vocabulary`. Internal: `Vocabulary.parseObo`
+//! and the vocabulary generator call it.
 //!
-//! Lines may continue with a trailing backslash; `!` starts a comment outside quotes, which ends
-//! with its line even after a backslash, and is refused inside braces and brackets; values keep
+//! Lines may continue with a trailing backslash, but a comment ends with its line. Values keep
 //! their escaped spelling in the source fields and are decoded in the modeled ones. `[Term]`
-//! stanzas become terms, `[Typedef]` stanzas only reserve their IDs, and other stanzas are refused.
-//! Terms are sorted by accession bytes, parents and relation targets become table positions (or
-//! external identifiers when the file has no such term), and the ancestor closure is computed,
-//! refusing a cycle in `is_a`.
+//! stanzas become terms, `[Typedef]` stanzas only reserve their IDs, and other stanzas are refused,
+//! as is a cycle in `is_a`.
+//!
+//! Terms are read into an arena and sorted, `Graph` turns the names they point at into table
+//! positions, and `Tables` appends everything twice: first to count, then to write into one block
+//! of that size.
 
 const std = @import("std");
 const TextTable = @import("../text_table.zig").TextTable;
 const Vocabulary = @import("vocabulary.zig");
 
-// The largest file `parse` accepts.
 const MAX_BYTES = 32 * 1024 * 1024;
-// The ancestor closure stores every term's ancestors, so it grows with the square of an is_a
-// chain's depth; past these it is `TooLarge`. The full psi-ms.obo has 24,277 entries.
 const MAX_CLOSURE_ENTRIES = 1 << 24;
-// Ancestor entries copied while merging parents' lists, before duplicates are dropped.
 const MAX_CLOSURE_WORK = 1 << 26;
 
 pub const Error = std.mem.Allocator.Error || error{
@@ -55,12 +52,9 @@ const Alias = struct { id: []const u8, term: u32 };
 
 const Edge = struct { kind: []const u8, target: []const u8, modifiers: []const u8 };
 
-/// The block that holds a file's tables.
 pub const Storage = []align(ALIGNMENT) u8;
 const ALIGNMENT = @alignOf(u32);
 
-/// Fills `core` and `parsed` with tables in one block, exactly as large as they are, which the
-/// caller frees with `gpa`.
 pub fn parse(
     gpa: std.mem.Allocator,
     bytes: []const u8,
@@ -71,12 +65,9 @@ pub fn parse(
     if (bytes.len > MAX_BYTES) return error.TooLarge;
     if (!std.unicode.utf8ValidateSlice(bytes) or std.mem.indexOfScalar(u8, bytes, 0) != null)
         return error.InvalidObo;
-    // What the terms are read into, and all the tables are not.
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     const allocator = scratch.allocator();
-    // Kept by reference: a list that grows in an arena leaves its shorter selves behind, and a sort
-    // of the records themselves would move each many times.
     var records: std.ArrayList(*const Record) = .empty;
     var headers: std.ArrayList(Vocabulary.Field) = .empty;
     var reserved: TextTable = .{};
@@ -136,7 +127,6 @@ pub fn parse(
     return build(allocator, gpa, records.items, headers.items, &reserved, core, parsed);
 }
 
-// About what a term takes in a real file, for the room its ID gets before the terms are read.
 const TERM_BYTES = 256;
 
 fn build(
@@ -148,12 +138,9 @@ fn build(
     core: *Vocabulary.Core,
     parsed: *Vocabulary.Parsed,
 ) Error!Storage {
-    // The terms' IDs at their positions, then the alternate IDs in the order of `aliases`.
     var positions: TextTable = .{};
     try positions.expect(allocator, records.len);
     for (records) |record| _ = try put(allocator, &positions, record.id);
-    // An alternate ID stands for its term wherever another term names it, so all are known before
-    // the first relation is read.
     var aliases: std.ArrayList(Alias) = .empty;
     for (records, 0..) |record, index| for (record.alternate_ids) |alias| {
         if (reserved.find(alias) != null or !(try put(allocator, &positions, alias)).added) return error.DuplicateId;
@@ -167,9 +154,6 @@ fn build(
         }
     }.less);
 
-    // Everything is appended twice: the first time only counted, so the tables get one block of
-    // exactly their size, and the second time written there. The names terms point at are
-    // collected the first time, in order, and found again the second.
     var graph: Graph = .{ .positions = &positions, .aliases = by_position, .terms = records.len };
     var tables: Tables = .{};
     try tables.append(allocator, records, headers, aliases.items, &graph);
@@ -190,27 +174,20 @@ fn build(
     return storage;
 }
 
-// Resolves the names terms point at to table positions, and collects those outside the table, the
-// subsets, and the relation kinds, each once, in the order they are first seen.
 const Graph = struct {
     positions: *const TextTable,
-    // The term each alternate ID stands for, by the ID's place after the terms in `positions`.
     aliases: []const u32,
     terms: usize,
     externals: TextTable = .{},
     subsets: std.ArrayList([]const u8) = .empty,
     kinds: std.ArrayList([]const u8) = .empty,
 
-    // The table position of a target named by its ID or an alternate one, or its index among the
-    // external identifiers with EXTERNAL set.
     fn target(self: *Graph, allocator: std.mem.Allocator, id: []const u8) Error!u32 {
         if (self.positions.find(id)) |position|
             return if (position < self.terms) position else self.aliases[position - self.terms];
         return Vocabulary.EXTERNAL | (try put(allocator, &self.externals, id)).position;
     }
 
-    // A name's place in a set of at most 255, where it is added when it is new. Real resources
-    // have a dozen, and each lookup by kind scans them.
     fn named(allocator: std.mem.Allocator, names: *std.ArrayList([]const u8), name: []const u8) Error!u8 {
         for (names.items, 0..) |known, k| if (std.mem.eql(u8, known, name)) return @intCast(k);
         if (names.items.len == std.math.maxInt(u8)) return error.InvalidObo;
@@ -226,14 +203,12 @@ fn put(allocator: std.mem.Allocator, table: *TextTable, name: []const u8) Error!
     };
 }
 
-// Every term's ancestors through `is_a`, sorted by position; refuses a cycle.
 fn closure(allocator: std.mem.Allocator, parents: []const []const u32) Error![]const []const u32 {
     const terms = parents.len;
     const state = try allocator.alloc(enum(u2) { unseen, active, done }, terms);
     @memset(state, .unseen);
     const ancestors = try allocator.alloc([]const u32, terms);
     var scratch: std.ArrayList(u32) = .empty;
-    // An explicit stack of terms whose ancestors are being collected, parents first.
     var stack: std.ArrayList(u32) = .empty;
     var entries: usize = 0;
     var work: usize = 0;
@@ -285,7 +260,6 @@ fn closure(allocator: std.mem.Allocator, parents: []const []const u32) Error![]c
     return ancestors;
 }
 
-// An array of a table. Until it has its place, what is appended is only counted.
 fn Array(comptime T: type) type {
     return struct {
         const Item = T;
@@ -300,7 +274,6 @@ fn Array(comptime T: type) type {
     };
 }
 
-// Strings appended so far are one fewer than `starts`, once there is any.
 const StringsBuilder = struct {
     text: Array(u8) = .{},
     starts: Array(u32) = .{},
@@ -330,7 +303,6 @@ fn ListsBuilder(comptime T: type) type {
             self.items.append(&.{item});
         }
 
-        // Ends the current term's list.
         fn close(self: *@This()) void {
             if (self.starts.len == 0) self.starts.append(&.{0});
             self.starts.append(&.{@intCast(self.items.len)});
@@ -364,8 +336,6 @@ const TextListsBuilder = struct {
     }
 };
 
-// The tables a file becomes: `append` everything, `place` them in a block of `size` bytes, and
-// append it again.
 const Tables = struct {
     ids: StringsBuilder = .{},
     names: StringsBuilder = .{},
@@ -458,7 +428,6 @@ const Tables = struct {
         }
     }
 
-    // Calls `visit` with every array of the tables, in one order.
     fn each(tables: anytype, context: anytype, comptime visit: anytype) void {
         inline for (@typeInfo(@TypeOf(tables.*)).@"struct".fields) |field| {
             const part = &@field(tables, field.name);
@@ -466,7 +435,6 @@ const Tables = struct {
         }
     }
 
-    // The bytes of everything counted, each array starting at a multiple of ALIGNMENT.
     fn size(self: *Tables) usize {
         var total: usize = 0;
         each(self, &total, struct {
@@ -477,7 +445,6 @@ const Tables = struct {
         return total;
     }
 
-    // Gives every array its part of a block of `size` bytes and starts it over.
     fn place(self: *Tables, storage: Storage) void {
         var rest = storage;
         each(self, &rest, struct {
@@ -533,7 +500,6 @@ fn continued(line: []const u8) bool {
     return backslashes % 2 != 0;
 }
 
-// Whether a comment starts in one piece of a continued line; `quoted` carries over to the next.
 fn startsComment(piece: []const u8, quoted: *bool) bool {
     var i: usize = 0;
     while (i < piece.len) : (i += 1) switch (piece[i]) {
@@ -595,7 +561,6 @@ fn escape(byte: u8) u8 {
         'n' => '\n',
         't' => '\t',
         'W' => ' ',
-        // OBO permits escaping any character; PSI-MS uses this in regexp definitions.
         else => byte,
     };
 }
@@ -615,7 +580,6 @@ fn decode(allocator: std.mem.Allocator, bytes: []const u8) Error![]const u8 {
     return result.items;
 }
 
-// The single value of a field the stanza must have.
 fn required(fields: []const Vocabulary.Field, tag: []const u8) Error![]const u8 {
     var found: ?[]const u8 = null;
     for (fields) |field| if (std.mem.eql(u8, field.tag, tag)) {
@@ -672,7 +636,6 @@ fn nameText(raw: []const u8) []const u8 {
     return raw;
 }
 
-// The tags that each name one identifier, and the list it goes to.
 const IDENTIFIER_LISTS = .{
     .{ "is_a", "parents" },
     .{ "alt_id", "alternate_ids" },
@@ -681,8 +644,6 @@ const IDENTIFIER_LISTS = .{
     .{ "subset", "subsets" },
 };
 
-// The lists of the stanza being read, used again for each one: a record gets copies of them at
-// their exact length.
 const Lists = struct {
     fields: std.ArrayList(Vocabulary.Field) = .empty,
     synonyms: std.ArrayList(Vocabulary.Text) = .empty,

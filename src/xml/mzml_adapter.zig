@@ -1,9 +1,15 @@
-//! Small XML scanner and writer for the XML constructs used by mzML.
+//! The XML that mzML needs: a cursor that reads it from a forward reader, and a writer. Neither
+//! knows mzML's elements. DTDs, external entities, XML 1.1, and names that are not ASCII are
+//! refused.
 //!
-//! The module is internal. Its event types (`Event` and the types it is built from),
-//! `Cursor.Namespace`, `ReadError`, `Rule`, and `MAX_DEPTH` reach callers through `mzml.Events`,
-//! `Diagnostic`, and `mzml.MAX_DEPTH`; the cursor and the writer serve the readers and the mzML
-//! writer only.
+//! The cursor puts one event at a time into `current`; what it holds is borrowed until the next,
+//! and offsets count source bytes. A scan of the buffer that cannot take what it finds leaves it
+//! unread for the path that reads one character at a time, so both give the same events and errors.
+//! The writer checks and escapes as it writes. Its `...Trusted` functions take names from the mzML
+//! writer's own tables only.
+//!
+//! Internal. The event types, `Cursor.Namespace`, `ReadError`, `Rule`, and `MAX_DEPTH` reach
+//! callers through `mzml.Events`, `Diagnostic`, and `mzml.MAX_DEPTH`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -16,7 +22,6 @@ pub const NAMESPACE = "http://psi.hupo.org/ms/mzml";
 pub const NAMESPACE_1_0 = "http://psi.hupo.org/schema_revision/mzML_1.0.0";
 pub const XSI = "http://www.w3.org/2001/XMLSchema-instance";
 pub const XMLNS_NAMESPACE = "http://www.w3.org/2000/xmlns/";
-/// Deepest element nesting, counting the root, that readers, writers, copies, and builders accept.
 pub const MAX_DEPTH = 64;
 pub const MAX_DECLARATION_BYTES = 4096;
 
@@ -31,33 +36,21 @@ pub const ReadError = error{
     InvalidState,
 };
 
-/// Which XML rule malformed input broke, kept with `InvalidXml` (`Cursor.xml_rule`).
 pub const Rule = enum {
-    /// The input ended inside markup or before the root element closed.
     unexpected_end,
-    /// An end tag that does not close the innermost open element, or closes none.
     mismatched_end_tag,
-    /// Non-whitespace text where no text is accepted.
     unexpected_text,
-    /// An element or text after the root element closed.
     content_after_root,
-    /// A malformed tag: a missing `>`, `=`, quote, or white space before an attribute.
     malformed_tag,
-    /// `<` inside an attribute value.
     less_than_in_attribute,
-    /// A malformed comment, CDATA section, or processing instruction, or `]]>` in text.
     malformed_markup,
-    /// A malformed XML declaration.
     malformed_declaration,
     invalid_name,
     duplicate_attribute,
-    /// A prefix with no namespace declaration in scope.
     unbound_prefix,
-    /// A reserved prefix or namespace misused, or a prefix bound to an empty URI.
     invalid_namespace_declaration,
     unknown_entity,
     invalid_character_reference,
-    /// A character XML 1.0 does not allow.
     invalid_character,
 };
 
@@ -66,18 +59,14 @@ pub const Error = ReadError || std.mem.Allocator.Error || error{
     WrongNamespace,
     UnexpectedEnd,
 };
-// What a fragment advance can return: it never checks the root's namespace, and after the
-// document ends it leaves current null again instead of failing.
 pub const AdvanceError = ReadError || std.mem.Allocator.Error;
 
-/// A parsed QName with its resolved namespace URI.
 pub const ExpandedName = struct {
     prefix: ?[]const u8,
     local: []const u8,
     namespace_uri: ?[]const u8,
 };
 
-/// A source QName and expanded form borrowed until the next cursor event.
 pub const Name = struct {
     raw: []const u8,
     expanded: ExpandedName,
@@ -89,15 +78,12 @@ pub const Name = struct {
     }
 };
 
-/// A parsed non-namespace attribute borrowed until the next cursor event.
 pub const Attribute = struct {
     name: Name,
     value: []const u8,
-    /// Source offset of the attribute's name.
     offset: u64,
 };
 
-/// A parsed start element and its borrowed non-namespace attributes.
 pub const StartElement = struct {
     name: Name,
     attributes: []const Attribute,
@@ -118,17 +104,14 @@ pub const StartElement = struct {
     }
 };
 
-/// A parsed end element with its borrowed QName.
 pub const EndElement = struct {
     name: Name,
 };
 
-/// A logical text span borrowed until the next cursor event.
 pub const Text = struct {
     bytes: []const u8,
 };
 
-/// An event with physical source-byte offsets.
 pub const Event = struct {
     span: struct { start: u64, end: u64 },
     data: EventData,
@@ -144,8 +127,6 @@ pub const Ancestors = struct {
     pending_empty: bool,
 };
 
-// An empty element `Cursor.takePlainElement` reads: its name, and the attributes it may have, each
-// with the place of its value.
 pub const PlainElement = struct {
     name: []const u8,
     attributes: []const PlainElement.Attribute,
@@ -179,39 +160,23 @@ pub const Cursor = struct {
     attribute_ranges: std.ArrayList(AttributeRange) = .empty,
     namespace_declarations: std.ArrayList(NamespaceDeclaration) = .empty,
     attributes: std.ArrayList(Attribute) = .empty,
-    // How the attribute at each place of a tag opened when one was last read there. Each starts as
-    // a valid opening too, so a match always means that the name and the quote are valid.
     openings: [8]Opening = @splat(.of("id=\"            ".*, 4)),
     open_names: std.ArrayList(u8) = .empty,
     namespace_bytes: std.ArrayList(u8) = .empty,
     namespace_bindings: std.ArrayList(NamespaceBinding) = .empty,
-    // The namespace of an unprefixed element, borrowed from namespace_bytes, and whether it is
-    // mzML's.
     default_namespace: ?[]const u8 = null,
     mzml_is_default: bool = false,
     additional_namespaces: ?bool = null,
-    // Changes whenever the in-scope bindings do, so a reader can reuse what it built for a scope.
     namespace_scope: u64 = 0,
-    // Requested text still leaves out whitespace-only runs, through the readers' buffered skip.
     skip_whitespace_text: bool = false,
-    // Text may come as pieces of a logical chunk, each the buffered rest of the input, so a chunk
-    // that crosses a refill is not copied. For a reader that only counts the text; never set
-    // with skip_whitespace_text, which judges whole chunks.
     text_pieces: bool = false,
-    // The last text event was a piece whose logical chunk continues in the next event; set by
-    // every text event, stale after other events.
     text_continues: bool = false,
-    // Bytes of the open logical chunk handed out in earlier pieces.
     chunk_used: usize = 0,
     failure: ?Error = null,
     limit_failure: ?enum { depth, attributes, attribute_bytes, nodes, declaration_bytes } = null,
-    // The rule broken by the input when failure is InvalidXml.
     xml_rule: ?Rule = null,
-    // Where the input broke a rule or its declared encoding, reported as offset.
     failure_offset: ?u64 = null,
-    // Source offset of the XML declaration's first byte after the <?xml opener.
     declaration_start: u64 = 0,
-    // The bytes an over-limit attribute value needed, when known.
     limit_needed: ?usize = null,
 
     pub fn init(
@@ -272,8 +237,6 @@ pub const Cursor = struct {
         };
     }
 
-    // Restores ancestor storage left intact by a successful fragment read. A failed read or a
-    // different prefix requires parsing those ancestors again.
     pub fn resetToAncestors(self: *Cursor, input: *std.Io.Reader, saved: Ancestors, prefix_length: usize) void {
         self.source.reset(input);
         self.resetState(true);
@@ -287,7 +250,6 @@ pub const Cursor = struct {
         self.open_names.items = self.open_names.allocatedSlice()[0..saved.names];
         self.namespace_bytes.items = self.namespace_bytes.allocatedSlice()[0..saved.namespace_bytes];
         self.namespace_bindings.items = self.namespace_bindings.allocatedSlice()[0..saved.bindings];
-        // Closing the ancestors showed again the bindings they hid; restore what each one hides.
         for (self.namespace_bindings.items) |*binding| binding.shadowed = false;
         for (self.namespace_bindings.items) |binding| if (binding.shadows) |hidden| {
             self.namespace_bindings.items[hidden].shadowed = true;
@@ -305,7 +267,6 @@ pub const Cursor = struct {
         return self.advanceInner(text, false);
     }
 
-    // Whether the name of the start element just read is in the mzML namespace.
     pub fn isMzml(self: *const Cursor, name: *const ExpandedName) bool {
         if (name.prefix == null) return self.mzml_is_default;
         return std.mem.eql(u8, name.namespace_uri orelse "", self.mzml_namespace);
@@ -326,22 +287,18 @@ pub const Cursor = struct {
         return false;
     }
 
-    // Skips shadowed declarations. Views expire on advance.
     pub fn namespaceAt(self: *const Cursor, position: *usize) ?Namespace {
         while (position.* < self.namespace_bindings.items.len) {
             const binding = self.namespace_bindings.items[position.*];
             position.* += 1;
             if (binding.shadowed) continue;
             const prefix = self.namespace_bytes.items[binding.prefix_start..][0..binding.prefix_len];
-            // resolveNamespace answers the xml prefix itself, so its bindings are never listed.
             if (std.mem.eql(u8, prefix, "xml")) continue;
             return .{ .prefix = prefix, .uri = self.namespace_bytes.items[binding.uri_start..][0..binding.uri_len] };
         }
         return null;
     }
 
-    // Starts at a current start element and leaves the subtree's end event current. Namespace
-    // bindings make the emitted fragment independent of its former ancestors.
     pub fn writeElement(
         self: *Cursor,
         output: *Writer,
@@ -356,8 +313,6 @@ pub const Cursor = struct {
                     remaining_nodes.* -= 1;
                     nesting += 1;
                     try output.startElement(start.name.raw);
-                    // The fragment's root declares every binding in scope; nested elements then
-                    // inherit them and declare only their own, as the source did.
                     var position: usize = if (nesting == 1) 0 else self.frames[self.depth - 1].binding_start;
                     var default_seen = false;
                     while (self.namespaceAt(&position)) |binding| {
@@ -380,19 +335,12 @@ pub const Cursor = struct {
         return error.UnexpectedEnd;
     }
 
-    // Closes the current start element, written as <name/>, without producing its end event,
-    // for a reader that keeps nothing from that event.
     pub fn closeEmpty(self: *Cursor) void {
         std.debug.assert(self.pending_empty and self.depth != 0);
         self.pending_empty = false;
         self.popFrame(&self.frames[self.depth - 1]);
     }
 
-    // Reads the next element in place, with no event, when it is plain: one of `shapes`, whole in
-    // the buffer, empty, in the mzML namespace without a prefix, and with no attribute but the
-    // shape's, each once, after one space, in double quotes, and without a reference in its value.
-    // The values are borrowed until the cursor moves on; the slot of an absent attribute is null.
-    // Null leaves the input where it was, for `advance` to read what is there or to find its fault.
     pub fn takePlainElement(self: *Cursor, comptime shapes: []const PlainElement, values: []?[]const u8) ?usize {
         if (self.pending_empty or self.in_cdata or self.chunk_used != 0 or self.source.borrowed_len != 0) return null;
         if (self.depth == 0 or self.depth == MAX_DEPTH or !self.source.bytesAreCharacters()) return null;
@@ -417,7 +365,6 @@ pub const Cursor = struct {
         return null;
     }
 
-    // Starts at a current start element and leaves the subtree's end event current.
     pub fn skipElement(self: *Cursor, remaining_nodes: *usize) (AdvanceError || error{UnexpectedEnd})!void {
         std.debug.assert(self.current.?.data == .start_element);
         var nesting: usize = 0;
@@ -465,7 +412,6 @@ pub const Cursor = struct {
         self.attribute_ranges.clearRetainingCapacity();
         self.namespace_declarations.clearRetainingCapacity();
         self.attributes.clearRetainingCapacity();
-        // Successful fragments leave their ancestor prefixes initialized for reuse.
         if (!keep_ancestors) {
             self.open_names.clearRetainingCapacity();
             self.namespace_bytes.clearRetainingCapacity();
@@ -491,15 +437,12 @@ pub const Cursor = struct {
                     else => |other| other,
                 };
             };
-            // The document's end leaves no event; advancing again past it is an error only for
-            // the mzML root walk.
             if (!produced) {
                 self.current = null;
                 self.offset = self.source.currentOffset();
                 if (mzml_root and ended_before) return error.UnexpectedEnd;
                 return;
             }
-            // The event stays in `current`; only rejected or skipped events clear it.
             const event = &self.current.?;
             self.offset = event.span.start;
             switch (event.data) {
@@ -518,7 +461,6 @@ pub const Cursor = struct {
                 },
                 .end_element => return,
                 .text => |value| {
-                    // Text outside the root element must be whitespace and is never returned.
                     if (text and self.depth != 0) {
                         if (!self.skip_whitespace_text or !isXmlWhitespaceRun(value.bytes) or self.textGoesOn()) return;
                     } else if (!isXmlWhitespaceRun(value.bytes)) {
@@ -538,7 +480,6 @@ pub const Cursor = struct {
         const bytes = reader.buffered();
         const bound = @min(bytes.len, TEXT_CHUNK_BYTES);
         const length = whitespaceRun(bytes[0..bound]);
-        // A complete run preserves the original text event's failure order.
         if (length == 0 or length == bound or bytes[length] != '<') return;
         const end = std.math.add(u64, self.source.position, length) catch return;
         reader.toss(length);
@@ -546,9 +487,6 @@ pub const Cursor = struct {
         self.normal_text_brackets = 0;
     }
 
-    // Writes the next event into `current`; false when the document has ended. The functions that
-    // read one write it there themselves: an event returned by value is stored in small parts and
-    // read back in wide ones, and each such load waits for the stores to finish.
     fn nextEvent(self: *Cursor, ignore_whitespace: bool) ParserError!bool {
         try self.source.commitBorrowed();
         self.text_bytes.clearRetainingCapacity();
@@ -565,8 +503,6 @@ pub const Cursor = struct {
             return true;
         }
         if (self.chunk_used != 0) {
-            // Markup or the input's end closes a chunk left open by a piece, with an empty event.
-            // The byte peek keeps the buffered bytes on the direct scan.
             const closes = if (try self.source.peekSingleByte()) |bytes|
                 bytes[0] == '<'
             else if (self.source.peekCodepoint()) |next| next.value == '<' else |err| switch (err) {
@@ -587,8 +523,6 @@ pub const Cursor = struct {
             if (ignore_whitespace) self.skipBufferedWhitespace();
             var buffered_text = false;
             if (self.source.bytesAreCharacters()) if (self.source.reader) |reader| {
-                // A start or end tag opening in the buffer skips the codepoint reads; comments,
-                // processing instructions, and CDATA keep them.
                 const bytes = reader.buffered();
                 if (bytes.len >= 2 and bytes[0] == '<' and (isAsciiNameStart(bytes[1]) or bytes[1] == '/')) {
                     const opening_start = self.source.position;
@@ -606,7 +540,6 @@ pub const Cursor = struct {
                     if (!try self.readBufferedStartElement(opening_start)) try self.readStartElement(opening_start);
                     return true;
                 }
-                // Buffered text needs no codepoint read before the text reader either.
                 buffered_text = bytes.len != 0 and bytes[0] != '<';
             };
             const first: u21 = if (buffered_text) 0 else (self.source.peekCodepoint() catch |err| switch (err) {
@@ -683,7 +616,6 @@ pub const Cursor = struct {
         try self.readProcessingInstruction(true);
     }
 
-    // A line feed right after a carriage return belongs to the same line end.
     fn skipLineFeed(self: *Cursor) AdvanceError!void {
         const next = self.source.peekCodepoint() catch |err| switch (err) {
             error.EndOfStream => return,
@@ -717,31 +649,23 @@ pub const Cursor = struct {
         try self.appendEventSlice(encodeChar(value, &encoded) orelse return self.malformed(.invalid_character));
     }
 
-    // Callers check the chunk has room first, so text ends a chunk instead of failing.
     fn appendTextCodepoint(self: *Cursor, value: u21) AdvanceError!void {
         var encoded: [4]u8 = undefined;
         const bytes = encodeChar(value, &encoded) orelse return self.malformed(.invalid_character);
         try self.appendText(bytes);
     }
 
-    // Adds to the open text chunk, for which the callers have checked there is room.
     fn appendText(self: *Cursor, bytes: []const u8) error{OutOfMemory}!void {
         std.debug.assert(bytes.len <= self.textRoom());
         if (bytes.len > self.text_bytes.capacity - self.text_bytes.items.len) try self.growText(bytes.len);
         self.text_bytes.appendSliceAssumeCapacity(bytes);
     }
 
-    // Grows the text buffer by half, but never past what a chunk can hold. Out of line, since every
-    // piece of text is appended and growing is rare.
     noinline fn growText(self: *Cursor, more: usize) error{OutOfMemory}!void {
         const needed = self.text_bytes.items.len + more;
         try self.text_bytes.ensureTotalCapacityPrecise(self.allocator, @min(TEXT_CHUNK_BYTES, std.ArrayList(u8).growCapacity(needed)));
     }
 
-    // Whether a copied whitespace-only text run is the start of text that goes on: a run ends
-    // before a reference, so whitespace followed by `&` is kept when whitespace-only runs are
-    // skipped. The `&` is already in the input buffer, so the peek reads no more input; a run
-    // returned in place ends at `<` or a full chunk. Out of line, so the text path stays as it is.
     noinline fn textGoesOn(self: *Cursor) bool {
         @branchHint(.cold);
         if (self.source.borrowed_len != 0) return false;
@@ -849,7 +773,6 @@ pub const Cursor = struct {
         return .{ .start = start, .len = self.event_bytes.items.len - start };
     }
 
-    // Digits stream, so any number of leading zeros is accepted.
     fn readEntity(self: *Cursor) AdvanceError!u21 {
         const start = self.source.last_start;
         const first = (try self.requiredCodepoint()).value;
@@ -881,8 +804,6 @@ pub const Cursor = struct {
         return referenceValue(number, digits) orelse self.malformedAt(.invalid_character_reference, start);
     }
 
-    // Reads a start tag that is whole in the buffer, from its name on. A tag it declines stays
-    // unread, and no storage has grown, so the per-codepoint path keeps the order of failures.
     fn readBufferedStartElement(self: *Cursor, start_offset: u64) AdvanceError!bool {
         if (!self.source.bytesAreCharacters()) return false;
         const reader = self.source.reader orelse return false;
@@ -906,8 +827,6 @@ pub const Cursor = struct {
             if (position == unspaced or count == room) return false;
             const name_start = position;
             const name, const quote = opening: {
-                // Tag after tag repeats the attribute it has at each place, so its opening is
-                // compared at once with the one read there last.
                 const last = &self.openings[count % self.openings.len];
                 if (bytes.len - position >= Opening.WIDTH and last.starts(bytes[position..][0..Opening.WIDTH].*)) {
                     position += last.len;
@@ -928,8 +847,6 @@ pub const Cursor = struct {
                     last.* = .of(bytes[name_start..][0..Opening.WIDTH].*, found.len + 2);
                 break :opening .{ found, mark };
             };
-            // Names of one tag nearly always differ in length or first byte (mzML's `cvRef` and
-            // `value`, `accession` and `unitCvRef`), so those two are compared before the bytes.
             for (attributes[0..count]) |*previous| {
                 const other = previous.name.raw;
                 if (other.len == name.len and other[0] == name[0] and std.mem.eql(u8, other, name)) return false;
@@ -950,7 +867,6 @@ pub const Cursor = struct {
             position += 1;
         };
         position += 1;
-        // The whole tag is longer than its names and decoded values, which the limit counts.
         if (position > self.max_attribute_bytes) return false;
         if (entities and position > self.event_bytes.capacity) return false;
         const end = std.math.add(u64, self.source.position, position) catch return false;
@@ -971,9 +887,6 @@ pub const Cursor = struct {
         return true;
     }
 
-    // Decodes the values that hold references into event_bytes, whose capacity the caller checked.
-    // The tag was accepted, so every reference in it decodes. Out of line, so tags without any
-    // keep the start-tag scan as it was.
     noinline fn decodeEntities(self: *Cursor) void {
         self.event_bytes.clearRetainingCapacity();
         for (self.attributes.items) |*attribute| {
@@ -1021,7 +934,6 @@ pub const Cursor = struct {
             if (self.attribute_ranges.items.len == self.max_attributes) return self.limitError(.attributes);
             const attribute_offset = self.source.currentOffset();
             const attribute_name = try self.parseQName();
-            // XML 1.0 separates each attribute from what comes before it with white space.
             if (attribute_offset == unspaced) return self.malformedAt(.malformed_tag, attribute_offset);
             const quote: u21 = opening: {
                 if (try self.source.peekSingleByte()) |bytes| {
@@ -1079,14 +991,11 @@ pub const Cursor = struct {
             if (range.namespace_declaration) continue;
             const raw = bytes[range.name.start..][0..range.name.len];
             const prefix = if (range.name.prefix_len == 0) null else raw[0..range.name.prefix_len];
-            // An unprefixed attribute has no namespace.
             const namespace_uri = if (prefix) |value|
                 self.resolveNamespace(value) orelse return self.malformedAt(.unbound_prefix, range.offset)
             else
                 null;
             const local = if (prefix) |value| raw[value.len + 1 ..] else raw;
-            // Raw names are unique by now and an unprefixed name has no namespace, so only two
-            // prefixed names can expand to the same name.
             if (prefix != null) for (self.attributes.items) |previous| {
                 if (previous.name.expanded.prefix != null and previous.name.eql(namespace_uri, local))
                     return self.malformedAt(.duplicate_attribute, range.offset);
@@ -1100,7 +1009,6 @@ pub const Cursor = struct {
         try self.openElement(element, name_range.prefix_len, element_namespace, start_offset, empty, binding_start, namespace_bytes_start);
     }
 
-    // Whether another element may open where the document stands.
     fn checkOpening(self: *Cursor, start_offset: u64) AdvanceError!void {
         if (self.depth == 0) {
             if (self.root_closed) return self.malformedAt(.content_after_root, start_offset);
@@ -1109,8 +1017,6 @@ pub const Cursor = struct {
         if (self.depth == MAX_DEPTH) return self.limitError(.depth);
     }
 
-    // Opens the element of the tag just read, whose attributes are listed. Its frame remembers
-    // where its own namespace bindings start.
     inline fn openElement(
         self: *Cursor,
         raw: []const u8,
@@ -1145,7 +1051,6 @@ pub const Cursor = struct {
         };
     }
 
-    // Raw attribute names are unique, so each prefix is declared once per element.
     fn installNamespaces(self: *Cursor) AdvanceError!void {
         for (self.namespace_declarations.items) |declaration| {
             const prefix = self.event_bytes.items[declaration.prefix.start..][0..declaration.prefix.len];
@@ -1186,7 +1091,6 @@ pub const Cursor = struct {
         return null;
     }
 
-    // Drops the bindings from length on, showing again the ones they hid.
     fn truncateBindings(self: *Cursor, length: usize) void {
         var index = self.namespace_bindings.items.len;
         while (index > length) {
@@ -1202,12 +1106,10 @@ pub const Cursor = struct {
         return self.namespace_bytes.items[binding.uri_start..][0..binding.uri_len];
     }
 
-    // Called after every change of the bindings in scope or of the mzML namespace.
     fn scopeChanged(self: *Cursor) void {
         self.namespace_scope +%= 1;
         self.additional_namespaces = null;
         const uri = self.resolveNamespace("") orelse "";
-        // xmlns="" undeclares the default namespace: no namespace, as when none is bound.
         self.default_namespace = if (uri.len == 0) null else uri;
         self.mzml_is_default = std.mem.eql(u8, uri, self.mzml_namespace);
     }
@@ -1229,8 +1131,6 @@ pub const Cursor = struct {
         const expected = self.open_names.items[frame.name_start..][0..frame.name_len];
         const name_offset = self.source.currentOffset();
         if (self.source.bytesAreCharacters()) if (self.source.reader) |reader| {
-            // The open element's name and `>` already in the buffer close it in place; every
-            // other shape, including whitespace before `>`, takes the checked path below.
             const bytes = reader.buffered();
             if (bytes.len > expected.len and bytes[expected.len] == '>' and std.mem.eql(u8, bytes[0..expected.len], expected)) {
                 reader.toss(expected.len + 1);
@@ -1248,8 +1148,6 @@ pub const Cursor = struct {
         return self.closeElement(name_offset, start_offset, self.source.position);
     }
 
-    // Closes the innermost element. The end event names it with the open name's bytes, which stay
-    // in place until the next start tag, after the event's lifetime.
     fn closeElement(self: *Cursor, name_offset: u64, start: u64, end: u64) AdvanceError!void {
         const frame = &self.frames[self.depth - 1];
         const raw = self.open_names.items[frame.name_start..][0..frame.name_len];
@@ -1264,7 +1162,6 @@ pub const Cursor = struct {
         self.popFrame(frame);
     }
 
-    // Room left in the open logical text chunk.
     fn textRoom(self: *const Cursor) usize {
         return TEXT_CHUNK_BYTES - self.chunk_used - self.text_bytes.items.len;
     }
@@ -1280,7 +1177,6 @@ pub const Cursor = struct {
         self.current = .{ .span = .{ .start = start, .end = end }, .data = .{ .text = .{ .bytes = bytes } } };
     }
 
-    // False when markup or the end of input comes before any text.
     fn readScalarText(self: *Cursor) ParserError!bool {
         const start = self.source.currentOffset();
         while (self.textRoom() != 0) {
@@ -1288,13 +1184,9 @@ pub const Cursor = struct {
                 if (try self.source.peekSingleByte()) |bytes| {
                     const room = self.textRoom();
                     var length = ordinaryTextRun(bytes, room);
-                    // Line feeds and tabs stay as they are in text, so a run continues past them.
                     while (length < @min(bytes.len, room) and (bytes[length] == '\n' or bytes[length] == '\t'))
                         length += 1 + ordinaryTextRun(bytes[length + 1 ..], room - length - 1);
                     if (length != 0) {
-                        // A whole event already buffered, ending at markup or the chunk size, is
-                        // returned in place: its bytes stay in the reader until the next event. So
-                        // is a piece that runs to the end of the buffer, when pieces are wanted.
                         if (self.text_bytes.items.len == 0) {
                             const ends = length == room or (length < bytes.len and bytes[length] == '<');
                             if (ends or (self.text_pieces and length == bytes.len)) {
@@ -1305,13 +1197,11 @@ pub const Cursor = struct {
                                 return true;
                             }
                         }
-                        // Keep logical text chunks unchanged across input refills.
                         try self.appendText(bytes[0..length]);
                         self.source.borrowed_len = length;
                         try self.source.commitBorrowed();
                         continue;
                     }
-                    // A buffered CR LF line end becomes one line feed without a codepoint read.
                     if (bytes.len >= 2 and bytes[0] == '\r' and bytes[1] == '\n') {
                         try self.appendText("\n");
                         self.source.borrowed_len = 2;
@@ -1370,7 +1260,6 @@ pub const Cursor = struct {
         self.cdata_brackets = 0;
     }
 
-    // False when the section closes with no text left in it.
     fn readCdataText(self: *Cursor) ParserError!bool {
         const start = self.source.currentOffset();
         while (self.text_bytes.items.len < TEXT_CHUNK_BYTES) {
@@ -1472,7 +1361,6 @@ pub const Cursor = struct {
         try self.declaration_bytes.append(self.allocator, value);
     }
 
-    // The rule's offending character is the last one read, except at the end of input.
     fn malformed(self: *Cursor, rule: Rule) AdvanceError {
         return self.malformedAt(rule, if (rule == .unexpected_end) self.source.currentOffset() else self.source.last_start);
     }
@@ -1483,7 +1371,6 @@ pub const Cursor = struct {
         return error.InvalidXml;
     }
 
-    // Declaration bytes are ASCII, one character each.
     fn declarationError(self: *Cursor, position: usize, err: AdvanceError) AdvanceError {
         const offset = self.declaration_start + position * self.source.unitWidth();
         if (err == error.InvalidXml) return self.malformedAt(.malformed_declaration, offset);
@@ -1491,8 +1378,6 @@ pub const Cursor = struct {
         return err;
     }
 
-    // A failure's offset: the offending character for broken rules and encodings, otherwise
-    // the next unread byte.
     fn failedAt(self: *const Cursor, err: ParserError) u64 {
         if (self.failure_offset) |offset| return offset;
         if (err == error.InvalidEncoding) return self.source.last_start;
@@ -1511,8 +1396,6 @@ pub const Cursor = struct {
         var version_at: usize = 0;
         var encoding: ?[]const u8 = null;
         var encoding_at: usize = 0;
-        // How many of `version`, `encoding`, and `standalone`, which come in that order, are
-        // passed.
         var passed: u2 = 0;
         position += whitespaceRun(bytes);
         while (true) {
@@ -1570,7 +1453,6 @@ pub const Cursor = struct {
             {
                 const bom = std.mem.startsWith(u8, self.source.probe[0..self.source.probe_len], "\xef\xbb\xbf");
                 if (self.source.encoding != .utf8 or bom) return self.declarationError(encoding_at, error.InvalidEncoding);
-                // Seven-bit text is read as is; a byte at or above 0x80 is an encoding error.
                 self.source.encoding = if (std.ascii.eqlIgnoreCase(value, "ISO-8859-1")) .latin1 else .ascii;
             } else {
                 return self.declarationError(encoding_at, error.UnsupportedEncoding);
@@ -1614,6 +1496,8 @@ const Codepoint = struct {
     start: u64,
 };
 
+// --- Buffered scans ---
+
 fn optionalSliceEql(left: ?[]const u8, right: ?[]const u8) bool {
     if (left == null or right == null) return left == null and right == null;
     return std.mem.eql(u8, left.?, right.?);
@@ -1623,10 +1507,7 @@ fn isXmlWhitespace(value: u21) bool {
     return value == ' ' or value == '\t' or value == '\r' or value == '\n';
 }
 
-// The length of the leading run of XML whitespace; indentation runs are long, so 16 bytes at
-// a time.
 fn whitespaceRun(bytes: []const u8) usize {
-    // Unindented markup has no run at all; one byte decides that.
     if (bytes.len == 0 or !isXmlWhitespace(bytes[0])) return 0;
     const Vector = @Vector(16, u8);
     var length: usize = 0;
@@ -1664,15 +1545,12 @@ fn isAsciiNameChar(value: u8) bool {
     return NAME_CHARS[value];
 }
 
-// One table entry per byte, so a name scan tests each byte once instead of by ranges.
 const NAME_CHARS = blk: {
     var table: [256]bool = @splat(false);
     for (0..256) |byte| table[byte] = isAsciiNameStart(byte) or (byte >= '0' and byte <= '9') or byte == '-' or byte == '.';
     break :blk table;
 };
 
-// The name at a position in buffered bytes, when a delimiter in them ends it; a prefixed or
-// non-ASCII name gives null.
 fn bufferedName(bytes: []const u8, start: usize) ?[]const u8 {
     if (start == bytes.len or !isAsciiNameStart(bytes[start])) return null;
     var end = start + 1;
@@ -1680,7 +1558,6 @@ fn bufferedName(bytes: []const u8, start: usize) ?[]const u8 {
     return if (end != bytes.len and isNameDelimiter(bytes[end])) bytes[start..end] else null;
 }
 
-// Inline, so a name is written where it is kept, in one step.
 inline fn splitName(raw: []const u8, prefix_len: usize, namespace_uri: ?[]const u8) Name {
     return .{ .raw = raw, .expanded = .{
         .prefix = if (prefix_len == 0) null else raw[0..prefix_len],
@@ -1693,13 +1570,9 @@ fn isNameDelimiter(value: u21) bool {
     return isXmlWhitespace(value) or value == '/' or value == '>' or value == '=' or value == '?';
 }
 
-// Text runs are long (Base64), so they scan 32 bytes at a time; attribute values are short.
 fn ordinaryTextRun(bytes: []const u8, limit: usize) usize {
     const bounded = bytes[0..@min(bytes.len, limit)];
     if (comptime USE_AVX2) {
-        // Long runs, such as Base64 payloads, scan 32 bytes a step; the tail takes the portable
-        // scan. The first 32 bytes take it too, so short runs such as indentation, the most
-        // common text events, never pay for the kernel's call and setup.
         if (bounded.len >= 96) {
             const first = ordinaryRun(32, bounded[0..32], .{ '<', '&', ']' });
             if (first < 32) return first;
@@ -1713,16 +1586,10 @@ fn ordinaryTextRun(bytes: []const u8, limit: usize) usize {
     return ordinaryRun(32, bounded, .{ '<', '&', ']' });
 }
 
-// An AVX2 text scan, chosen at run time like the Base64 kernels, in builds that dispatch.
 const USE_AVX2 = builtin.cpu.arch == .x86_64 and kernel.dispatch and builtin.zig_backend == .stage2_llvm;
 
-// Bytes above 0x1f as signed bytes are 0x20 to 0x7f, so one compare excludes control bytes and
-// every byte from 0x80; three more find <, &, and ].
 const TEXT_AVX2: [4][32]u8 align(32) = .{ @splat(0x1f), @splat('<'), @splat('&'), @splat(']') };
 
-// Pointer-only assembly keeps AVX instructions out of the baseline calling convention. Scans
-// whole 32-byte blocks only, every load inside the slice: the offset of the first byte that ends
-// the run, or the bytes in whole blocks when none does.
 noinline fn textRunAvx2(bytes: []const u8) usize {
     var source: usize = undefined;
     var remaining: usize = undefined;
@@ -1774,9 +1641,6 @@ noinline fn textRunAvx2(bytes: []const u8) usize {
     return if (mask == 0xffff_ffff) offset else offset + @ctz(~mask);
 }
 
-// Copies with two overlapping 8- or 4-byte loads and stores, or byte copies below 4 bytes, instead
-// of a call: names and values are mostly under 16 bytes, where calling memcpy costs more than the
-// copy. Longer slices use memcpy.
 pub inline fn copyShort(destination: [*]u8, source: []const u8) void {
     const n = source.len;
     if (n > 16) return @memcpy(destination[0..n], source);
@@ -1797,10 +1661,8 @@ pub inline fn copyShort(destination: [*]u8, source: []const u8) void {
     }
 }
 
-// What an attribute opens with, up to its value's quote, compared in one step.
 const Opening = struct {
     bytes: @Vector(WIDTH, u8),
-    // One bit for each byte past the opening's end, which a comparison leaves out.
     past: u16,
     len: usize,
 
@@ -1815,14 +1677,12 @@ const Opening = struct {
     }
 };
 
-// The attributes and the end of a plain element's tag, from the end of its name on.
 fn plainAttributes(
     comptime attributes: []const PlainElement.Attribute,
     bytes: []const u8,
     name_end: usize,
     values: []?[]const u8,
 ) ?struct { end: usize, count: usize } {
-    // Listed twice, so a search from any of them passes all without starting over.
     const openings, const slots = comptime openings: {
         var result: [2 * attributes.len]Opening = undefined;
         var places: [attributes.len]usize = undefined;
@@ -1838,7 +1698,6 @@ fn plainAttributes(
     @memset(values, null);
     var at = name_end;
     var count: usize = 0;
-    // Writers keep one order, so each search starts after the attribute found last.
     var next: usize = 0;
     while (bytes.len - at >= Opening.WIDTH) {
         const start = bytes[at..][0..Opening.WIDTH].*;
@@ -1866,9 +1725,6 @@ fn ordinaryAttributeRun(bytes: []const u8, quote: u8) usize {
     return ordinaryRun(16, bytes, .{ quote, '&', '<' });
 }
 
-// Whether an attribute value is written as it is: printable ASCII without `"`, `&`, or `<`. A value
-// shorter than a vector is read as words that overlap, not through a padded copy, whose load would
-// wait for the copy's stores.
 fn needsNoEscape(value: []const u8) bool {
     const stops = .{ '"', '&', '<' };
     const n = value.len;
@@ -1888,8 +1744,6 @@ fn needsNoEscape(value: []const u8) bool {
     return exceptionalBytes(16, @bitCast(@as(@Vector(2, u64), words)), stops) == 0;
 }
 
-// The bytes that end an ordinary run, one bit each: control bytes, bytes from 0x80, and the stops.
-// The trailing zeros of the mask count the bytes before the first one.
 inline fn exceptionalBytes(comptime width: usize, run: @Vector(width, u8), stops: [3]u8) @Int(.unsigned, width) {
     const Vector = @Vector(width, u8);
     var exceptional = (run < @as(Vector, @splat(0x20))) | (run >= @as(Vector, @splat(0x80)));
@@ -1906,14 +1760,14 @@ fn ordinaryRun(comptime max_width: usize, bytes: []const u8, stops: [3]u8) usize
         length += width;
     }
     if (length == bytes.len) return length;
-    // The tail, shorter than a vector, takes one step on a copy padded with an ordinary byte, so
-    // short values such as most attribute values skip a byte-at-a-time loop.
     const tail = bytes[length..];
     var padded: [width]u8 = @splat('a');
     @memcpy(padded[0..tail.len], tail);
     const mask = exceptionalBytes(width, padded, stops);
     return if (mask != 0) length + @ctz(mask) else bytes.len;
 }
+
+// --- Input decoding ---
 
 const Source = struct {
     reader: ?*std.Io.Reader,
@@ -1926,7 +1780,6 @@ const Source = struct {
     pending: [4]Codepoint = undefined,
     pending_len: usize = 0,
     borrowed_len: usize = 0,
-    // Start of the last codepoint read or peeked, including one that failed to decode.
     last_start: u64 = 0,
 
     fn init(reader: *std.Io.Reader) Source {
@@ -1941,8 +1794,6 @@ const Source = struct {
         self.* = .{ .reader = null };
     }
 
-    // Reads the first bytes, which tell the encoding: a byte-order mark, or a `<` of one or two
-    // bytes.
     fn ensureDetected(self: *Source) ParserError!void {
         if (self.detected) return;
         const reader = self.reader orelse return error.EndOfStream;
@@ -1963,7 +1814,6 @@ const Source = struct {
         for (starts) |start| {
             if (!std.mem.startsWith(u8, self.probe[0..self.probe_len], start[0])) continue;
             self.encoding = start[1];
-            // A mark is no part of the document's text.
             self.probe_pos = start[2];
             self.position = start[2];
             break;
@@ -2032,8 +1882,6 @@ const Source = struct {
         const first = try self.readByte();
         if (first < 0x80 or self.encoding == .latin1) return .{ .value = first, .start = start };
         if (self.encoding == .ascii) return self.brokenAt(start, error.InvalidEncoding);
-        // Unicode's well-formed sequences: the first byte sets the length and the second byte's
-        // range, so a failure is reported at the first byte that cannot continue the sequence.
         const length: u3, const low: u8, const high: u8 = switch (first) {
             0xC2...0xDF => .{ 2, 0x80, 0xBF },
             0xE0 => .{ 3, 0xA0, 0xBF },
@@ -2055,7 +1903,6 @@ const Source = struct {
         return .{ .value = value, .start = start };
     }
 
-    // A sequence broken at offset, or cut off there by the end of input.
     fn brokenAt(self: *Source, offset: u64, err: ParserError) ParserError {
         if (err != error.EndOfStream and err != error.InvalidEncoding) return err;
         self.last_start = offset;
@@ -2081,22 +1928,18 @@ const Source = struct {
         return if (self.pending_len != 0) self.pending[0].start else self.position;
     }
 
-    // Bytes per ASCII character.
     fn unitWidth(self: *const Source) u64 {
         return if (self.encoding == .utf16_le or self.encoding == .utf16_be) 2 else 1;
     }
 
     fn commitBorrowed(self: *Source) AdvanceError!void {
         if (self.borrowed_len == 0) return;
-        // Borrowed bytes come from the reader's buffer, so a reader is present.
         const reader = self.reader.?;
         reader.toss(self.borrowed_len);
         try self.addPosition(self.borrowed_len);
         self.borrowed_len = 0;
     }
 
-    // Whether the reader's buffered bytes are the next characters, one byte each, so they
-    // can be scanned directly.
     fn bytesAreCharacters(self: *const Source) bool {
         return (self.encoding == .utf8 or self.encoding == .latin1 or self.encoding == .ascii) and
             self.probe_pos == self.probe_len and self.pending_len == 0;
@@ -2131,8 +1974,6 @@ const NamespaceBinding = struct {
     prefix_len: usize,
     uri_start: usize,
     uri_len: usize,
-    // The cursor marks a binding that a later declaration of its prefix hides, and records in
-    // that declaration which binding it hid, so listing bindings needs no prefix lookup.
     shadowed: bool = false,
     shadows: ?usize = null,
 };
@@ -2161,24 +2002,16 @@ fn namedEntity(name: []const u8) ?u21 {
     return null;
 }
 
-// A character reference's value after one more digit, or null for a byte that is not a digit
-// in the base or a value past the last codepoint.
 fn referenceDigit(number: u32, value: u8, base: u32) ?u32 {
     const next = number * base + (digitValue(value, base) orelse return null);
     return if (next > 0x10FFFF) null else next;
 }
 
-// A complete character reference's codepoint, or null when it has no digits or names no XML
-// character.
 fn referenceValue(number: u32, digits: usize) ?u21 {
     if (digits == 0 or !isXmlChar(@intCast(number))) return null;
     return @intCast(number);
 }
 
-// The end of a buffered attribute value from its first entity: the position of the closing quote,
-// or null when an entity the per-codepoint path would refuse, or one cut by the buffer's end,
-// declines the tag; that path then reports it. Out of line, so values without entities keep
-// the start-tag scan as it was.
 noinline fn bufferedEntityValue(bytes: []const u8, from: usize, quote: u8) ?usize {
     var position = from;
     while (true) {
@@ -2190,9 +2023,6 @@ noinline fn bufferedEntityValue(bytes: []const u8, from: usize, quote: u8) ?usiz
     }
 }
 
-// An entity or character reference at the start of buffered bytes, decoded by the rules of
-// Cursor.readEntity: its codepoint and raw length, or null when it is invalid or not complete
-// in the bytes.
 fn bufferedEntity(bytes: []const u8) ?struct { value: u21, len: usize } {
     std.debug.assert(bytes[0] == '&');
     const end = std.mem.indexOfScalarPos(u8, bytes, 1, ';') orelse return null;
@@ -2235,8 +2065,6 @@ pub const WriterError = error{
 pub const Writer = struct {
     allocator: std.mem.Allocator,
     sink: *std.Io.Writer,
-    // A writer the sink drains into, such as a hashing sink's destination. Written bytes may
-    // overlap neither its buffer nor the sink's, read at each write since either can grow.
     guard: ?*const std.Io.Writer = null,
     state: WriterState = .initial,
     failure: ?WriterError = null,
@@ -2247,11 +2075,9 @@ pub const Writer = struct {
     frame_count: usize = 0,
     open_names: std.ArrayList(u8) = .empty,
     attribute_names: std.ArrayList(u8) = .empty,
-    // In-scope declarations, innermost last, so a lookup searches backward and stops early.
     namespace_bindings: std.ArrayList(NamespaceBinding) = .empty,
     namespace_bytes: std.ArrayList(u8) = .empty,
     text_brackets: u2 = 0,
-    // Binary bytes waiting for a whole Base64 group between binaryPart calls.
     binary_carry: [3]u8 = undefined,
     binary_carry_len: usize = 0,
 
@@ -2272,7 +2098,6 @@ pub const Writer = struct {
         return overlaps(self.sink.buffer, bytes) or overlaps(guard, bytes);
     }
 
-    // Null after a write failure.
     pub fn byteOffset(self: *const Writer) ?u64 {
         if (!self.offset_valid) return null;
         return self.logical_offset;
@@ -2284,17 +2109,13 @@ pub const Writer = struct {
         self.state = .epilog;
     }
 
-    // Any prefix must have a declaration before the element's content is written.
     pub fn startElement(self: *Writer, name: []const u8) WriterError!void {
-        // A failed writer returns its failure whatever the name is.
         try self.checkAny();
         try self.checkInput(name);
         validateQName(name) catch |err| return self.fail(err);
         return self.startElementTrusted(name);
     }
 
-    // For a name the mzML writer supplies from its own tables, which is a valid name and not
-    // caller memory, so it skips those two checks.
     pub fn startElementTrusted(self: *Writer, name: []const u8) WriterError!void {
         try self.checkContent();
         if (self.state == .epilog and self.root_written) return self.fail(error.InvalidState);
@@ -2337,8 +2158,6 @@ pub const Writer = struct {
             if (std.mem.eql(u8, self.namespace_bytes.items[binding.prefix_start..][0..binding.prefix_len], actual_prefix))
                 return self.fail(error.DuplicateAttribute);
         }
-        // A declaration binds its prefix for the whole tag, so one that follows an attribute with
-        // that prefix would move the attribute out of the namespace it was checked in.
         if (prefix != null) {
             var position = frame.attribute_start;
             while (position < self.attribute_names.items.len) {
@@ -2370,18 +2189,12 @@ pub const Writer = struct {
         try self.writeByte('"');
     }
 
-    // For an unprefixed name the mzML writer supplies from its own tables (cvParam's fields and
-    // the like): a valid name, not caller memory, written before any caller-supplied attribute
-    // of the element and once each. With record, a caller's later attribute of the same name is
-    // a duplicate; without it the caller promises none follows. The value is checked and
-    // escaped as always.
     pub fn attributeTrusted(self: *Writer, name: []const u8, value: []const u8, record: bool) WriterError!void {
         try self.check(.start_tag);
         try self.checkInput(value);
         try self.writeAttribute(name, value, record);
     }
 
-    // Any prefix is resolved in the current namespace bindings.
     pub fn attribute(self: *Writer, name: []const u8, value: []const u8) WriterError!void {
         try self.check(.start_tag);
         try self.checkInput(name);
@@ -2407,10 +2220,6 @@ pub const Writer = struct {
         try self.writeAttribute(name, value, true);
     }
 
-    // Writes an empty element from the mzML writer's own tables in one step, as
-    // `startElementTrusted`, `attributeTrusted` for each value that is present, and `endElement`
-    // would. False when a value needs escaping, the sink has too little room, or one of those calls
-    // would fail; the element is then for the caller to write with them.
     pub fn emptyElementTrusted(
         self: *Writer,
         comptime name: []const u8,
@@ -2463,9 +2272,6 @@ pub const Writer = struct {
         try self.binaryEnd();
     }
 
-    // Base64 one piece at a time; binaryEnd closes it. Up to two bytes carry over between
-    // pieces, so any split gives the text binary gives for the whole. While bytes carry,
-    // startElement, text, and endElement fail with InvalidState.
     pub fn binaryPart(self: *Writer, wire: []const u8) WriterError!void {
         try self.checkAny();
         try self.checkInput(wire);
@@ -2496,7 +2302,6 @@ pub const Writer = struct {
     pub fn endElement(self: *Writer) WriterError!void {
         try self.checkContent();
         if (self.state != .start_tag and self.state != .content) return self.fail(error.InvalidState);
-        // Both states exist only while an element is open.
         std.debug.assert(self.frame_count != 0);
         const frame = self.frames[self.frame_count - 1];
         const name = self.open_names.items[frame.name_start..][0..frame.name_len];
@@ -2521,7 +2326,6 @@ pub const Writer = struct {
         self.state = .done;
     }
 
-    // "" for the default namespace when none is declared; null for an unbound prefix.
     pub fn namespaceUri(self: *const Writer, prefix: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, prefix, "xml")) return XML_NAMESPACE;
         var index = self.namespace_bindings.items.len;
@@ -2534,7 +2338,6 @@ pub const Writer = struct {
         return if (prefix.len == 0) "" else null;
     }
 
-    // Caller bytes are copied into the sink's buffer, so they must not live there.
     fn checkInput(self: *Writer, bytes: []const u8) WriterError!void {
         if (self.overlapsOutput(bytes)) {
             @branchHint(.cold);
@@ -2542,7 +2345,6 @@ pub const Writer = struct {
         }
     }
 
-    // Base64 of whole groups, padded only for a final group shorter than three bytes.
     fn encodeBase64(self: *Writer, wire: []const u8) WriterError!void {
         var encoded: [4096]u8 = undefined;
         var offset: usize = 0;
@@ -2559,7 +2361,6 @@ pub const Writer = struct {
                 continue;
             }
             const length = @min(wire.len - offset, encoded.len / 4 * 3);
-            // The encoder emits ASCII without XML metacharacters.
             const value = base64.encode(&encoded, wire[offset..][0..length]) catch return self.fail(error.LimitExceeded);
             try self.writeBytes(value);
             offset += length;
@@ -2576,7 +2377,6 @@ pub const Writer = struct {
         if (self.failure) |failure| return failure;
     }
 
-    // Other content would split a Base64 group that binaryPart left open.
     fn checkContent(self: *Writer) WriterError!void {
         try self.checkAny();
         if (self.binary_carry_len != 0) return self.fail(error.InvalidState);
@@ -2603,7 +2403,6 @@ pub const Writer = struct {
             self.attribute_names.appendSlice(self.allocator, std.mem.asBytes(&name.len)) catch return self.fail(error.OutOfMemory);
             self.attribute_names.appendSlice(self.allocator, name) catch return self.fail(error.OutOfMemory);
         }
-        // A value with nothing to escape is written with its name in one step.
         if (needsNoEscape(value)) return self.writeParts(.{ " ", name, "=\"", value, "\"" });
         try self.writeByte(' ');
         try self.writeBytes(name);
@@ -2630,8 +2429,6 @@ pub const Writer = struct {
         self.logical_offset = next;
     }
 
-    // Copies the parts straight into the sink's free buffer when they all fit, so a tag or an
-    // attribute costs one capacity check instead of one write per part.
     fn writeParts(self: *Writer, parts: anytype) WriterError!void {
         var total: usize = 0;
         inline for (parts) |part| total += part.len;
@@ -2661,7 +2458,6 @@ pub const Writer = struct {
         var plain_start: usize = 0;
         var index: usize = 0;
         while (index < value.len) {
-            // Printable ASCII other than ", &, and < needs neither escaping nor decoding.
             const length = ordinaryAttributeRun(value[index..], '"');
             if (length != 0) {
                 index += length;
@@ -2848,7 +2644,6 @@ test "[unit] - [mzML XML cursor]: skips declarations, comments, processing instr
     try std.testing.expectEqualStrings("p:mzML", cursor.current.?.data.end_element.name.raw);
     try cursor.advance(false);
     try std.testing.expectEqual(@as(?Event, null), cursor.current);
-    // The end of the document is reported once; reading past it is an error.
     try std.testing.expectError(error.UnexpectedEnd, cursor.advance(false));
 }
 
@@ -2866,7 +2661,6 @@ test "[unit] - [mzML XML cursor]: a written fragment declares its scope once and
     defer output.deinit();
     var remaining: usize = 100;
     try cursor.writeElement(&output, &remaining);
-    // Redundant and inherited bindings are not repeated; shadowing and undeclaring are kept.
     try std.testing.expectEqualStrings("<f xmlns=\"urn:d\" xmlns:a=\"urn:a\" xmlns:b=\"urn:b\"><a:x b:y=\"1\" a:y=\"2\">" ++
         "<c xmlns=\"\" xmlns:a=\"urn:a2\"><a:z/></c><d/></a:x></f>", sink.buffered());
 }
@@ -3040,7 +2834,6 @@ test "[property] - [mzML XML cursor]: preserves attribute openings across refill
     }
 }
 
-// The text-run rule one byte at a time: printable ASCII other than <, &, and ], up to `limit`.
 fn scalarTextRun(bytes: []const u8, limit: usize) usize {
     var length: usize = 0;
     while (length < @min(bytes.len, limit)) : (length += 1) {
@@ -3152,8 +2945,6 @@ test "[property] - [mzML XML cursor]: buffered opening tags match incremental pa
                     try reference.readStartElement(0);
                     const actual = cursor.current.?;
                     try std.testing.expectEqualDeep(reference.current.?, actual);
-                    // A tag with entities is decoded into the event's bytes; others borrow the
-                    // input.
                     if (std.mem.indexOfScalar(u8, case[0], '&') != null) continue;
                     try std.testing.expectEqual(@as(usize, 0), cursor.event_bytes.items.len);
                     const base = @intFromPtr(case[0].ptr);
@@ -3186,7 +2977,6 @@ test "[property] - [mzML XML cursor]: an element taken in place equals its event
         .{ .name = "cv", .attributes = &.{.{ .name = "id", .slot = 2 }} },
     };
     const mzml = "<mzML xmlns='" ++ NAMESPACE ++ "' xmlns:m='" ++ NAMESPACE ++ "'>";
-    // Each ' of a case is written as its quote.
     const Case = struct { text: []const u8, taken: bool = false, root: []const u8 = mzml, quote: u8 = '"' };
     for ([_]Case{
         .{ .text = "<cvParam accession='MS:1' name='a' value='1'/>", .taken = true },
@@ -3244,7 +3034,6 @@ test "[property] - [mzML XML cursor]: an element taken in place equals its event
             const position = cursor.source.position;
             var values: [4]?[]const u8 = undefined;
             const taken = cursor.takePlainElement(&shapes, &values);
-            // It needs the whole tag and may need up to 32 bytes past it.
             if (!case.taken or end < tag_end) try std.testing.expectEqual(null, taken);
             if (case.taken and end >= tag_end + 32 and limits[0] == 64 and limits[1] == 1024) try std.testing.expect(taken != null);
             input.end = source.len;
@@ -3276,9 +3065,6 @@ test "[property] - [mzML XML cursor]: an element taken in place equals its event
 }
 
 test "[property] - [mzML XML cursor]: an attribute reads the same after any other at its place" {
-    // Each tag is read after every other one, whose attributes may open alike, longer, or not at
-    // all. The other comes twice: storage for its attributes grows the first time, outside the
-    // buffer.
     const tags = [_][]const u8{
         "<a id='1' name=\"2\"/>",    "<a id=\"1\" name='2'/>",                                         "<a id = '1'  name\t=\n\"2\"/>",
         "<a idx='1' names='2'/>",    "<a i='1' defaultArrayLength='2'/>",                              "<a defaultArrayLen='1' id='2'/>",
@@ -3292,7 +3078,6 @@ test "[property] - [mzML XML cursor]: an attribute reads the same after any othe
         const bytes = try std.fmt.bufPrint(&source, "<r>{s}{s}{s}<end  of='the' input='here'/>", .{ before, before, tag });
         var whole = std.Io.Reader.fixed(bytes);
         var buffer: [1]u8 = undefined;
-        // Read a byte at a time, a tag is never whole in the buffer.
         var pieces: std.testing.Reader = .init(&buffer, &.{.{ .buffer = bytes }});
         var cursor = try Cursor.init(std.testing.allocator, &whole, 64, 1024);
         defer cursor.deinit();
@@ -3520,7 +3305,6 @@ test "[property] - [mzML XML cursor]: discards complete buffered indentation wit
 
 test "[unit] - [mzML XML cursor]: gathers text across refills in a buffer no larger than a chunk" {
     const allocator = std.testing.allocator;
-    // Runs, line ends, references, and other characters, each kept its own way.
     const pieces = [_][]const u8{ "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "\r\n", "text &amp; text", "\xc3\xa9", "] ]", "\n\t" };
     var source: std.ArrayList(u8) = .empty;
     defer source.deinit(allocator);
@@ -3666,7 +3450,6 @@ test "[property] - [mzML XML writer]: preserves text runs, split brackets, and l
     }
 }
 
-// Escapes an attribute value one byte at a time: the expected output for valid ASCII and UTF-8.
 fn escapeAttributeScalar(output: *std.Io.Writer, value: []const u8) !void {
     for (value) |byte| try output.writeAll(switch (byte) {
         '&' => "&amp;",
@@ -3685,7 +3468,6 @@ test "[property] - [mzML XML writer]: escapes attribute values of lengths 0 to 4
     var expected_bytes: [512]u8 = undefined;
     var output: [1024]u8 = undefined;
     for (0..41) |length| for (stops) |stop| for (0..length + 1) |position| {
-        // Position `length` leaves the value without a stop.
         if (position < length and position + stop.len > length) continue;
         const value = value_bytes[0..length];
         @memset(value, 'a');
@@ -3753,7 +3535,6 @@ test "[failure] - [mzML XML writer]: returns its stored failure before it judges
     try writer.attribute("id", "a");
     try std.testing.expectError(error.DuplicateAttribute, writer.attribute("id", "b"));
     const written = output.written().len;
-    // Each of these would be refused for its own argument on a writer that had not failed.
     try std.testing.expectError(error.DuplicateAttribute, writer.startElement("1bad"));
     try std.testing.expectError(error.DuplicateAttribute, writer.startElement(""));
     try std.testing.expectError(error.DuplicateAttribute, writer.startElement(output.written()[0..4]));
@@ -3764,8 +3545,6 @@ test "[failure] - [mzML XML writer]: returns its stored failure before it judges
 }
 
 test "[failure] - [mzML XML writer]: has no byte offset after a sink failure" {
-    // A fixed sink with room for part of the tag: the sink may have taken some of a failed write,
-    // so no offset is a true count.
     var output: [64]u8 = undefined;
     var sink = std.Io.Writer.fixed(&output);
     var writer = Writer.init(std.testing.allocator, &sink, .{});
@@ -3779,7 +3558,6 @@ test "[failure] - [mzML XML writer]: has no byte offset after a sink failure" {
 }
 
 test "[property] - [mzML XML writer]: gives the same bytes and offsets at every sink buffer size" {
-    // A sink whose small buffer drains into one list, so writes stop fitting at every point.
     const Collect = struct {
         writer: std.Io.Writer,
         bytes: std.ArrayList(u8) = .empty,
@@ -3830,7 +3608,6 @@ test "[property] - [mzML XML writer]: gives the same bytes and offsets at every 
     }
 }
 
-// Writes `before`, the element, and text that a wrong state would change, then closes everything.
 fn writeEmptyCase(writer: *Writer, before: enum { start_tag, text, brackets, carry, unbound, deep }, values: [3]?[]const u8, one_step: bool) WriterError!void {
     try writer.startDocument();
     try writer.startElement(if (before == .unbound) "p:root" else "root");
@@ -3879,7 +3656,6 @@ test "[property] - [mzML XML writer]: an empty element written in one step equal
         try std.testing.expectEqualStrings(output[0][0..lengths[0]], output[1][0..lengths[1]]);
     };
 
-    // A value in the sink's own buffer is refused as ever, and a plain one takes the step.
     var sink = std.Io.Writer.fixed(&output[0]);
     var writer = Writer.init(std.testing.allocator, &sink, .{});
     defer writer.deinit();
@@ -3963,11 +3739,9 @@ test "[failure] - [mzML XML writer]: refuses to rebind a prefix an attribute of 
     try writer.startElement("run");
     try writer.attribute("id", "r");
     try writer.attribute("p:note", "keep");
-    // A prefix no attribute of this tag used may still be declared after them, and then used.
     try writer.namespace("q", "urn:q");
     try writer.attribute("q:later", "1");
     try std.testing.expectError(error.InvalidNamespace, writer.namespace("p", "urn:inner"));
-    // The refusal stops the writer: a call that would have passed returns it too.
     try std.testing.expectError(error.InvalidNamespace, writer.attribute("q:more", "2"));
 }
 
@@ -4008,8 +3782,6 @@ test "[failure] - [mzML XML cursor]: rejects a lone UTF-16 surrogate after the r
     }
 }
 
-// Every event of `input` as text: kind, span, name, attributes, and text; or the error, its
-// offset, and the rule or limit it reports.
 fn describeEvents(input: *std.Io.Reader, out: *std.Io.Writer, max_attribute_bytes: usize) !void {
     var cursor = try Cursor.init(std.testing.allocator, input, 64, max_attribute_bytes);
     defer cursor.deinit();
@@ -4034,8 +3806,6 @@ fn describeEvents(input: *std.Io.Reader, out: *std.Io.Writer, max_attribute_byte
     }
 }
 
-// A document whose start tags carry `attributes`, read whole and in two parts split at every
-// offset (or, when `every` is false, inside each run tag), must describe the same events.
 fn expectSameEventsAtSplits(attributes: []const u8, max_attribute_bytes: usize, every: bool) !void {
     var document_bytes: [1024]u8 = undefined;
     const document = try std.fmt.bufPrint(&document_bytes, "<mzML xmlns='" ++ NAMESPACE ++ "'><run {s}/><run {s}>x</run></mzML>", .{ attributes, attributes });
@@ -4072,27 +3842,21 @@ test "[edge] - [mzML XML cursor]: declines or refuses numeric references that ov
 }
 
 test "[failure] - [mzML XML cursor]: reports the same error kind and needed for entity attribute values over the limit" {
-    // The root needs 36 bytes. Each run tag decodes to more than that and its raw text is longer
-    // still, so the limits swept land below the decoded total, between it and the raw total, and
-    // above both.
     for ([_][]const u8{
         "a='" ++ "&amp;" ** 40 ++ "'",
         "a='" ++ "&#x1F600;" ** 10 ++ "' b='&quot;'",
         "a='" ++ "x&lt;y" ** 14 ++ "'",
     }) |attributes| {
-        // A split inside each run tag sends it down the per-codepoint path.
         for (36..210) |limit| try expectSameEventsAtSplits(attributes, limit, false);
     }
 }
 
 test "[failure] - [mzML XML cursor]: reports the attribute limit when an entity overflows it" {
-    // Names count against the same limit, so every limit size is tried to land on an entity.
     for ([_][]const u8{ "<mzML a='&amp;&amp;&amp;'/>", "<mzML a='&#65;&#x42;&#67;'/>" }) |source| {
         for (1..12) |limit| {
             var input = std.Io.Reader.fixed(source);
             var cursor = try Cursor.init(std.testing.allocator, &input, 64, limit);
             defer cursor.deinit();
-            // A limit that fits the attribute reaches the missing namespace instead.
             cursor.advance(false) catch |err| switch (err) {
                 error.LimitExceeded => try std.testing.expectEqual(
                     @as(@TypeOf(cursor.limit_failure), .attribute_bytes),

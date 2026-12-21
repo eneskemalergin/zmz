@@ -47,7 +47,6 @@ fn checkIndexed(allocator: std.mem.Allocator, bytes: []const u8) !void {
     try std.testing.expectEqual(null, try index.at(allocator, .spectrum, 8));
 }
 
-// A sink that accepts at most one chunk of the first nonempty slice per call and passes it to out.
 const ShortSink = struct {
     out: *std.Io.Writer,
     chunk: usize,
@@ -94,7 +93,6 @@ test "[failure] - [mzML diagnostics]: keeps failed index builds after cleanup an
         try std.testing.expectEqual(.index, refused.stage);
         try std.testing.expectEqual(@as(u64, 0), refused.detail.limit.maximum);
         try std.testing.expectEqual(if (policy == .rebuild) mzml.Diagnostic.Operation.rebuild_index else .open_index, refused.operation);
-        // An index that opens clears the report of a build before it.
         var report: ?mzml.Diagnostic = refused;
         var index = try mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, source, .{ .policy = policy }, &report);
         defer index.deinit();
@@ -108,7 +106,6 @@ test "[failure] - [mzML diagnostics]: keeps failed index builds after cleanup an
     var report = try support.refusedBuild(error.MissingIndex, .{ .bytes = support.DOCUMENT }, .{});
     try std.testing.expectEqual(.missing_index, report.id);
     try std.testing.expectEqual(null, report.location);
-    // A tail of no bytes holds no footer; entry positions and ID offsets are 32 bits.
     for ([_]mzml.IndexedReader.Options{ .{ .tail_bytes = 0 }, .{ .records = 1 << 32 }, .{ .index_bytes = 1 << 32 } }) |options| {
         report = try support.refusedBuild(error.InvalidOptions, .{ .bytes = support.DOCUMENT }, options);
         try std.testing.expectEqual(.invalid_options, report.id);
@@ -148,15 +145,9 @@ test "[failure] - [mzML diagnostics]: translates fresh and reused UTF-16 lookup 
 
 test "[regression] - [mzML index]: decoy offset tags after the index are passed over cheaply" {
     const allocator = std.testing.allocator;
-    // Each is the text of a comment after the document. A decoy costs a few steps to pass over: if
-    // it cost a scan of the others, the search's allowance would end before the footer, and the
-    // file would not open.
     for ([_][]const u8{
-        // Bare tags, then a complete footer.
         " <indexListOffset" ** 2_000 ++ "<indexListOffset>1</indexListOffset><fileChecksum>0</fileChecksum></indexedmzML>",
-        // Tags that run into each other, so no name ends before the next tag begins.
         "<indexListOffset" ** 2_000,
-        // Names behind a prefix that no tag opens, each of which leads back through all before it.
         " >" ++ ":indexListOffset" ** 2_000 ++ " x:indexListOffset:indexListOffset",
     }) |decoys| {
         var sink: std.Io.Writer.Allocating = .init(allocator);
@@ -173,8 +164,6 @@ test "[regression] - [mzML index]: decoy offset tags after the index are passed 
 
 test "[regression] - [mzML index]: markup after the document whose text starts like its own end does not hide the index" {
     const allocator = std.testing.allocator;
-    // A comment's text begins with ">" or "->", so "-->" can be read across its opener; an empty
-    // comment does end right after its opener; and a processing instruction holds a ">".
     for ([_][]const u8{ "<!-->trailing note-->", "<!--->trailing note-->", "<!---->", "<?note >?>" }) |trailing| {
         var sink: std.Io.Writer.Allocating = .init(allocator);
         defer sink.deinit();
@@ -193,13 +182,10 @@ test "[failure] - [mzML index]: a tail of decoys that each cost a scan of the ta
     var sink: std.Io.Writer.Allocating = .init(allocator);
     defer sink.deinit();
     try support.constructFixture(allocator, &sink.writer, true, &.{.none});
-    // Inside a processing instruction after the document, each offset tag is followed by the
-    // opening of a comment that never ends, so checking it means reading the rest of the tail.
     try sink.writer.writeAll("<?decoys " ++ "<indexListOffset/><!--" ** 2_000 ++ "?>");
     try std.testing.expect(sink.written().len < 64 * 1024);
     const report = try support.refusedBuild(error.MissingIndex, .{ .bytes = sink.written() }, .{ .policy = .open_embedded });
     try std.testing.expectEqual(.missing_index, report.id);
-    // The records are still there to index.
     var index = try mzml.IndexedReader.build(allocator, .{ .bytes = sink.written() }, .{ .policy = .rebuild });
     defer index.deinit();
     var record = (try index.at(allocator, .spectrum, 0)).?;
@@ -299,7 +285,6 @@ test "[failure] - [mzML 1.0 indexed writing]: bounds historical IDs and cleans f
     defer reader.deinit();
     const header = try reader.readHeader();
     const first = (try reader.nextRecord()).?.node;
-    // The index keeps each record's ID and its historical nativeID and spotID.
     var needed: usize = 0;
     for ([_][]const u8{ "id", "nativeID", "spotID" }) |name| needed += if (first.attribute(name)) |value| value.len else 0;
     for ([_]usize{ needed - 1, needed }) |id_bytes| {
@@ -684,7 +669,6 @@ test "[failure] - [mzML indexed decoding]: clears results and recovers after dec
             try std.testing.expectEqual(@as(u64, payload), report.location.?.input_event);
             try std.testing.expectEqual(@as(usize, 0), report.array_position.?);
         } else try std.testing.expectEqual(.invalid_index, report.id);
-        // Reading the header leaves the report alone; the next lookup clears it.
         _ = index.header();
         try std.testing.expectEqualDeep(report, index.diagnostic().?);
         try std.testing.expectEqual(null, try index.byId(allocator, "absent"));
@@ -700,7 +684,6 @@ test "[failure] - [mzML indexed decoding]: clears results and recovers after dec
     try std.testing.expectEqual(null, try index.byIdDecoded(allocator, "absent", &output));
     try std.testing.expectEqual(@as(usize, 0), output.len());
     try std.testing.expectEqual(null, try index.atDecoded(allocator, .spectrum, 8, &output));
-    // A wrong kind is the caller's argument, not a damaged index.
     try std.testing.expectError(error.InvalidOptions, index.atDecoded(allocator, .run, 0, &output));
     try std.testing.expectEqual(error.InvalidOptions, index.diagnostic().?.code);
     try std.testing.expectEqual(mzml.Diagnostic.Id.invalid_options, index.diagnostic().?.id);
@@ -1059,8 +1042,6 @@ test "[regression] - [mzML indexed lookup]: reads a later target after a malform
 
 test "[regression] - [mzML indexed lookup]: repeated lookups keep a redeclared prefix's outer binding hidden" {
     const allocator = std.testing.allocator;
-    // The run declares the prefix x again, hiding the binding mzML gave it, so every record has
-    // exactly one x in scope: urn:b.
     const source = "<mzML xmlns='http://psi.hupo.org/ms/mzml' xmlns:x='urn:a' version='1.1.0'>" ++
         "<run id='r' xmlns:x='urn:b'><spectrumList count='2'>" ++
         "<spectrum id='s0' index='0' defaultArrayLength='0'/>" ++
@@ -1076,8 +1057,6 @@ test "[regression] - [mzML indexed lookup]: repeated lookups keep a redeclared p
     try writer.writeHeader((try reader.readHeader()).*);
     while (try reader.nextItem()) |item| try writer.writeItem(item);
     try writer.finish();
-    // A rebuilt index reads each record completely, closing its ancestors before the next lookup
-    // reuses them.
     for ([_]mzml.IndexedReader.Policy{ .open_embedded, .rebuild }) |policy| {
         var index = try mzml.IndexedReader.build(allocator, .{ .bytes = sink.written() }, .{ .policy = policy });
         defer index.deinit();
@@ -1222,8 +1201,6 @@ test "[integration] - [mzML index]: opens embedded targets without checking unre
     }
 }
 
-// An indexedmzML document in UTF-8 or UTF-16 whose targets follow indentation and optional
-// padding, with a namespace declared on the chromatogram list and a correct checksum.
 test "[failure] - [mzML index]: opening reports read failures and truncation at targets, and lookups read only their spans" {
     const FailedRead = struct {
         start: u64,
@@ -1601,11 +1578,8 @@ test "[failure] - [mzML index]: an indexListOffset that leads anywhere but the i
     const index_list = try std.fmt.parseInt(usize, source[digits..footer], 10);
     const Case = struct { offset: usize, detail: mzml.Diagnostic.Detail };
     for ([_]Case{
-        // Into the text of the last array.
         .{ .offset = std.mem.lastIndexOf(u8, source[0..index_list], "</binary>").? - 4, .detail = .{ .xml = .unexpected_text } },
-        // To the end tag before the index list.
         .{ .offset = std.mem.lastIndexOf(u8, source[0..index_list], "</mzML>").?, .detail = .{ .xml = .mismatched_end_tag } },
-        // Past the opening tag, to the first index.
         .{ .offset = std.mem.indexOfPos(u8, source, index_list, "<index ").?, .detail = .none },
     }) |case| {
         var bytes: std.Io.Writer.Allocating = .init(allocator);
@@ -1783,7 +1757,6 @@ test "[failure] - [mzML indexed writer]: keeps record-limit and sink failures st
     var full = std.Io.Writer.fixed(&.{});
     var failed = try mzml.Writer.initIndexed(std.testing.allocator, &full, .{}, .{});
     defer failed.deinit();
-    // Indexed output reaches the sink in buffered chunks; this one fails when finish flushes it.
     try failed.writeHeader(header.*);
     try std.testing.expectError(error.WriteFailed, failed.finish());
     try std.testing.expectEqual(.write_failed, failed.diagnostic().?.id);
@@ -1895,8 +1868,6 @@ test "[property] - [mzML indexed writer]: preserves IDs and offsets across index
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Growing.allocated, .{});
 }
 
-// Opens or rebuilds an index, lists every entry, and looks each one up by ID (through the listed
-// ID, which lookups leave alone) and decoded by ordinal.
 fn useIndex(allocator: std.mem.Allocator, bytes: []const u8, policy: mzml.IndexedReader.Policy) !void {
     var index = try mzml.IndexedReader.build(allocator, .{ .bytes = bytes }, .{ .policy = policy });
     defer index.deinit();
@@ -1915,7 +1886,6 @@ fn useIndex(allocator: std.mem.Allocator, bytes: []const u8, policy: mzml.Indexe
         const kind_count = counts[if (entry.kind == .spectrum) 0 else 1];
         var neighbour = (try index.at(allocator, entry.kind, (entry.ordinal + 1) % kind_count)) orelse return error.TestUnexpectedResult;
         neighbour.deinit();
-        // Lookups decode IDs elsewhere, so the listed ID is still the entry's.
         try std.testing.expectEqualStrings(listed, entry.id);
     }
 }
@@ -1931,7 +1901,6 @@ test "[failure] - [mzML index]: releases every allocation when one fails while o
 fn indexAfterMutation(base: []const u8, draws: support.Draws) !void {
     var bytes: [8192]u8 = undefined;
     @memcpy(bytes[0..base.len], base);
-    // A few bytes changed, most often in the trailer, where the index and its offsets are.
     const trailer = std.mem.indexOf(u8, base, "<indexList").?;
     while (draws.more(3, 1)) {
         const at = if (draws.chance(3, 1)) trailer + draws.index(base.len - trailer) else draws.index(base.len);
@@ -1942,7 +1911,6 @@ fn indexAfterMutation(base: []const u8, draws: support.Draws) !void {
             .value(u8, '<', 2),
         });
     }
-    // The embedded index most often: it is what the trailer's bytes decide.
     const policy: mzml.IndexedReader.Policy = if (draws.chance(3, 1)) .open_embedded else .rebuild;
     useIndex(std.testing.allocator, bytes[0..base.len], policy) catch |err| switch (err) {
         error.TestUnexpectedResult, error.TestExpectedEqual => return err,
@@ -1958,7 +1926,6 @@ test "[fuzz] - [mzML index]: mutated indexes open, look up, or fail with a docum
     try support.fuzzSeeded(@as([]const u8, document.written()), indexAfterMutation, &.{}, 300);
 }
 
-// Writes empty spectra whose IDs are fixed text around integers, as instrument vendors write them.
 fn writeTemplated(allocator: std.mem.Allocator, sink: *std.Io.Writer, count: usize, indexed: bool) !void {
     var writer = try support.startWriter(allocator, sink, indexed);
     defer writer.deinit();
@@ -1980,7 +1947,6 @@ fn writeTemplated(allocator: std.mem.Allocator, sink: *std.Io.Writer, count: usi
     try writer.finish();
 }
 
-// The most a call held at once while it handled `count` templated records.
 fn peakFor(count: usize, comptime run: fn (std.mem.Allocator, usize, []const u8) anyerror!void, bytes: []const u8) !usize {
     var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
     try run(tracker.allocator(), count, bytes);
@@ -2007,8 +1973,6 @@ test "[property] - [mzML index]: keeps IDs that are text around integers in a fe
             index.deinit();
         }
     };
-    // At peak, with every growth copied: about 34 bytes a record writing, and 41 opening the file's
-    // own index or rebuilding it. IDs kept whole cost 83 and 92 even when buffers grow in place.
     const few = 1_000;
     const many = 21_000;
     const writer = (try peakFor(many, Run.indexed, "")) - (try peakFor(many, Run.plain, ""));
@@ -2020,7 +1984,6 @@ test "[property] - [mzML index]: keeps IDs that are text around integers in a fe
         const grown = (try peakFor(many, run, documents[1].written())) - (try peakFor(few, run, documents[0].written()));
         try std.testing.expect(grown <= (many - few) * 42);
     }
-    // Once built: 12 for the span, 10 for the table, 7 for the ID, and nothing for more entries.
     for ([_]mzml.IndexedReader.Policy{ .open_embedded, .rebuild }) |policy| {
         var kept: [2]usize = undefined;
         var allocations: [2]usize = undefined;
@@ -2032,9 +1995,6 @@ test "[property] - [mzML index]: keeps IDs that are text around integers in a fe
             made.* = tracker.allocations;
         }
         try std.testing.expect(kept[1] - kept[0] <= (many - few) * 31);
-        // The encoded IDs' list grows by half at a time. The spans and the table have room from the
-        // start when the first entries of the file's own index tell their number; a rebuild makes
-        // it in a few parts, each at most four times the one before.
         try std.testing.expect(allocations[1] - allocations[0] <= @as(usize, if (policy == .rebuild) 18 else 10));
     }
 }
@@ -2054,7 +2014,6 @@ test "[property] - [mzML index]: wrong counts and uneven entries change what is 
         const count = 700;
         try writer.beginList(.spectrum_list, count, "dp");
         for (0..count) |position| {
-            // The first entries of the index say little about the others.
             const long = switch (shape) {
                 .short_first => position >= 20,
                 .long_first => position < 20,
@@ -2081,15 +2040,12 @@ test "[property] - [mzML index]: wrong counts and uneven entries change what is 
                 document[count_offset + "count=\"700\"".len ..],
             });
             defer allocator.free(bytes);
-            // Only the count as written leaves the embedded offsets right.
             for ([_]mzml.IndexedReader.Policy{ .rebuild, .open_embedded }) |policy| {
                 if (policy == .open_embedded and declared.len != "count=\"700\"".len) continue;
                 var tracker: support.PeakAllocator = .{ .child = allocator };
                 var index = try mzml.IndexedReader.build(tracker.allocator(), .{ .bytes = bytes }, .{ .policy = policy });
                 defer index.deinit();
                 if (peak == 0) peak = tracker.peak;
-                // Little more than with the right count, whatever it claims, and no read buffer
-                // once built.
                 try std.testing.expect(tracker.peak <= if (policy == .rebuild) peak * 4 / 3 else bytes.len + 64 * 1024);
                 try std.testing.expectEqual(0, index.fragment_buffer.len);
                 try std.testing.expectEqual(@as(usize, count), index.entryCount());
@@ -2123,7 +2079,6 @@ test "[property] - [mzML indexed writer]: the index holds little room for record
             .{ .name = "index", .value = try std.fmt.bufPrint(&text[1], "{d}", .{i}) },
             .{ .name = "defaultArrayLength", .value = "0" },
         } });
-        // Half as many again, as a growing list has: the largest record may be held at any time.
         try std.testing.expect(writer.index.?.offsets.capacity <= i + i / 2 + 8);
     }
     try std.testing.expectEqual(count, writer.index.?.offsets.capacity);
@@ -2131,7 +2086,6 @@ test "[property] - [mzML indexed writer]: the index holds little room for record
 }
 
 test "[property] - [mzML index]: a count left from before records were dropped reserves no room for them" {
-    // Records of a few kilobytes each, as many as the count says and a quarter of them.
     const text: [4000]u8 = @splat('t');
     var peaks: [2]usize = undefined;
     for ([_][]const u8{ "400", "1600" }, &peaks) |declared, *peak| {
@@ -2168,7 +2122,6 @@ test "[property] - [mzML index]: opening a small indexed file holds one small re
 }
 
 test "[failure] - [mzML index]: refuses a source longer than its offsets can say" {
-    // Refused by its length alone: nothing past the document is read.
     const longest: []const u8 = support.DOCUMENT.ptr[0 .. 1 << 48];
     for (std.enums.values(mzml.IndexedReader.Policy)) |policy|
         _ = try support.refusedBuild(error.LimitExceeded, .{ .bytes = longest }, .{ .policy = policy });
@@ -2193,8 +2146,6 @@ test "[failure] - [mzML indexed writer]: a declared count reserves memory for a 
     try std.testing.expectError(error.CountMismatch, writer.endList());
 }
 
-// Six spectra with 40 KB arrays: output spans many writer chunks, and each uncompressed
-// array's Base64 crosses chunk boundaries on the writer's direct encoding path.
 const LARGE_RECORDS = 6;
 const LARGE_VALUES = 5000;
 
@@ -2291,13 +2242,9 @@ test "[integration] - [mzML indexed writer]: streams multi-chunk output through 
     }
     const bytes = try dir.dir.readFileAlloc(std.testing.io, "large.mzML", std.testing.allocator, .limited(4 * 1024 * 1024));
     defer std.testing.allocator.free(bytes);
-    // File output patches each streamed encodedLength into a placeholder as wide as its longest
-    // possible text, so leading zeros can shift bytes and offsets; the document must still be
-    // complete and consistent, with every length equal to its text.
     try checkLargeIndexed(bytes);
     try support.expectEncodedLengths(bytes);
 
-    // A sink that fills mid-document fails a record write when the chunk drains, not finish.
     const capacity = 100 * 1024;
     const storage = try std.testing.allocator.alloc(u8, capacity);
     defer std.testing.allocator.free(storage);
@@ -2312,7 +2259,6 @@ test "[integration] - [mzML indexed writer]: streams multi-chunk output through 
     try std.testing.expectError(error.FailedState, writer.finish());
 }
 
-// Opens the index under every policy from a file and reads a record by position and by ID.
 fn openOnThread(file: std.Io.File, outcome: *anyerror!void) void {
     outcome.* = openAndRead(file);
 }
@@ -2346,7 +2292,6 @@ test "[edge] - [mzML index]: opens an indexed file on a thread with a 256 KiB st
 }
 
 test "[failure] - [mzML index]: bounds embedded offset text by binary_text_bytes and reports the need" {
-    // Padding inside the index keeps every offset valid; open_embedded does not check the checksum.
     const source = try support.replaced(@embedFile("data/writer_indexed.mzML"), ">1242</offset>", ">" ++ " " ** 100 ++ "1242</offset>");
     defer std.testing.allocator.free(source);
     const report = try support.refusedBuild(error.LimitExceeded, .{ .bytes = source }, .{
@@ -2367,14 +2312,10 @@ test "[failure] - [mzML indexed lookup]: an offset into text, to an end tag, or 
     const character = std.mem.indexOfPos(u8, source, record, "m/z array").?;
     const Case = struct { offset: usize, detail: mzml.Diagnostic.Detail };
     for ([_]Case{
-        // Into the text of the record before it.
         .{ .offset = std.mem.lastIndexOf(u8, source[0..record], "</binary>").? - 4, .detail = .{ .xml = .unexpected_text } },
-        // Past the first character of the record's own tag.
         .{ .offset = record + 1, .detail = .{ .xml = .unexpected_text } },
-        // To the end tag of the record before it, and to a child of the record.
         .{ .offset = record - "</spectrum>".len, .detail = .{ .xml = .mismatched_end_tag } },
         .{ .offset = std.mem.indexOfPos(u8, source, record, "<binaryDataArrayList").?, .detail = .none },
-        // Into the middle of the two-byte character written below.
         .{ .offset = character + 1, .detail = .none },
     }) |case| {
         const bytes = try allocator.dupe(u8, source);
@@ -2383,7 +2324,6 @@ test "[failure] - [mzML indexed lookup]: an offset into text, to an end tag, or 
         _ = try std.fmt.bufPrint(bytes[digits..][0..4], "{d}", .{case.offset});
         var index = try mzml.IndexedReader.build(allocator, .{ .bytes = bytes }, .{ .policy = .open_embedded });
         defer index.deinit();
-        // The second lookup reuses the ancestors the first one parsed.
         for (0..2) |_| {
             try std.testing.expectError(error.InvalidIndex, index.byId(allocator, "scan=zlib"));
             const report = index.diagnostic().?;
@@ -2400,7 +2340,6 @@ test "[failure] - [mzML indexed lookup]: an offset into text, to an end tag, or 
 
 test "[regression] - [mzML indexed lookup]: the span limit bounds the last listed record, not the XML after it" {
     const allocator = std.testing.allocator;
-    // An index of the spectra alone: the last one's span runs over the chromatogram list.
     const whole = @embedFile("data/writer_indexed.mzML");
     const from = std.mem.indexOf(u8, whole, "<index name=\"chromatogram\">").?;
     const to = std.mem.indexOf(u8, whole, "</indexList>").?;
@@ -2426,7 +2365,6 @@ test "[regression] - [mzML indexed lookup]: the span limit bounds the last liste
         .maximum = length - 1,
         .needed = null,
     } }, index.diagnostic().?.detail);
-    // Every other record's span is known, so one over the limit is refused with its size.
     const first = index.entryAt(0).?;
     index.options.record_span_bytes = 1;
     try std.testing.expectError(error.LimitExceeded, index.at(allocator, .spectrum, 0));
@@ -2434,7 +2372,6 @@ test "[regression] - [mzML indexed lookup]: the span limit bounds the last liste
 }
 
 test "[failure] - [mzML index]: a failed lookup reports no element from the lookup before it" {
-    // Same length, so every indexed offset stays valid; only scan=zlib's opening tag breaks.
     const source = try support.replaced(@embedFile("data/writer_indexed.mzML"), "<spectrum id=\"scan=zlib\" index=\"1\"", "<spectrum id=\"scan=zlib\" index=!1\"");
     defer std.testing.allocator.free(source);
     var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .policy = .open_embedded });
@@ -2448,8 +2385,6 @@ test "[failure] - [mzML index]: a failed lookup reports no element from the look
 test "[failure] - [mzML index]: chromatograms listed in the index but missing from the file are an index fault" {
     const source = try std.testing.allocator.dupe(u8, @embedFile("data/writer_indexed.mzML"));
     defer std.testing.allocator.free(source);
-    // The run ends where the chromatogram list began; the rest of the old list is blank, so
-    // every indexed offset stays valid but no chromatogram list follows the spectra.
     const start = std.mem.indexOf(u8, source, "<chromatogramList").?;
     const end = std.mem.indexOf(u8, source, "</chromatogramList>").? + "</chromatogramList>".len;
     @memset(source[start..end], ' ');
@@ -2466,7 +2401,6 @@ test "[failure] - [mzML index]: an embedded index that lists no spectrum of a fi
     var sink: std.Io.Writer.Allocating = .init(allocator);
     defer sink.deinit();
     try support.rewriteDocument(allocator, plain, &sink.writer, true);
-    // The spectrum index element goes; the index list's offset, before it, stays right.
     const written = sink.written();
     const start = std.mem.indexOf(u8, written, "<index name=\"spectrum\">").?;
     const end = std.mem.indexOfPos(u8, written, start, "</index>").? + "</index>".len;

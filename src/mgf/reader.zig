@@ -1,14 +1,11 @@
-//! Streams MGF from a `std.Io.Reader`: the header (every line before the first `BEGIN IONS`), then
-//! each block with the lines before it, then the trailer. Every byte is kept: a block's bytes run
-//! from its first leading line through its `END IONS` line ending. Memory is the largest block and
-//! the header, under `Limits`; lines are found in the input's buffer, many per refill, and copied
-//! into the block once.
+//! Reads MGF forward: the header, which is every line before the first `BEGIN IONS`, then each
+//! block with the lines before it, then the trailer. Every byte is kept, and memory is the largest
+//! block and the header, within `Limits`.
 //!
-//! A `BEGIN IONS` inside a block or an `END IONS` outside one is InvalidStructure; the input ending
-//! inside a block is TruncatedSource; input that starts with a UTF-16 or UTF-32 byte-order mark, or
-//! as a gzip file does, is UnsupportedEncoding. Each saves a `Diagnostic`, and the first error
-//! sticks. A call made while another runs, from the input reader or the allocator, returns
-//! InvalidState and changes nothing, the diagnostic included.
+//! A marker out of place is `InvalidStructure`, an input that ends inside a block
+//! `TruncatedSource`, and one in UTF-16, UTF-32, or gzip `UnsupportedEncoding`. The first error is
+//! final and saves a `Diagnostic`. A call made while another runs, as from the input or the
+//! allocator, returns `InvalidState` and changes nothing.
 
 const std = @import("std");
 const zlib = @import("../binary/zlib.zig");
@@ -18,21 +15,14 @@ const Diagnostic = @import("diagnostic.zig");
 const Reader = @This();
 
 pub const Limits = struct {
-    /// Bytes in one line, its line ending included; at most 1 GiB.
     line_bytes: usize = 1024 * 1024,
-    /// Bytes in one block, its leading lines included, and in the trailer.
     block_bytes: usize = 256 * 1024 * 1024,
-    /// Lines in one block, its leading lines included, in the header, and in the trailer.
     lines: usize = 16_000_000,
-    /// Bytes in the header.
     header_bytes: usize = 64 * 1024 * 1024,
 };
 
 pub const Options = struct {
     limits: Limits = .{},
-    /// The decompressor whose `startReader` returned the input, kept in place while reading, so
-    /// that the diagnostic of a damaged gzip file, whose reads return `ReadFailed`, names the
-    /// cause. Ignored for other inputs.
     gzip: ?*zlib.gzip.Decompressor = null,
 };
 
@@ -84,24 +74,17 @@ stage: Stage = .start,
 head: Part = .{},
 current: Part = .{},
 tail: Part = .{},
-// The number of the next line, and the input offset of the next unread byte.
 line_number: u64 = 1,
 offset: u64 = 0,
-// A line begun in the part's bytes at `pending` whose end is not read yet; `pending_cr` when its
-// bytes end with a CR that an LF may still follow.
 pending: ?usize = null,
 pending_cr: bool = false,
 failure: ?Diagnostic = null,
-// Set while `header` or `next` runs, so that a call made from the caller's code it runs is refused.
 active: bool = false,
 
-// The largest `line_bytes` accepted: 1 GiB.
 const MAX_LINE_BYTES = 1 << 30;
 
-/// Call deinit even after a failure.
 pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader, options: Options) error{InvalidOptions}!Reader {
     const limits = options.limits;
-    // Offsets in a part, line indexes, and the lengths in a line are 32 bits.
     if (limits.block_bytes > std.math.maxInt(u32) or limits.header_bytes > std.math.maxInt(u32) or
         limits.line_bytes > MAX_LINE_BYTES or limits.lines > std.math.maxInt(u32) or limits.line_bytes == 0 or
         limits.lines == 0) return error.InvalidOptions;
@@ -116,7 +99,6 @@ pub fn deinit(self: *Reader) void {
     self.* = undefined;
 }
 
-/// The lines before the first block, read on the first call.
 pub fn header(self: *Reader) Error!*Block {
     try self.enter();
     defer self.active = false;
@@ -125,7 +107,6 @@ pub fn header(self: *Reader) Error!*Block {
     return &self.head.block;
 }
 
-/// The next block, valid until the next call or deinit; null at the end of the input.
 pub fn next(self: *Reader) Error!?*Block {
     try self.enter();
     defer self.active = false;
@@ -138,7 +119,6 @@ pub fn next(self: *Reader) Error!?*Block {
         .start, .header => unreachable,
     }
     if (try self.guard(self.run(.current))) return self.current.finish();
-    // The input ended before a marker: the lines read are the trailer.
     std.mem.swap(Part, &self.current, &self.tail);
     _ = self.tail.finish();
     self.stage = .done;
@@ -150,7 +130,6 @@ fn enter(self: *Reader) error{InvalidState}!void {
     self.active = true;
 }
 
-/// The lines after the last block; empty until next() has returned null.
 pub fn trailer(self: *Reader) *Block {
     return &self.tail.block;
 }
@@ -163,7 +142,6 @@ fn readHeader(self: *Reader) Error!void {
     self.head.reset(false, 1, 0);
     self.stage = .header;
     if (!try self.guard(self.run(.head))) {
-        // No block: the header is the whole input, and the trailer is empty.
         _ = self.head.finish();
         self.tail.reset(false, self.line_number, self.offset);
         _ = self.tail.finish();
@@ -182,8 +160,6 @@ fn budgetOf(self: *const Reader, which: Which) struct { bytes: usize, name: Diag
         .{ .bytes = self.options.limits.block_bytes, .name = .block_bytes };
 }
 
-// Reads lines into the part until the header meets its first `BEGIN IONS` (which starts `current`
-// and ends the header) or a block's `END IONS`; true then, false at the end of input.
 fn run(self: *Reader, start_which: Which) Error!bool {
     var which = start_which;
     while (true) {
@@ -210,13 +186,11 @@ fn run(self: *Reader, start_which: Which) Error!bool {
             }
             const found = Block.findBreak(available, position);
             const at = found orelse break;
-            // A CR that ends the buffer may be followed by an LF in the next one.
             if (available[at] == '\r' and at + 1 == available.len) break;
             const end: usize = if (available[at] == '\r' and available[at + 1] == '\n') at + 2 else at + 1;
             if (end - position > self.options.limits.line_bytes) return self.lineLimit(end - position);
             const part = self.partOf(which);
             const line = self.rawLine(available[position..at], part.bytes.items.len + position, end - position);
-            // The header's first marker starts a block in `current`, so copy what came before it.
             if (which == .head and Block.classify(stripBom(line).text, false) == .begin) {
                 try self.copy(which, available[0..position]);
                 _ = self.head.finish();
@@ -244,8 +218,6 @@ fn run(self: *Reader, start_which: Which) Error!bool {
                 return true;
             }
         }
-        // The rest is a line whose end is not here yet; it counts against the part's budget once
-        // complete (checkPending), when it is known whether it is the header's first marker.
         try self.checkBudget(which, self.partOf(which).bytes.items.len + position, self.line_number, self.offset);
         try self.copy(which, available[0..position]);
         if (position < available.len) {
@@ -259,8 +231,6 @@ fn run(self: *Reader, start_which: Which) Error!bool {
     }
 }
 
-// Adds the run of peak lines at `position` to the current block and returns where it ends. The line
-// after it is read on its own, which also reports a limit that one crosses.
 fn addPeaks(self: *Reader, available: []const u8, position: usize) usize {
     const limits = self.options.limits;
     const part = &self.current;
@@ -275,8 +245,6 @@ fn addPeaks(self: *Reader, available: []const u8, position: usize) usize {
 }
 
 const RawLine = struct {
-    // The text with a byte-order mark not yet removed, its start and end in the part's bytes,
-    // the input offset of its first byte, and its line number.
     text: []const u8,
     part_start: usize,
     line_end: usize,
@@ -284,14 +252,12 @@ const RawLine = struct {
     number: u64,
 };
 
-// The next line, of `len` bytes with its ending, which the part's bytes hold from `start` on.
 inline fn rawLine(self: *const Reader, text: []const u8, start: usize, len: usize) RawLine {
     return .{ .text = text, .part_start = start, .line_end = start + len, .input_offset = self.offset, .number = self.line_number };
 }
 
 const Continued = union(enum) { more, eof, line: RawLine };
 
-// Reads more of the pending line; a line once its end is found.
 fn continuePending(self: *Reader, which: Which) Error!Continued {
     const part = self.partOf(which);
     const start = self.pending.?;
@@ -302,7 +268,6 @@ fn continuePending(self: *Reader, which: Which) Error!Continued {
     var take: usize = undefined;
     var text_end: usize = undefined;
     if (self.pending_cr) {
-        // The line ended with its CR; an LF here belongs to it.
         text_end = part.bytes.items.len - 1;
         take = @intFromBool(available[0] == '\n');
     } else if (Block.findBreak(available, 0)) |at| {
@@ -321,9 +286,6 @@ fn continuePending(self: *Reader, which: Which) Error!Continued {
     return .{ .line = self.takePending(part, start, text_end) };
 }
 
-// A pending line counts against its part's budget once it is complete, as a line read whole does:
-// the header's first marker belongs to the block, not the header. The reader has moved past the
-// line by then, so a failure is reported at the line's own number and offset.
 fn checkPending(self: *Reader, which: Which, line: RawLine) Error!void {
     if (which == .head and Block.classify(stripBom(line).text, false) == .begin) return;
     try self.checkBudget(which, self.partOf(which).bytes.items.len, line.number, line.input_offset);
@@ -346,7 +308,6 @@ fn takePending(self: *Reader, part: *Part, start: usize, text_end: usize) RawLin
     return line;
 }
 
-// The input ended: a pending line is the last one, then the stage decides.
 fn atEnd(self: *Reader, which: Which) Error!bool {
     var current_which = which;
     if (self.pending) |start| {
@@ -357,18 +318,14 @@ fn atEnd(self: *Reader, which: Which) Error!bool {
         if (try self.handle(&current_which, line)) return true;
     }
     if (current_which == .current and self.stage == .in_block) {
-        // The report names the open block's marker.
         const part = &self.current;
         return self.fail(error.TruncatedSource, part.first_line + part.builder.begin_line, part.offset + part.builder.begin_start, .none);
     }
     return false;
 }
 
-// Adds one complete line to the part of `which`; true when it ends what `run` was reading.
 fn handle(self: *Reader, which: *Which, line: RawLine) Error!bool {
     if (which.* == .head and Block.classify(stripBom(line).text, false) == .begin) {
-        // Only a pending line reaches here: move its bytes to `current`.
-        // A pending line's text starts at its first byte.
         const head = &self.head;
         self.current.reset(true, line.number, line.input_offset);
         try self.current.bytes.appendSlice(self.allocator, head.bytes.items[line.part_start..line.line_end]);
@@ -413,8 +370,6 @@ fn stripBom(line: RawLine) RawLine {
 }
 
 fn addLine(self: *Reader, part: *Part, raw: RawLine) Error!Block.Kind {
-    // The first line is complete here whatever the refill size, so its start shows a UTF-16 or
-    // UTF-32 byte-order mark (UTF-16's line feed is two bytes, one of them LF), or gzip.
     if (raw.input_offset == 0 and (std.mem.startsWith(u8, raw.text, "\xFF\xFE") or std.mem.startsWith(u8, raw.text, "\xFE\xFF") or
         std.mem.startsWith(u8, raw.text, "\x00\x00\xFE\xFF") or std.mem.startsWith(u8, raw.text, "\x1f\x8b")))
         return self.fail(error.UnsupportedEncoding, 1, 0, .none);
@@ -449,9 +404,6 @@ fn advance(self: *Reader, bytes: usize) void {
     self.offset += bytes;
 }
 
-// Every error stops the reader: one `fail` did not report (out of memory) is reported here, since
-// the lines read before it are gone and reading on would skip them. A failed read whose cause is
-// the gzip decompressor's gets its report here too, so that the line loop has no code for it.
 fn guard(self: *Reader, result: Error!bool) Error!bool {
     return result catch |err| {
         if (self.stage != .failed) return self.fail(err, self.line_number, self.offset, .none);

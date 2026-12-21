@@ -104,7 +104,6 @@ test "[failure] - [MGF reading]: reports nested, stray, and unterminated markers
         .{ .source = "BEGIN IONS\nTITLE=a\nBEGIN IONS\nEND IONS\n", .err = error.InvalidStructure, .line = 3 },
         .{ .source = "COM=x\nEND IONS\n", .err = error.InvalidStructure, .line = 2 },
         .{ .source = "BEGIN IONS\nTITLE=a\nEND IONS\nEND IONS\n", .err = error.InvalidStructure, .line = 4 },
-        // A truncated block names its open marker.
         .{ .source = "COM=x\nBEGIN IONS\nTITLE=a\n100 1\n", .err = error.TruncatedSource, .line = 2 },
     };
     for (cases) |case| {
@@ -122,8 +121,6 @@ test "[failure] - [MGF reading]: reports nested, stray, and unterminated markers
 }
 
 test "[failure] - [MGF reading]: names the line, block, and header limits" {
-    // Each report names the line that passed the limit: its number, its offset, and the size
-    // reached.
     const cases = [_]struct {
         source: []const u8,
         limits: mgf.Reader.Limits,
@@ -150,7 +147,6 @@ test "[failure] - [MGF reading]: names the line, block, and header limits" {
     }
     var input = std.Io.Reader.fixed("");
     try std.testing.expectError(error.InvalidOptions, mgf.Reader.init(std.testing.allocator, &input, .{ .limits = .{ .lines = 0 } }));
-    // A line is at most 1 GiB.
     try std.testing.expectError(
         error.InvalidOptions,
         mgf.Reader.init(std.testing.allocator, &input, .{ .limits = .{ .line_bytes = (1 << 30) + 1 } }),
@@ -188,7 +184,6 @@ test "[unit] - [MGF values]: reads peaks around comments and params, and refuses
     try std.testing.expectEqualSlices(f64, &.{ 100, 200, 300 }, &mz);
     try std.testing.expectEqualSlices(f64, &.{ 1, 2, 3 }, &intensity);
     try std.testing.expectEqualSlices(i32, &.{ 0, 2, 0 }, &charge);
-    // An output shorter than the peaks or the charges, checked before anything is written.
     var two: [2]i32 = undefined;
     try std.testing.expectError(error.OutputTooSmall, block.readPeaks(.{ .mz = &mz, .intensity = &intensity, .charge = &two }));
     try std.testing.expectError(error.OutputTooSmall, block.charges(&two));
@@ -307,7 +302,6 @@ test "[failure] - [MGF values]: refuses malformed values with the line, and keep
         try std.testing.expectEqual(case.field, block.diagnostic().?.detail.field);
         try std.testing.expectEqual(case.line, block.diagnostic().?.line.?);
     }
-    // A peak line's third column is read only when charges are asked for.
     var input: std.Io.Reader = undefined;
     var reader: mgf.Reader = undefined;
     const block = try readOne(&reader, &input, "BEGIN IONS\n100 1 b2\nEND IONS\n");
@@ -377,7 +371,6 @@ test "[failure] - [MGF writing]: refuses order, value, and state errors without 
             .param_after_peaks, .end_outside, .begin_inside, .header_after_block, .finish_inside => error.InvalidState,
             else => error.InvalidValue,
         };
-        // The bytes written before the refused call.
         var before: usize = 0;
         const result: anyerror!void = switch (step) {
             .param_after_peaks => blk: {
@@ -419,7 +412,6 @@ test "[failure] - [MGF writing]: refuses order, value, and state errors without 
         };
         try std.testing.expectError(expected, result);
         try std.testing.expectEqual(expected, writer.diagnostic().?.code);
-        // Nothing of the refused call was written, and the writer goes on.
         try std.testing.expectEqual(before, output.written().len);
         writer.end() catch {};
         try writer.begin();
@@ -476,7 +468,6 @@ test "[integration] - [MGF index]: finds blocks by position and title from bytes
         defer last.deinit();
         try std.testing.expectEqual(@as(?[]const u8, null), last.block.title());
         try std.testing.expectEqual(@as(?mgf.IndexedReader.OwnedBlock, null), try index.at(std.testing.allocator, 4));
-        // Each block's bytes are the reader's, leading lines included.
         var input = std.Io.Reader.fixed(source);
         var reader = try mgf.Reader.init(std.testing.allocator, &input, .{});
         defer reader.deinit();
@@ -497,7 +488,6 @@ test "[integration] - [MGF index]: finds blocks by position and title from bytes
 test "[property] - [MGF index]: a title finds its own block, wherever others are missing or repeated" {
     const allocator = std.testing.allocator;
     const count = 120;
-    // Blocks without a title, and blocks with the title of an earlier one.
     for ([_][]const usize{ &.{}, &.{0}, &.{1}, &.{ 40, 41, 90 }, &.{count - 1} }) |missing| {
         for ([_][]const usize{ &.{}, &.{2}, &.{ 60, 61 }, &.{count - 2} }) |repeated| {
             var source: std.Io.Writer.Allocating = .init(allocator);
@@ -551,10 +541,8 @@ test "[property] - [MGF index]: keeps a block with a title of its own in few byt
         defer index.deinit();
         held.* = tracker.held;
     }
-    // 16 for the span, 10 for the table, and 5 for the title: a list of its block would add 4.
     try std.testing.expect(kept[1] - kept[0] <= (counts[1] - counts[0]) * 33);
 
-    // Without a title a block is its span alone, held twice while the list moves.
     var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
     var untitled = try mgf.IndexedReader.build(tracker.allocator(), .{ .bytes = "BEGIN IONS\nEND IONS\n" ** 3000 }, .{});
     defer untitled.deinit();
@@ -562,9 +550,6 @@ test "[property] - [MGF index]: keeps a block with a title of its own in few byt
 }
 
 test "[property] - [MGF index]: a guess at the blocks to come costs little when it is wrong" {
-    // Blocks alike; short ones first, so the guesses are too high; and one that is most of the
-    // source first, so they are too low: that takes more allocations, and its peak has no bound
-    // here.
     const Shape = struct { short: usize, long: usize, lines: usize, long_first: bool = false, peak: usize, allocations: usize };
     for ([_]Shape{
         .{ .short = 6000, .long = 0, .lines = 0, .peak = 6000 * 60, .allocations = 60 },
@@ -606,18 +591,15 @@ test "[failure] - [MGF index]: reserves no more than its limits leave" {
             error.LimitExceeded,
             mgf.IndexedReader.build(tracker.allocator(), .{ .bytes = source.written() }, options),
         );
-        // The lists and the table in use, and those they are moved to: about 53 bytes a block.
         try std.testing.expect(tracker.peak <= 12_000);
     }
 }
 
 test "[failure] - [MGF index]: refuses a source longer than its offsets can say" {
-    // Refused by its length alone: nothing past the first bytes is read.
     const longest: []const u8 = @as([]const u8, MATRIX).ptr[0 .. 1 << 48];
     try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.build(std.testing.allocator, .{ .bytes = longest }, .{}));
 }
 
-// Builds an index that must fail with `expected`, and returns its report.
 fn refusedBuild(expected: anyerror, source: mgf.IndexedReader.Source, options: mgf.IndexedReader.Options) !mgf.Diagnostic {
     var report: ?mgf.Diagnostic = null;
     const result = mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, source, options, &report);
@@ -656,7 +638,6 @@ test "[failure] - [MGF index]: refuses titles chosen to share hash slots, once e
 }
 
 test "[failure] - [MGF index]: charges each title its stored bytes, its table share, and its block" {
-    // Distinct titles of letters only, so each is stored whole: at least its own bytes.
     const count = 64;
     const length = 12;
     var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -667,7 +648,6 @@ test "[failure] - [MGF index]: charges each title its stored bytes, its table sh
         title[1] = 'a' + @as(u8, @intCast(index / 26));
         try source.writer.print("BEGIN IONS\nTITLE={s}\n100 1\nEND IONS\n", .{&title});
     }
-    // 16 bytes an entry, and for each title its bytes, 16 for the table, and 4 for its block.
     const at_least = count * (16 + length + 16 + 4);
     const report = try refusedBuild(error.LimitExceeded, .{ .bytes = source.written() }, .{ .index_bytes = at_least - 1 });
     try std.testing.expectEqual(mgf.Diagnostic.Limit.index_bytes, report.detail.limit.name);
@@ -683,7 +663,6 @@ test "[unit] - [MGF diagnostics]: an error shared with mzML gets mzML's ID" {
 }
 
 test "[failure] - [MGF index]: lookups free what they took when an allocation fails" {
-    // MATRIX's titles plus "Spectrum 1" twice more, so the repeated-title path runs too.
     const source = MATRIX ++ "BEGIN IONS\nTITLE=Spectrum 1\nEND IONS\nBEGIN IONS\nTITLE=Spectrum 1\nEND IONS\n";
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(allocator: std.mem.Allocator, bytes: []const u8) !void {
@@ -716,7 +695,6 @@ test "[failure] - [MGF index]: holds exactly as many blocks as records allows, a
     defer index.deinit();
     try std.testing.expectError(error.AmbiguousId, index.byTitle(std.testing.allocator, "Spectrum 1"));
     try std.testing.expectEqual(mgf.Diagnostic.Id.ambiguous_id, index.diagnostic().?.id);
-    // The failure does not stop the index, and the next lookup clears its report.
     var first = (try index.at(std.testing.allocator, 0)).?;
     first.deinit();
     try std.testing.expect(index.diagnostic() == null);
@@ -750,8 +728,6 @@ test "[failure] - [MGF index]: checks the source once before reading and once be
         try std.testing.expectEqual(@as(usize, 2), source.calls);
         try std.testing.expectEqual(@as(usize, 1), source.reads);
 
-        // A file that changes while its bytes are read gives bytes of both versions; the second
-        // check refuses them, and the first one saves the read.
         for (1..3) |fail_at| {
             source.restart(fail_at);
             const result = if (by_title) index.byTitle(std.testing.allocator, "Spectrum 2") else index.at(std.testing.allocator, 1);
@@ -787,7 +763,6 @@ test "[failure] - [MGF reading]: an input reader cannot call back into the reade
     while (try expected.next()) |block| try expectSameBlock(block, (try reader.next()).?);
     try std.testing.expectEqual(null, try reader.next());
     try expectSameBlock(expected.trailer(), reader.trailer());
-    // Each call from the input is refused, and leaves the report alone.
     try hook.calls.expectAll();
     try std.testing.expectEqual(null, reader.diagnostic());
 }
@@ -828,7 +803,6 @@ test "[failure] - [MGF writing]: a sink cannot call back into the writer that dr
         defer reader.deinit();
         while (try reader.next()) |block| try writer.copy(block);
         try writer.finish();
-        // Each call from the sink is refused, and leaves the report alone.
         if (calls_back) try hook.calls.expectAll();
         try std.testing.expectEqual(null, writer.diagnostic());
     }
@@ -856,7 +830,6 @@ test "[failure] - [MGF index]: an allocator cannot call back into the index it a
     defer by_position.deinit();
     try std.testing.expectEqualStrings("Spectrum 2", by_title.block.title().?);
     try std.testing.expectEqualStrings(by_title.block.bytes, by_position.block.bytes);
-    // Each call from the allocator is refused, and leaves the report alone.
     try hook.calls.expectAll();
     try std.testing.expectEqual(null, index.diagnostic());
 }
@@ -876,8 +849,6 @@ test "[unit] - [MGF diagnostics]: formats the shared ID, line, and detail" {
     try std.testing.expectEqualStrings("[ZMZ0013] interpret: value cannot be interpreted (InvalidValue); line=12; input_byte=340; field=charge", sink.buffered());
 }
 
-// Reads every part and every value of a mutated file: each step passes or fails with a documented
-// error, a file that reads copies back byte for byte, and the index agrees with the reader.
 const Mutation = struct { base: []const u8, directory: std.Io.Dir };
 
 fn readAfterMutation(context: Mutation, draws: support.Draws) !void {
@@ -955,8 +926,6 @@ test "[fuzz] - [MGF reading]: mutated files read alike whole and in chunks, copy
     try support.fuzzSeeded(context, readAfterMutation, &.{}, 500);
 }
 
-// Reads `source` whole, and again from a file through an input buffer of `buffer_len` bytes, so
-// lines and line breaks fall across every refill; both reads give the same parts.
 fn expectSameThroughBuffer(source: []const u8, buffer_len: usize, directory: std.Io.Dir) !void {
     try expectSameThroughBufferWith(source, buffer_len, directory, .{});
 }
@@ -994,7 +963,6 @@ fn expectSameReport(expected: mgf.Diagnostic, actual: mgf.Diagnostic) !void {
     try std.testing.expectEqual(expected.line, actual.line);
     try std.testing.expectEqual(expected.offset, actual.offset);
     var detail = actual.detail;
-    // A line read in pieces is refused at the piece that makes it too long.
     if (detail == .limit and detail.limit.name == .line_bytes) {
         const needed = &detail.limit.needed.?;
         try std.testing.expect(needed.* > detail.limit.maximum and needed.* <= expected.detail.limit.needed.?);
@@ -1046,7 +1014,6 @@ test "[property] - [MGF reading]: long runs of peaks read and fail alike whole, 
 test "[property] - [MGF values]: peaks read the same however their line is written" {
     var prng = std.Random.DefaultPrng.init(0x6d67_6602);
     const random = prng.random();
-    // A number of more than 19 digits has its line read by tokens, and any other in one pass.
     const forms = [_][]const u8{ "# #\n", "# # \n", "#\t#\n", "# \x0b #\n", "\t # #\n", "# #\r\n", "# #\r", "# # 0\n", "+# #\t0 more\n", "#e0 #E+00\n", "#e-0 #e00000\r\n" };
     for (0..300) |_| {
         var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -1056,7 +1023,6 @@ test "[property] - [MGF values]: peaks read the same however their line is writt
         var numbers: [2][32]u8 = undefined;
         var texts: [2][]const u8 = undefined;
         for (&expected, &numbers, &texts) |*value, *number, *text| {
-            // Up to 21 digits with a point anywhere: more than one pass takes.
             const len = random.intRangeAtMost(usize, 1, 21);
             for (number[0 .. len + 1]) |*byte| byte.* = '0' + random.uintLessThan(u8, 10);
             const point = random.uintAtMost(usize, len);
@@ -1064,7 +1030,6 @@ test "[property] - [MGF values]: peaks read the same however their line is writt
             text.* = number[0 .. len + 1];
             value.* = try std.fmt.parseFloat(f64, text.*);
         }
-        // A line that starts with its point is a peak too.
         for (forms) |form| {
             var next: usize = 0;
             for (form) |byte| if (byte == '#') {
@@ -1094,11 +1059,8 @@ test "[property] - [MGF reading]: lines and line breaks split across every refil
     defer directory.cleanup();
     const cases = [_][]const u8{ MATRIX, LINE_ENDINGS, "BEGIN IONS\r\n", "COM=x\r", "\r\n\r\n", "BEGIN IONS\nEND IONS\nEND IONS\n", "\xFF\xFEB\x00E\x00\n\x00", "\x00\x00\xFE\xFF\x00\x00\x00B" };
     for (cases) |source| for (1..41) |buffer_len| try expectSameThroughBuffer(source, buffer_len, directory.dir);
-    // The header's limit counts the same lines whether its first marker arrives whole or in pieces.
     const header = "-5 7\nRTINSECONDS=1,2\nBEGIN IONS\nTITLE=a\n1 2\nEND IONS\n";
     for (1..41) |buffer_len| try expectSameThroughBufferWith(header, buffer_len, directory.dir, .{ .header_bytes = 21 });
-    // A line that passes the header's or the block's limit is reported at its own number and
-    // offset, with the same need, whether it arrives whole or across refills.
     for (1..41) |buffer_len| {
         try expectSameThroughBufferWith(header, buffer_len, directory.dir, .{ .header_bytes = 20 });
         try expectSameThroughBufferWith(header, buffer_len, directory.dir, .{ .block_bytes = 12 });
@@ -1126,8 +1088,6 @@ test "[edge] - [MGF reading]: reads LF, CR LF, and lone CR line endings, and a l
 }
 
 test "[edge] - [MGF writing]: keeps the blank line of a part copied after a part that ends in CR" {
-    // Two files with different line endings: the first ends its last line with a lone CR, and
-    // the second block of the other begins with a blank line that ends in LF.
     const cr = "BEGIN IONS\rTITLE=a\rEND IONS\rBEGIN IONS\rTITLE=cr\r1 2\rEND IONS\r";
     const lf = "BEGIN IONS\nTITLE=first\nEND IONS\n\nBEGIN IONS\nTITLE=lf\n3 4\nEND IONS\n";
     var cr_input = std.Io.Reader.fixed(cr);
@@ -1141,15 +1101,12 @@ test "[edge] - [MGF writing]: keeps the blank line of a part copied after a part
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
     var writer = mgf.Writer.init(&output.writer);
-    // A part that starts with text needs nothing between it and the CR before it.
     try writer.copy((try cr_reader.next()).?);
     try writer.copy((try cr_reader.next()).?);
     const second = (try lf_reader.next()).?;
     try std.testing.expectEqual(@as(usize, 5), second.lineCount());
     try writer.copy(second);
     try writer.finish();
-    // Written as they are, the CR and the LF would read as one line ending and the blank line
-    // would be gone. An LF between them keeps both lines.
     try std.testing.expectEqualStrings(cr ++ "\n" ++ "\nBEGIN IONS\nTITLE=lf\n3 4\nEND IONS\n", output.written());
 
     var copied = std.Io.Reader.fixed(output.written());
@@ -1239,8 +1196,6 @@ test "[integration] - [MGF writing]: copies parts without a final line break and
 }
 
 test "[regression] - [MGF writing]: a byte-order mark copied after other output is dropped, and kept text elsewhere" {
-    // A filter that writes its own header and then copies the kept blocks of a file starting with
-    // a byte-order mark: the mark is not text at the input's start, and would be text here.
     const source = "\xEF\xBB\xBFBEGIN IONS\nTITLE=a\n100 1\nEND IONS\n\xEF\xBB\xBFX=1\nBEGIN IONS\nTITLE=b\nEND IONS\n";
     var input = std.Io.Reader.fixed(source);
     var reader = try mgf.Reader.init(std.testing.allocator, &input, .{});
@@ -1251,8 +1206,6 @@ test "[regression] - [MGF writing]: a byte-order mark copied after other output 
     try writer.param("COM", "filtered");
     while (try reader.next()) |block| try writer.copy(block);
     try writer.finish();
-    // The second block's leading line starts with the same bytes in the middle of the file, where
-    // they are text, so they are copied as they were.
     try std.testing.expectEqualStrings("COM=filtered\nBEGIN IONS\nTITLE=a\n100 1\nEND IONS\n\xEF\xBB\xBFX=1\nBEGIN IONS\nTITLE=b\nEND IONS\n", output.written());
     var again = std.Io.Reader.fixed(output.written());
     var copy = try mgf.Reader.init(std.testing.allocator, &again, .{});

@@ -1,6 +1,5 @@
-//! A saved MGF failure: values only, valid after the reader, block, writer, or index that saved it
-//! is gone. IDs are shared with every format (`diagnostic_id.zig`); a line number counts from 1 and
-//! a byte offset from the start of the input.
+//! What an MGF failure saves: plain values, valid after what saved them is gone. A line number
+//! counts from 1, and a byte offset from the start of the input.
 
 const std = @import("std");
 const diagnostic_id = @import("../diagnostic_id.zig");
@@ -10,7 +9,6 @@ const Diagnostic = @This();
 
 pub const Id = diagnostic_id.Id;
 
-/// What was being done when it failed.
 pub const Operation = enum { read, interpret, write, index };
 
 pub const Limit = enum {
@@ -20,13 +18,10 @@ pub const Limit = enum {
     header_bytes,
     records,
     index_bytes,
-    /// The fixed number of steps one search for a title takes.
     id_search,
-    /// `zlib.gzip.Options.output_bytes`.
     decompressed_bytes,
 };
 
-/// The value an accessor was reading.
 pub const Field = enum { pepmass, charge, rtinseconds, scans, peak };
 
 pub const Detail = union(enum) {
@@ -38,13 +33,10 @@ pub const Detail = union(enum) {
 id: Id,
 code: anyerror,
 operation: Operation,
-/// The line the failure is on, when it is on one.
 line: ?u64 = null,
-/// The byte offset of that line's start.
 offset: ?u64 = null,
 detail: Detail = .none,
 
-/// The ID for an error zmz.mgf returns.
 pub fn idOf(code: anyerror) Id {
     return switch (code) {
         error.OutOfMemory => .out_of_memory,
@@ -65,8 +57,6 @@ pub fn idOf(code: anyerror) Id {
     };
 }
 
-// The cause of a failed read, when it is the gzip decompressor's own; null when it is not, such as
-// a failure of the file under it.
 pub fn ofGzip(gzip: ?*const Gzip, line: u64, offset: u64) ?Diagnostic {
     const source = gzip orelse return null;
     const cause = source.failure() orelse return null;

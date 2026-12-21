@@ -78,7 +78,6 @@ test "[cli] - [vocabulary scan]: appends to an output file that earlier processe
     const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzML", .data = "<mzML xmlns='http://psi.hupo.org/ms/mzml' version='1.1.0'><run/></mzML>" });
-    // As a shell's `{ scan; scan; } > report` shares one file between both processes.
     const report = try dir.dir.createFile(std.testing.io, "report.jsonl", .{});
     for (0..2) |_| {
         var child = try std.process.spawn(std.testing.io, .{

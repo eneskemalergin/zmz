@@ -1,4 +1,6 @@
-//! Verifies the supported MS-Numpress API, wire bytes, loss bounds, and failures.
+//! Tests MS-Numpress: wire bytes and values against C++ ms-numpress (61acddb), loss bounds, split
+//! payloads, and failures. The largest SLOF code is one that glibc decodes differently on CPUs with
+//! and without FMA.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -19,14 +21,12 @@ fn expectLinearErrorBound(expected: []const f64, actual: []const f64, fixed_poin
     }
 }
 
-// Values of every nibble width, with fractions.
 fn fillMixedWidths(values: []f64, source: std.Random) void {
     for (values) |*value| {
         value.* = @as(f64, @floatFromInt(source.int(u32) >> source.int(u5))) + source.float(f64);
     }
 }
 
-// Ascending values with irregular steps, the shape of m/z arrays.
 fn fillAscending(values: []f64, source: std.Random) void {
     var current: f64 = 100 + source.float(f64) * 1_000;
     for (values) |*value| {
@@ -107,14 +107,10 @@ test "[unit] - [numpress wire format]: matches frozen Linear, PIC, and SLOF byte
     try expectSlofErrorBound(&slof_values, &slof_decoded, 4_000);
 }
 
-// Bytes and decoded values from C++ ms-numpress at 61acddb (g++ -O3): zmz writes the same bytes
-// and decodes them to the same bits, in both glibc FMA forms. The SLOF block's codes sit on
-// rounding boundaries, where zmz recomputes each lane with the glibc-exact log.
 const BOUNDARY_BLOCK = [_]f64{ 1.718281828459045, 1.0 } ** 8;
 const BOUNDARY_DECODED = [_]u64{ 0x3ffbb59d247326ea, 0x3ff01ba7d02c1a52 } ** 8;
 
 test "[property] - [numpress wire format]: matches C++ ms-numpress on empty, one-value, extreme, and boundary inputs" {
-    // A null decoded list means the values themselves.
     const Row = struct {
         transform: numpress.Transform,
         fixed_point: f64,
@@ -380,22 +376,16 @@ test "[property] - [numpress wire format]: matches C++ ms-numpress on empty, one
         }
     }
 
-    // C++ refuses to encode PIC values above INT_MAX. zmz takes the whole u32 range, and C++
-    // decodes these bytes to the same values.
     for ([_]f64{ 2147483647, 4294967294.5, 4294967295 }, [_][]const u8{ "\x0f\xff\xff\xff\x70", "\xff", "\xff" }) |value, wire| {
         try std.testing.expectEqualSlices(u8, wire, encoded[0..try numpress.encodePic(&[_]f64{value}, &encoded)]);
         try numpress.decodePicExact(wire, decoded[0..1]);
         try std.testing.expectEqual(@round(value), decoded[0]);
     }
 
-    // Both refuse a residual past i32, a value past i64 once scaled, and a SLOF code past 65535;
-    // C++ throws where zmz returns ValueOutOfRange.
     try std.testing.expectError(error.ValueOutOfRange, numpress.encodeLinear(&[_]f64{ 0, 0, 2147483648 }, 1, &encoded));
     try std.testing.expectError(error.ValueOutOfRange, numpress.encodeLinear(&[_]f64{ 4294967295, 4294967295, 6442450943 }, 1, &encoded));
     try std.testing.expectError(error.ValueOutOfRange, numpress.encodeSlof(&[_]f64{2}, 65535, &encoded));
 
-    // Fixed points chosen by both agree. Where C++ returns infinity (1e-300) or 0 (the others),
-    // neither usable, zmz returns InvalidFixedPoint; for all-zero input see `numpress selectors`.
     try std.testing.expectEqual(@as(f64, 429496729), try numpress.optimalLinearFixedPoint(&[_]f64{5}));
     try std.testing.expectEqual(@as(f64, 1073741823), try numpress.optimalLinearFixedPoint(&[_]f64{ 1, 2 }));
     for ([_][]const f64{ &.{1e-300}, &.{1e300}, &.{ 0, 4294967295 }, &.{ 0, 0, 1e300 } }) |values|
@@ -406,8 +396,6 @@ test "[property] - [numpress wire format]: matches C++ ms-numpress on empty, one
     };
     for (slof_cases) |case| try std.testing.expectEqual(case[1], try numpress.optimalSlofFixedPoint(case[0]));
 
-    // A SLOF code that decodes past the largest f64 is infinity in C++ and InvalidData in zmz.
-    // Both refuse PIC bytes that end inside a value.
     try std.testing.expectError(error.InvalidData, numpress.decodeSlofExact("\x3f\xf0\x00\x00\x00\x00\x00\x00\xff\xff", decoded[0..1]));
     try std.testing.expectError(error.InvalidData, numpress.decodeSlofExact("\x00\x00\x00\x00\x00\x00\x00\x01\x01\x00", decoded[0..1]));
     for ([_][]const u8{ "\x10", "\x50" }) |wire|
@@ -419,8 +407,6 @@ test "[edge] - [numpress selectors]: handles degenerate arrays and requested Lin
     try std.testing.expectEqual(@as(f64, 0), try numpress.optimalLinearFixedPoint(&.{}));
     try std.testing.expectEqual(maximum, try numpress.optimalLinearFixedPoint(&.{0}));
     try std.testing.expectEqual(maximum, try numpress.optimalLinearFixedPoint(&.{ 0, 0, 0 }));
-    // A residual past the largest f64 is out of range, as it is for the encoder, whether the
-    // scalar pass or the vector pass meets it. Every extrapolation here is finite.
     try std.testing.expectError(error.ValueOutOfRange, numpress.optimalLinearFixedPoint(&.{ 1e308, 0, 1e308 }));
     try std.testing.expectError(error.ValueOutOfRange, numpress.optimalLinearFixedPoint(&.{ 0.5e308, 1e308, 0, 1e308 }));
     var long: [66]f64 = @splat(0);
@@ -562,8 +548,6 @@ test "[failure] - [numpress encoders]: reject invalid values, scales, capacities
     try std.testing.expectError(error.OutputTooSmall, numpress.encodePic(&.{0}, output[0..0]));
     try std.testing.expectError(error.OutputTooSmall, numpress.encodeSlof(&.{0}, 1, output[0..9]));
 
-    // An output over the values is refused before any byte is written: below the bound the
-    // encoders take the value-by-value path, at it the block path.
     var shared: [4]f64 = .{ 1, 2, 3, 4 };
     const shared_bytes = std.mem.sliceAsBytes(&shared);
     for ([_]usize{ 4, shared_bytes.len }) |len| {
@@ -572,7 +556,6 @@ test "[failure] - [numpress encoders]: reject invalid values, scales, capacities
         try std.testing.expectError(error.OverlappingBuffers, numpress.encodeSlof(&shared, 1, shared_bytes[0..len]));
         try std.testing.expectEqualSlices(f64, &.{ 1, 2, 3, 4 }, &shared);
     }
-    // Values inside the writer's buffer are refused the same way.
     var buffer: [64]f64 = undefined;
     @memset(&buffer, 1);
     var writer = std.Io.Writer.fixed(std.mem.sliceAsBytes(&buffer));
@@ -623,7 +606,6 @@ test "[failure] - [numpress decoders]: reject malformed bytes and short destinat
         numpress.decodeLinear(linear_encoded[0..linear_len], &short_output),
     );
 
-    // Payload bytes inside the output are refused, whole or in fragments.
     var decoded: [4]f64 = undefined;
     const payload = std.mem.sliceAsBytes(&decoded)[0..16];
     for ([_]numpress.Transform{ .linear, .pic, .slof }) |transform| {
@@ -683,7 +665,6 @@ test "[property] - [numpress SLOF]: a block of 16 encodes like each value alone 
     var many: [8 + 32]u8 = undefined;
     for (0..200) |_| {
         const fixed_point = 100.0 + source.float(f64) * 60_000.0;
-        // The value whose scaled logarithm is the limit, then a few ULPs either side of it.
         var value = std.math.expm1(65_535.0 / fixed_point);
         for (0..4) |_| value = std.math.nextAfter(f64, value, 0);
         for (0..9) |_| {
@@ -708,9 +689,6 @@ test "[property] - [numpress encoders]: block encoding matches the value-by-valu
         fillMixedWidths(values[0..count], source);
         const array = values[0..count];
         const slof_fixed_point = try numpress.optimalSlofFixedPoint(array);
-        // An output of exactly the encoded length is below the worst-case bound, so the
-        // encoders take their value-by-value path for it; an output of exactly the bound
-        // takes the block path to its last byte.
         const pic_len = try numpress.encodePic(array, &block);
         try std.testing.expectEqual(pic_len, try numpress.encodePic(array, checked[0..pic_len]));
         try std.testing.expectEqualSlices(u8, block[0..pic_len], checked[0..pic_len]);
@@ -733,9 +711,6 @@ test "[property] - [numpress encoders]: block encoding matches the value-by-valu
 }
 
 test "[regression] - [numpress Linear]: values falling below 2^62 at a block boundary encode" {
-    // Second differences of 2^30 fit a residual, but the values peak between 2^62 and 2^63.
-    // The block before the fall takes the checked path; the next one starts below 2^62 with
-    // carried values above it.
     const allocator = std.testing.allocator;
     const n: i64 = 80_000;
     var scaled: std.ArrayList(i64) = .empty;
@@ -753,7 +728,6 @@ test "[regression] - [numpress Linear]: values falling below 2^62 at a block bou
         step += if (i < n) 1 << 30 else -(1 << 30);
         value += step;
     }
-    // Leading zeros move the fall to the first value of a 128-value block, which starts at 2.
     const zeros = (128 - (fall.? - 2) % 128) % 128;
     const values = try allocator.alloc(f64, zeros + scaled.items.len);
     defer allocator.free(values);
@@ -870,8 +844,6 @@ test "[failure] - [numpress SLOF]: reports invalid values in vector blocks and t
 }
 
 test "[unit] - [numpress SLOF]: decodes to glibc's exp bit for bit" {
-    // glibc runs an FMA build of exp on CPUs with FMA and a plain build otherwise; the last
-    // code is one where the two differ, and each zmz build must match the one it targets.
     const fused = switch (builtin.cpu.arch) {
         .x86_64 => std.Target.x86.featureSetHas(builtin.cpu.features, .fma),
         .aarch64 => true,
@@ -1000,7 +972,6 @@ test "[failure] - [numpress Decoder]: calls after an error or finish report the 
     try std.testing.expectError(error.FailedState, exact.finish());
 }
 
-// A writer with a small buffer that forwards every drain, so encoders see partial drains.
 const Forward = struct {
     target: *std.Io.Writer,
     interface: std.Io.Writer,

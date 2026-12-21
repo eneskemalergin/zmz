@@ -146,7 +146,6 @@ test "[edge] - [mzML scientific metadata]: reads mzML 1.0 flags from the spectru
         const flag: Entries = &.{.{ .cv = .{ .accession = pair[0] } }};
         const opposite: Entries = &.{.{ .cv = .{ .accession = pair[1] } }};
         const none: Entries = &.{};
-        // The parameters of the spectrum, of its description, and of the description's scan.
         const agreeing = [_][3]Entries{
             .{ flag, none, none },
             .{ none, flag, none },
@@ -180,7 +179,6 @@ test "[edge] - [mzML scientific metadata]: reads mzML 1.0 flags from the spectru
             };
             try std.testing.expectError(error.ConflictingParameter, pair[2](record, &.{}));
         }
-        // A description without a scan, and one without either flag.
         const scanless = [_]model.Node{.{ .kind = .spectrum_description, .params = flag }};
         var record: model.Record = .{ .node = .{ .kind = .spectrum, .children = &scanless }, .id = "S1", .index = 0, .default_array_length = 0 };
         try std.testing.expectEqual(pair[3], (try pair[2](record, &.{})).?);
@@ -229,7 +227,6 @@ test "[property] - [mzML scientific metadata]: preserves independent fields and 
 test "[failure] - [mzML scientific metadata]: reports each selected-ion and window field on its own" {
     const model = mzml.model;
     var ion: model.Node = .{ .kind = .selected_ion };
-    // A malformed peak intensity beside a valid m/z and charge, as some real files hold.
     ion.params = &.{
         .{ .cv = .{ .accession = model.Terms.CHARGE_STATE, .value = "1" } },
         .{ .cv = .{ .accession = model.Terms.SELECTED_ION_MZ, .value = "977.4697" } },
@@ -241,8 +238,6 @@ test "[failure] - [mzML scientific metadata]: reports each selected-ion and wind
     try std.testing.expectEqual(@as(?i32, 1), try fields.charge);
     try std.testing.expectError(error.InvalidValue, fields.intensity);
 
-    // Absent fields stay absent; the historical m/z term fills in only when the current one is
-    // absent.
     ion.params = &.{.{ .cv = .{ .accession = model.Terms.HISTORICAL_SELECTED_ION_MZ, .value = "445.3" } }};
     const historical = try ion.selectedIonFields(&.{});
     try std.testing.expectEqual(@as(f64, 445.3), (try historical.mz).?.value);
@@ -255,7 +250,6 @@ test "[failure] - [mzML scientific metadata]: reports each selected-ion and wind
     try std.testing.expectError(error.InvalidValue, (try ion.selectedIonFields(&.{})).mz);
     try std.testing.expectError(error.InvalidValue, ion.selectedIonValues(&.{}));
 
-    // A repeated parameter fails its own field only.
     ion.params = &.{
         .{ .cv = .{ .accession = model.Terms.CHARGE_STATE, .value = "2" } },
         .{ .cv = .{ .accession = model.Terms.CHARGE_STATE, .value = "3" } },

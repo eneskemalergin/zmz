@@ -8,7 +8,6 @@ pub fn run(dir: std.Io.Dir, argv: []const []const u8) !std.process.RunResult {
     return std.process.run(std.testing.allocator, std.testing.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
 }
 
-// A built tool's absolute path, since each run has another working directory.
 pub fn toolPath(executable: []const u8) ![:0]u8 {
     return std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, executable, std.testing.allocator);
 }

@@ -1,6 +1,6 @@
-//! Retrieves one record by ID using an embedded index or an explicitly rebuilt index.
-//! The file stays open and unchanged while the index exists. Returned metadata and
-//! numeric buffers have separate owners; both are released after use.
+//! Retrieves one record by ID, through the file's own index or one rebuilt for it. The file stays
+//! open and unchanged while the index exists. The record and the decoded arrays have owners of
+//! their own, and both are released after use.
 
 const std = @import("std");
 const mzml = @import("zmz").mzml;

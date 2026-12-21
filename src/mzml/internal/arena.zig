@@ -1,16 +1,10 @@
 //! A single-threaded bump arena for records and headers: the reader's storage, owned copies, and
-//! the builder's. Zig 0.16's `std.heap.ArenaAllocator` is safe across threads and pays an atomic
-//! read-modify-write on every allocation; each of these allocates every node, parameter, and
-//! attribute from one arena on one thread, so they use this one instead.
+//! the builder's. `std.heap.ArenaAllocator` is safe across threads and pays an atomic operation for
+//! each allocation; these take every node, parameter, and attribute from one arena on one thread.
 //!
-//! Memory comes from the child allocator in chunks; each allocation bumps the newest chunk. When
-//! it is full, the child allocator extends it in place if it can, and otherwise a new chunk is
-//! taken, half again the larger of the previous chunk and the request. The last allocation can
-//! grow or shrink in place, past the chunk's end too when the child extends the chunk, and
-//! freeing it gives its bytes back. A chunk that holds one allocation also moves with it when the
-//! child can remap the chunk, as allocators of whole pages do without copying. So a list growing
-//! at the end of the arena is copied at most until it has a chunk of its own, and a long one,
-//! such as an array's retained text, leaves no outgrown copies behind.
+//! Memory comes from the child allocator in chunks. The last allocation can grow in place, and the
+//! chunk with it where the child allows, so a list growing at the end of the arena leaves few
+//! outgrown copies behind. `reset` ends every allocation and keeps the newest chunk up to a limit.
 
 const std = @import("std");
 const Alignment = std.mem.Alignment;
@@ -18,21 +12,17 @@ const Alignment = std.mem.Alignment;
 const Arena = @This();
 
 child: std.mem.Allocator,
-// The newest chunk first; each chunk's header sits at the start of its own memory.
 chunks: ?*Chunk = null,
-// Bytes used in the newest chunk, header included.
 end: usize = 0,
 
 const Chunk = struct {
     next: ?*Chunk,
-    // The chunk's whole size, header included.
     size: usize,
 
     fn bytes(self: *Chunk) [*]u8 {
         return @ptrCast(self);
     }
 
-    // The whole chunk, as the child allocator gave it.
     fn memory(self: *Chunk) []align(16) u8 {
         return @alignCast(self.bytes()[0..self.size]);
     }
@@ -54,8 +44,6 @@ pub fn deinit(self: *Arena) void {
     self.* = undefined;
 }
 
-// Invalidates every allocation. Keeps the newest chunk when it is at most `limit` bytes, so
-// records of similar size reuse it, and frees the rest.
 pub fn reset(self: *Arena, limit: usize) void {
     const newest = self.chunks orelse return;
     var chunk = newest.next;
@@ -76,15 +64,12 @@ pub fn allocator(self: *Arena) std.mem.Allocator {
     return .{ .ptr = self, .vtable = &vtable };
 }
 
-// What `allocator().alloc` gives, without the calls through that interface: the reader takes
-// every node, parameter, and attribute of a record this way.
 pub fn take(self: *Arena, comptime T: type, count: usize) error{OutOfMemory}![]T {
     comptime std.debug.assert(@alignOf(T) <= 16);
     if (count == 0) return &.{};
     const size = std.math.mul(usize, @sizeOf(T), count) catch return error.OutOfMemory;
     const bytes = place: {
         if (self.chunks) |chunk| {
-            // Chunks are aligned to 16 bytes, so an aligned offset is an aligned address.
             const start = std.mem.alignForward(usize, self.end, @alignOf(T));
             if (start <= chunk.size and size <= chunk.size - start) {
                 self.end = start + size;
@@ -117,8 +102,6 @@ fn alloc(context: *anyopaque, len: usize, alignment: Alignment, ret_addr: usize)
 fn allocInNewChunk(self: *Arena, len: usize, alignment: Alignment) ?[*]u8 {
     const previous = if (self.chunks) |chunk| chunk.size else 0;
     const needed = std.math.add(usize, HEADER + alignment.toByteUnits(), len) catch return null;
-    // First grow the newest chunk where the child allocator can extend it in place, as large
-    // blocks usually can; then a new chunk, sized as std's arena sizes one.
     if (self.chunks) |chunk| {
         const base = @intFromPtr(chunk.bytes());
         const start = alignment.forward(base + self.end) - base;
@@ -128,11 +111,7 @@ fn allocInNewChunk(self: *Arena, len: usize, alignment: Alignment) ?[*]u8 {
             return chunk.bytes() + start;
         }
     }
-    // Half again the larger of the previous chunk and the request: geometric growth for small
-    // requests, and a large reservation costs half again itself, not the arena's history.
     const wanted = @max(previous, needed) +| 16;
-    // Half again must not overflow: up to this bound it is at most maxInt, and a request past it
-    // cannot be met anyway.
     if (wanted > std.math.maxInt(usize) / 3 * 2) return null;
     const size = @max(FIRST_CHUNK, wanted + wanted / 2);
     const memory = self.child.alignedAlloc(u8, .@"16", size) catch return null;
@@ -145,8 +124,6 @@ fn allocInNewChunk(self: *Arena, len: usize, alignment: Alignment) ?[*]u8 {
     return memory.ptr + start;
 }
 
-// Extends the newest chunk in place to hold `fits` bytes, where the child allocator can. The
-// growth is geometric, so a run of small requests past the end asks the child once, not once each.
 fn extend(self: *Arena, chunk: *Chunk, fits: usize) bool {
     const grown = @max(fits, chunk.size +| chunk.size / 2);
     if (!self.child.resize(chunk.memory(), grown)) return false;
@@ -154,7 +131,6 @@ fn extend(self: *Arena, chunk: *Chunk, fits: usize) bool {
     return true;
 }
 
-// Whether memory is the newest chunk's last allocation.
 fn isLast(self: *const Arena, memory: []u8) bool {
     const chunk = self.chunks orelse return false;
     return @intFromPtr(memory.ptr) + memory.len == @intFromPtr(chunk.bytes()) + self.end;
@@ -169,8 +145,6 @@ fn resize(context: *anyopaque, memory: []u8, alignment: Alignment, new_len: usiz
     const start = self.end - memory.len;
     if (new_len > chunk.size - start) {
         @branchHint(.unlikely);
-        // Past the chunk's end, the chunk grows with its last allocation where the child can
-        // extend it; a refusal makes the caller allocate anew and copy.
         const fits = std.math.add(usize, start, new_len) catch return false;
         if (!self.extend(chunk, fits)) return false;
     }
@@ -186,7 +160,6 @@ fn remap(context: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize
     const start = self.end - memory.len;
     if (new_len > chunk.size - start) {
         @branchHint(.unlikely);
-        // As in resize, and where the child cannot extend the chunk, the chunk may move.
         const fits = std.math.add(usize, start, new_len) catch return null;
         if (!self.extend(chunk, fits)) return self.move(chunk, start, fits, alignment);
     }
@@ -194,10 +167,6 @@ fn remap(context: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize
     return memory.ptr;
 }
 
-// Moves the newest chunk, grown to hold `fits` bytes, when the allocation at `start` is its only
-// one: nothing else points into the chunk then. The offset HEADER keeps an alignment of at most
-// the chunks' own 16 bytes wherever the chunk lands. Returns the allocation's new address, or
-// null when the chunk has to stay or the child cannot remap it.
 fn move(self: *Arena, chunk: *Chunk, start: usize, fits: usize, alignment: Alignment) ?[*]u8 {
     @branchHint(.cold);
     if (start != HEADER or alignment.toByteUnits() > 16) return null;
@@ -227,13 +196,11 @@ test "[unit] - [reader arena]: allocates aligned, grows the last allocation in p
     try std.testing.expect(std.mem.isAligned(@intFromPtr(words.ptr), @alignOf(u64)));
     @memset(bytes, 1);
     @memset(words, 2);
-    // A list growing at the end of the arena keeps its address while the chunk has room.
     var list: std.ArrayList(u8) = .empty;
     try list.appendSlice(a, "abc");
     const first = list.items.ptr;
     try list.appendSlice(a, "defgh");
     try std.testing.expectEqual(first, list.items.ptr);
-    // Large requests take their own chunk; earlier allocations stay intact.
     const big = try a.alloc(u8, 100_000);
     @memset(big, 3);
     try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1 }, bytes);
@@ -245,7 +212,6 @@ test "[unit] - [reader arena]: allocates aligned, grows the last allocation in p
     try std.testing.expectEqual(@as(?*Chunk, null), newest.next);
     _ = try a.alloc(u8, 10);
     try std.testing.expectEqual(newest, arena.chunks.?);
-    // A chunk past the limit is released.
     arena.reset(1000);
     try std.testing.expectEqual(@as(?*Chunk, null), arena.chunks);
 }
@@ -256,17 +222,13 @@ test "[unit] - [reader arena]: frees and shrinks only the last allocation, refus
     const a = arena.allocator();
     const first = try a.alloc(u8, 32);
     const last = try a.alloc(u8, 32);
-    // Growing an allocation that is not the last would overwrite the next one.
     try std.testing.expect(!a.resize(first, 64));
-    // Shrinking the last gives its tail back: the next allocation starts where it now ends.
     try std.testing.expect(a.resize(last, 8));
     const after_shrink = try a.alloc(u8, 8);
     try std.testing.expectEqual(@intFromPtr(last.ptr) + 8, @intFromPtr(after_shrink.ptr));
-    // Freeing the last allocation lets the next one reuse its bytes.
     a.free(after_shrink);
     const reused = try a.alloc(u8, 8);
     try std.testing.expectEqual(after_shrink.ptr, reused.ptr);
-    // Alignments above the chunks' own 16 bytes, in the current chunk and in a new one.
     const page = try a.alignedAlloc(u8, .fromByteUnits(4096), 100);
     try std.testing.expect(std.mem.isAligned(@intFromPtr(page.ptr), 4096));
     const large = try a.alignedAlloc(u8, .fromByteUnits(4096), 200_000);
@@ -289,10 +251,6 @@ test "[failure] - [reader arena]: releases every chunk after each failed allocat
     }.run, .{});
 }
 
-// A child allocator over a large backing buffer that counts what it is asked. It extends its
-// newest allocation in place; or, when it `moves`, it refuses that and remaps an allocation to a
-// new place, overwriting the old one so a pointer left behind reads other bytes; or it is `fixed`
-// and does neither.
 const Extending = struct {
     buffer: []align(16) u8,
     mode: enum { extends, moves, fixed } = .extends,
@@ -346,7 +304,6 @@ test "[property] - [reader arena]: extending a chunk in place grows it geometric
     var child: Extending = .{ .buffer = backing };
     var arena = Arena.init(child.allocator());
     const a = arena.allocator();
-    // 100,000 small allocations, 4 MB in all: one chunk extended a few dozen times.
     for (0..100_000) |_| _ = try a.alloc(u8, 40);
     try std.testing.expect(child.resizes < 40);
     try std.testing.expectEqual(@as(?*Chunk, null), arena.chunks.?.next);
@@ -360,13 +317,11 @@ test "[property] - [reader arena]: a list that outgrows its chunk grows in place
         var child: Extending = .{ .buffer = backing, .mode = mode };
         var arena = Arena.init(child.allocator());
         const a = arena.allocator();
-        // What a record holds before its text: a few small allocations in the first chunk.
         const before = try a.alloc(u64, 100);
         @memset(before, 7);
         var list: std.ArrayList(u8) = .empty;
         try list.appendSlice(a, "0123456789");
         const first = list.items.ptr;
-        // 4 MiB in 64 KiB pieces, so the list passes the end of its chunk many times.
         for (0..64) |_| try list.appendSlice(a, &piece);
         try std.testing.expectEqualStrings("0123456789", list.items[0..10]);
         try std.testing.expectEqual(@as(usize, 10 + 64 * piece.len), list.items.len);
@@ -376,20 +331,15 @@ test "[property] - [reader arena]: a list that outgrows its chunk grows in place
         var chunk = arena.chunks;
         while (chunk) |current| : (chunk = current.next) chunks += 1;
         switch (mode) {
-            // The chunk grew with the list: the same address, and no copy left behind, so the
-            // child holds little more than the list's capacity.
             .extends => {
                 try std.testing.expectEqual(first, list.items.ptr);
                 try std.testing.expectEqual(@as(usize, 1), chunks);
                 try std.testing.expect(child.used < 2 * list.capacity);
             },
-            // The list was copied once, out of the chunk it shared, into a chunk of its own, which
-            // then moved with it: two chunks, however often it grew.
             .moves => {
                 try std.testing.expectEqual(@as(usize, 2), chunks);
                 try std.testing.expect(child.moved > 4);
             },
-            // Each time the list outgrew a chunk it was copied to a new one.
             .fixed => try std.testing.expect(chunks > 4),
         }
     }
@@ -401,22 +351,18 @@ test "[property] - [reader arena]: a chunk moves only while it holds one allocat
     var child: Extending = .{ .buffer = backing, .mode = .moves };
     var arena = Arena.init(child.allocator());
     const a = arena.allocator();
-    // A list in a chunk of its own, then a second allocation behind it in the same chunk.
     var list: std.ArrayList(u8) = .empty;
     try list.ensureTotalCapacityPrecise(a, 100_000);
     list.appendNTimesAssumeCapacity('a', 100_000);
     const second = try a.alloc(u8, 8);
     @memset(second, 'b');
     try std.testing.expectEqual(@intFromPtr(list.items.ptr) + list.capacity, @intFromPtr(second.ptr));
-    // Neither can take the chunk along now: the other one points into it.
     const moved = child.moved;
     try std.testing.expectEqual(@as(?[]u8, null), a.remap(second, 1 << 20));
     try list.appendNTimes(a, 'a', 1 << 20);
     try std.testing.expectEqual(moved, child.moved);
     try std.testing.expectEqualStrings("bbbbbbbb", second);
     try std.testing.expect(std.mem.allEqual(u8, list.items, 'a'));
-    // An allocation alone in its chunk, right after the header, whose address must stay a
-    // multiple of 4096, which a move would not keep. The child places the chunk for that.
     var placing: Extending = .{ .buffer = backing, .mode = .moves };
     const base = @intFromPtr(backing.ptr) + std.mem.alignForward(usize, child.used, 4096);
     placing.used = base + (2 * 4096 - HEADER - base % 4096) % 4096 - @intFromPtr(backing.ptr);
@@ -427,10 +373,8 @@ test "[property] - [reader arena]: a chunk moves only while it holds one allocat
     try std.testing.expectEqual(@as(usize, 0), placing.moved);
 }
 
-// An allocation the model holds: its bytes, its alignment, and the value every byte has.
 const Held = struct { memory: []u8, alignment: Alignment, fill: u8 };
 
-// Mostly small lengths, sometimes one that takes a chunk of its own.
 fn anyLength(random: std.Random) usize {
     return 1 + switch (random.uintLessThan(u8, 20)) {
         0...11 => random.uintLessThan(usize, 64),
@@ -440,7 +384,6 @@ fn anyLength(random: std.Random) usize {
     };
 }
 
-// Alignments up to the chunks' own 16 bytes half the time, then 32 to 128, or a page.
 fn anyAlignment(random: std.Random) Alignment {
     return @enumFromInt(switch (random.uintLessThan(u8, 8)) {
         0...3 => random.uintAtMost(u4, 4),
@@ -449,8 +392,6 @@ fn anyAlignment(random: std.Random) Alignment {
     });
 }
 
-// Where every held allocation is: aligned, inside one chunk and below the newest chunk's end, and
-// apart from every other.
 fn expectPlaces(arena: *const Arena, held: []const Held) !void {
     var chunks: usize = 0;
     var chunk = arena.chunks;
@@ -482,12 +423,7 @@ fn expectBytes(held: []const Held) !void {
     for (held) |one| try std.testing.expect(std.mem.allEqual(u8, one.memory, one.fill));
 }
 
-// Random allocator calls on an arena, checked against a model of what is held: every allocation
-// keeps its bytes and its alignment and stays apart from the others, whatever the arena did to
-// its chunks. The child extends chunks, moves them, does neither, or is the testing allocator,
-// which also reports a chunk freed twice, freed with another size, or never freed.
 fn callsAgainstModel(backing: []align(16) u8, random: std.Random) !void {
-    // The child starts anywhere in its buffer, so chunks begin at any multiple of 16 bytes.
     var bump: Extending = .{
         .buffer = backing,
         .mode = random.enumValue(@FieldType(Extending, "mode")),
@@ -499,8 +435,6 @@ fn callsAgainstModel(backing: []align(16) u8, random: std.Random) !void {
     var held: [48]Held = undefined;
     var count: usize = 0;
     var fill: u8 = 0;
-    // Half the runs open as a record does: one allocation alone in the first chunk, growing a
-    // few times, as retained text does.
     if (random.boolean()) {
         const alignment = anyAlignment(random);
         var len = anyLength(random);
@@ -526,16 +460,12 @@ fn callsAgainstModel(backing: []align(16) u8, random: std.Random) !void {
                 const alignment = anyAlignment(random);
                 const len = anyLength(random);
                 if (a.rawAlloc(len, alignment, @returnAddress())) |pointer| {
-                    // Never the byte the moving child leaves in a place it moved from.
                     fill = if (fill == 0xa9) 0xab else fill +% 1;
                     held[count] = .{ .memory = pointer[0..len], .alignment = alignment, .fill = fill };
                     @memset(pointer[0..len], fill);
                     count += 1;
                 }
             },
-            // Resize, which keeps the address, or remap, which may change it: half the time of
-            // the allocation made last, and half the time to a few times its length, as a list
-            // at the end of the arena grows.
             7...11 => if (count != 0) {
                 const one = &held[if (random.boolean()) count - 1 else random.uintLessThan(usize, count)];
                 const old_len = one.memory.len;
@@ -557,7 +487,6 @@ fn callsAgainstModel(backing: []align(16) u8, random: std.Random) !void {
                 count -= 1;
                 held[at] = held[count];
             },
-            // A reset ends every allocation and keeps at most the newest chunk, within the limit.
             else => {
                 try expectBytes(held[0..count]);
                 const limit = anyLength(random) * 4;
@@ -578,14 +507,12 @@ fn callsAgainstModel(backing: []align(16) u8, random: std.Random) !void {
 test "[fuzz] - [reader arena]: any calls leave every allocation whole, aligned, and apart from the others" {
     const backing = try std.testing.allocator.alignedAlloc(u8, .@"16", 64 << 20);
     defer std.testing.allocator.free(backing);
-    // Under the fuzzer, its input seeds the generator the calls are drawn from.
     try std.testing.fuzz(backing, struct {
         fn run(buffer: []align(16) u8, smith: *std.testing.Smith) !void {
             var prng = std.Random.DefaultPrng.init(smith.value(u64));
             try callsAgainstModel(buffer, prng.random());
         }
     }.run, .{});
-    // Zig 0.16.0 does not build tests in fuzz mode, so ordinary runs draw from the test seed.
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     for (0..300) |_| try callsAgainstModel(backing, prng.random());
 }
@@ -597,10 +524,7 @@ test "[failure] - [reader arena]: a request too large to size a chunk for fails 
     _ = try a.alloc(u8, 10);
     try std.testing.expectEqual(@as(?[*]u8, null), a.rawAlloc(12_500_000_000_000_000_000, .@"16", @returnAddress()));
     try std.testing.expectEqual(@as(?[*]u8, null), a.rawAlloc(std.math.maxInt(usize) - 8, .@"16", @returnAddress()));
-    // Around the largest request the bound admits: the header, the alignment, and the 16 bytes
-    // the new chunk adds bring the request to the bound itself.
     const bound = std.math.maxInt(usize) / 3 * 2 - 48;
     for (bound - 4..bound + 5) |len| try std.testing.expectEqual(@as(?[*]u8, null), a.rawAlloc(len, .@"16", @returnAddress()));
-    // The arena still works.
     try std.testing.expectEqual(@as(usize, 5), (try a.alloc(u8, 5)).len);
 }

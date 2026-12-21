@@ -5,8 +5,6 @@ const options = @import("check_test_options");
 const support = @import("support.zig");
 const run = support.run;
 
-// Two blocks: the first with a malformed charge and a peak annotated in its third column, the
-// second with a reversed scan range; the trailer has no final line break.
 const MALFORMED_VALUES =
     "COM=checker fixture\n" ++
     "BEGIN IONS\nTITLE=one\nPEPMASS=445.12 1200\nCHARGE=2x\nRTINSECONDS=12.5\n100.5 10\n200.25 20 b2\nEND IONS\n" ++
@@ -24,15 +22,12 @@ test "[cli] - [check-mgf]: counts malformed values, names the first, and checks 
     defer std.testing.allocator.free(result.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
     try std.testing.expectEqualStrings("", result.stderr);
-    // The annotation is a third column that is not a charge; the second block's `1+` is one.
     try std.testing.expectEqualStrings("input.mgf: blocks=2 peaks=3 lookups=2 copy=exact\n" ++
         "values: titles=2 precursors=2 charges=2 retention_times=1 scans=0 invalid_values=2" ++
         " fragment_charges=1 unread_third_columns=1\n" ++
         "first invalid value: [ZMZ0013] interpret: value cannot be interpreted (InvalidValue); line=5; input_byte=61; field=charge\n", result.stdout);
 }
 
-// One block whose SCANS sits before its PEPMASS, both malformed, with a CHARGE list of 65 valid
-// items and a peak whose third column is a malformed charge.
 const OUT_OF_ORDER_VALUES =
     "BEGIN IONS\nTITLE=many\nSCANS=x\nCHARGE=" ++ "1+," ** 64 ++ "2+\nPEPMASS=bad\n100 1 2x\nEND IONS\n";
 

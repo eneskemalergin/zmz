@@ -1,8 +1,13 @@
-//! Builds explicit record indexes over stable bytes or a borrowed regular file.
+//! Finds single records by ID or position, in bytes or a regular file that must not change
+//! meanwhile.
 //!
-//! Opening reads only the header and the embedded index, and a damaged or missing index is an
-//! error, never a silent rebuild; rebuilding is its own policy and parses the file once. Each
-//! lookup reads one record span using saved ancestor opening tags. Keep the source unchanged.
+//! Opening reads the header and the file's own index; a damaged or missing index is an error, never
+//! a silent rebuild. Rebuilding is its own policy and reads the file once. A lookup reads one
+//! record's bytes, parses them behind the saved opening tags of its ancestors, and returns a copy
+//! that the caller owns. A failed one does not affect the next.
+//!
+//! An index must not be copied and serves one thread; a lookup made inside another returns
+//! `InvalidState`.
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
@@ -23,26 +28,15 @@ pub const Source = seekable.Source;
 
 pub const Policy = enum { rebuild, open_embedded };
 
-/// Bounds index storage and trailer parsing separately from header and record storage.
 pub const Options = struct {
     policy: Policy = .open_embedded,
-    /// Each kind's IDs are kept compactly: an index holds about 30 bytes a record for IDs that are
-    /// fixed text around integers, and about the ID's length more for others.
     records: usize = 4_000_000,
     index_bytes: usize = 256 * 1024 * 1024,
-    /// Largest raw XML record span a lookup reads.
     record_span_bytes: usize = 256 * 1024 * 1024,
-    /// Bounded backward search for `indexListOffset` when opening an embedded index. The search
-    /// also takes a bounded number of steps for each of these bytes, and a tail that uses them up
-    /// is `MissingIndex`.
     tail_bytes: usize = 64 * 1024,
-    /// Applies to headers and returned records; index building skips payload text.
     reader: StreamReader.Options = .{},
 };
 
-/// Physical span and ID. `ordinal` is the zero-based lookup position within the record kind (as
-/// `at` takes it), not the source record's index. With `open_embedded`, start may precede XML
-/// whitespace and end bounds the span at the next target or trailer.
 pub const Entry = struct { kind: model.Kind, id: []const u8, ordinal: usize, start: u64, end: u64 };
 
 pub const Error = StreamReader.Error || owned.Error || std.Io.File.StatError || std.Io.File.ReadPositionalError || error{
@@ -63,35 +57,25 @@ size: u64,
 stamp: ?std.Io.File.Stat = null,
 remaining: usize,
 entry_list: std.ArrayList(Stored) = .empty,
-// Each kind's IDs, at the entry's ordinal within its kind.
 ids: [2]IdIndex = .{ .{}, .{} },
-// The ID of the entry being added, copied before the index parser moves on, and how it is kept.
 pending_id: std.ArrayList(u8) = .empty,
 pending: ?IdIndex.Prepared = null,
-// Where entryAt decodes an ID, as long as the longest.
 entry_id: std.ArrayList(u8) = .empty,
-// The embedded index listed chromatograms before spectra, so its entries are rotated.
 chromatograms_first: bool = false,
 metadata: ?owned.Header = null,
 contexts: [2]?FragmentAncestors = .{ null, null },
 counts: [2]usize = .{ 0, 0 },
 lookup_reader: ?Engine = null,
-// Each record fragment is read through this buffer, as large as the lookups so far needed; on the
-// heap rather than the stack, opening and lookups fit small thread stacks.
 fragment_buffer: []u8 = &.{},
 active: bool = false,
 lookup_kind: ?model.Kind = null,
 failure: ?Diagnostic = null,
 
-/// Builds an index under `options.policy`, keeping metadata but no payloads. Do not copy the
-/// returned reader: a copy and the original would free the same storage on deinit.
 pub fn build(allocator: std.mem.Allocator, source: Source, options: Options) Error!IndexedReader {
     var failure: ?Diagnostic = null;
     return buildWithDiagnostic(allocator, source, options, &failure);
 }
 
-/// Clears failure on entry and fills it before cleanup if opening fails. The report
-/// contains no borrowed data; its pointer is not kept by the returned reader.
 pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options: Options, failure: *?Diagnostic) Error!IndexedReader {
     failure.* = null;
     errdefer |err| {
@@ -100,7 +84,6 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     }
     if (options.policy == .open_embedded and options.tail_bytes == 0)
         return error.InvalidOptions;
-    // Entry positions and ID offsets are 32 bits.
     if (options.records > std.math.maxInt(u32) or options.index_bytes > std.math.maxInt(u32))
         return error.InvalidOptions;
     const stamp = try seekable.documentStamp(source);
@@ -116,8 +99,6 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     errdefer self.deinit();
     errdefer failure.* = self.failure;
     if (self.size > std.math.maxInt(u48)) return error.LimitExceeded;
-    // A file is read through a heap buffer; bytes need none. Only the header is read through it
-    // when the file's own index gives the rest.
     const buffer_bytes: usize = if (options.policy == .open_embedded) HEADER_BUFFER_BYTES else BUFFER_BYTES;
     const buffer: []u8 = if (source == .file) try allocator.alloc(u8, buffer_bytes) else &.{};
     defer allocator.free(buffer);
@@ -132,7 +113,6 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     };
     const source_header = try reader.readHeader();
     if (options.policy == .open_embedded and !source_header.indexed) return error.MissingIndex;
-    // Where the first record of the current list starts.
     var first: u64 = 0;
     if (options.policy == .open_embedded) {
         try self.openEmbedded(&reader);
@@ -159,7 +139,6 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
         try self.entryId(record.node.kind, record.id);
         try self.addEntry(record.node.kind, record.node.start_offset, record.node.end_offset);
     }
-    // All entries are in: what the lists and tables left for more goes back.
     self.entry_list.shrinkAndFree(allocator, self.entry_list.items.len);
     for (&self.ids) |*ids| ids.trim(allocator) catch |err| return try self.idError(err);
     self.metadata = owned.Header.init(
@@ -171,7 +150,6 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     return self;
 }
 
-/// Leaves the source and returned records alive.
 pub fn deinit(self: *IndexedReader) void {
     if (self.lookup_reader) |*reader| reader.deinit();
     self.allocator.free(self.fragment_buffer);
@@ -184,14 +162,10 @@ pub fn deinit(self: *IndexedReader) void {
     self.* = undefined;
 }
 
-/// Returns how many entries the index holds, spectra first.
 pub fn entryCount(self: *const IndexedReader) usize {
     return self.entry_list.items.len;
 }
 
-/// Returns the entry at a zero-based position, spectra first, or null at or past `entryCount`.
-/// IDs are kept encoded, so the entry's ID is decoded into this reader and valid until the next
-/// `entryAt` call or deinit; lookups leave it alone.
 pub fn entryAt(self: *IndexedReader, position: usize) ?Entry {
     if (position >= self.entry_list.items.len) return null;
     var entry = self.spanAt(position);
@@ -199,40 +173,26 @@ pub fn entryAt(self: *IndexedReader, position: usize) ?Entry {
     return entry;
 }
 
-/// Returns the header, valid until deinit. With `open_embedded`, list observed counts stay zero;
-/// the index gives the record counts.
 pub fn header(self: *const IndexedReader) *const model.Header {
     return &self.metadata.?.value;
 }
 
-/// Returns the last lookup failure. Each new lookup clears it, including an absent
-/// target. A failure does not prevent later lookups; header access leaves it intact.
 pub fn diagnostic(self: *const IndexedReader) ?Diagnostic {
     return self.failure;
 }
 
-/// Finds an exact ID and returns an independent record owner, or null when absent.
-/// Returns `AmbiguousId` when both a spectrum and a chromatogram use this ID.
-/// Lookups reuse parser storage: concurrent lookups on one reader are a data race, and a lookup
-/// made inside another returns `InvalidState`.
 pub fn byId(self: *IndexedReader, allocator: std.mem.Allocator, id: []const u8) Error!?owned.Record {
     return self.lookup(allocator, .{ .id = id }, null);
 }
 
-/// Looks up a zero-based ordinal within spectra or chromatograms; other kinds are
-/// `InvalidOptions`.
 pub fn at(self: *IndexedReader, allocator: std.mem.Allocator, kind: model.Kind, ordinal: usize) Error!?owned.Record {
     return self.lookup(allocator, .{ .ordinal = .{ .kind = kind, .ordinal = ordinal } }, null);
 }
 
-/// Like `byId`, decoding the selected arrays into output as `StreamReader.nextDecodedRecord` does,
-/// without their binary text. An absent ID or a failure leaves output empty.
 pub fn byIdDecoded(self: *IndexedReader, allocator: std.mem.Allocator, id: []const u8, output: *DecodedArrays) Error!?owned.Record {
     return self.lookup(allocator, .{ .id = id }, output);
 }
 
-/// Uses `byIdDecoded`'s storage and failure rules for a zero-based spectrum or chromatogram
-/// ordinal.
 pub fn atDecoded(
     self: *IndexedReader,
     allocator: std.mem.Allocator,
@@ -243,13 +203,9 @@ pub fn atDecoded(
     return self.lookup(allocator, .{ .ordinal = .{ .kind = kind, .ordinal = ordinal } }, output);
 }
 
-// Input buffer size for the source file and, at most, for a fragment.
 const BUFFER_BYTES = 64 * 1024;
-// Input buffer size when only the source's header is read.
 const HEADER_BUFFER_BYTES = 32 * 1024;
 
-// A buffer for `len` bytes of input, or for part of them at a time when they are more than
-// BUFFER_BYTES. Its size is a power of two, so records of about one size share one buffer.
 fn fragmentBuffer(self: *IndexedReader, len: usize) Error![]u8 {
     const wanted = @max(4, @min(BUFFER_BYTES, len));
     if (self.fragment_buffer.len < wanted) {
@@ -264,7 +220,6 @@ fn releaseFragmentBuffer(self: *IndexedReader) void {
     self.fragment_buffer = &.{};
 }
 
-// An entry without its ID.
 fn spanAt(self: *const IndexedReader, position: usize) Entry {
     const stored = self.entry_list.items[position].span();
     const chromatogram = position >= self.counts[0];
@@ -277,8 +232,6 @@ fn spanAt(self: *const IndexedReader, position: usize) Entry {
     };
 }
 
-// Charges an entry and its ID against the index budget and keeps the ID for addEntry. Each ID
-// also costs its share of the table, 10 to 15 bytes, charged as 16.
 fn entryId(self: *IndexedReader, kind: model.Kind, id: []const u8) Error!void {
     if (self.entry_list.items.len == self.options.records) return try self.limitError(.records, self.options.records, null);
     const prepared = self.ids[kindIndex(kind)].prepare(id);
@@ -288,7 +241,6 @@ fn entryId(self: *IndexedReader, kind: model.Kind, id: []const u8) Error!void {
     self.pending = prepared;
 }
 
-// Adds an entry whose ID entryId kept, unique within its kind.
 fn addEntry(self: *IndexedReader, kind: model.Kind, start: u64, end: u64) Error!void {
     const k = kindIndex(kind);
     if (self.entry_list.items.len == 0) self.chromatograms_first = kind == .chromatogram;
@@ -300,12 +252,8 @@ fn addEntry(self: *IndexedReader, kind: model.Kind, start: u64, end: u64) Error!
     self.counts[k] += 1;
 }
 
-// Entries of an embedded index whose length tells about how many it holds.
 const SAMPLE = 16;
 
-// Makes room for `more` entries of a kind, an estimate; an embedded index holds as many as fit the
-// rest of it when all are as long as its first SAMPLE, mostly some percent too many. Room left over
-// goes back once the index is read.
 fn expectEntries(self: *IndexedReader, k: usize, more: u64) Error!void {
     const room = self.options.records - self.entry_list.items.len;
     const expected = @min(more, room, self.remaining / (@sizeOf(Stored) + 16));
@@ -346,8 +294,6 @@ fn captureAncestors(self: *IndexedReader, reader: *Engine, k: usize) Error!Fragm
     return .{ .prefix = prefix, .suffix = try self.copy(suffix.written()), .ancestors = count };
 }
 
-// An entry as stored: kind and ordinal follow from its position, and its ID is in `ids`.
-// An offset takes 48 bits, which `buildWithDiagnostic` checks the source's size against.
 const Stored = struct {
     bytes: [12]u8,
 
@@ -366,7 +312,6 @@ const Stored = struct {
 const FragmentAncestors = struct { prefix: []const u8, suffix: []const u8, ancestors: usize };
 
 fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
-    // The index needs a large buffer once; a lookup takes one of its record's size.
     defer self.releaseFragmentBuffer();
     const scopes = reader.scopes[0..reader.scope_count];
     const prefix_len = scopes[0].end;
@@ -413,13 +358,9 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
     }
 }
 
-// Reads on from the last spectrum the index lists to the chromatogram list after it, for the index
-// to know where the list opens.
 fn findChromatogramList(self: *IndexedReader, reader: *Engine) Error!void {
-    // Chromatograms listed in the index must follow an open spectrum list.
     if (reader.active_list != .spectrum_list) return error.InvalidIndex;
     if (self.counts[0] == 0) {
-        // A spectrum list that still holds a spectrum is the index's fault: it lists none.
         return reader.finishEmptySpectrumList() catch |err| switch (err) {
             error.InvalidStructure => {
                 self.capture(error.InvalidIndex, .index, .none);
@@ -441,7 +382,6 @@ fn findChromatogramList(self: *IndexedReader, reader: *Engine) Error!void {
     };
 }
 
-// The offset the file's footer gives for its index, or null without a footer in the tail.
 fn findIndex(self: *IndexedReader, prefix: []const u8, endian: ?std.builtin.Endian) Error!?u64 {
     const prefix_len = prefix.len;
     const tail = try self.allocator.alloc(u8, @min(self.size, self.options.tail_bytes));
@@ -451,9 +391,6 @@ fn findIndex(self: *IndexedReader, prefix: []const u8, endian: ?std.builtin.Endi
     var search_end = tail.len;
     var trailer_options = self.options.reader;
     trailer_options.limits = self.trailerLimits();
-    // One allowance for every candidate, spent by walking back to its tag, by checking a footer's
-    // shape, and by parsing one, so the search costs a fixed multiple of the tail whatever the
-    // tail holds.
     var work: usize = tail.len *| TAIL_WORK;
     while (work != 0) {
         const start = offsetTag(tail[0..search_end], endian, &work) orelse break;
@@ -511,8 +448,6 @@ fn readEmbeddedEntries(
     var cursor = try xml.Cursor.init(self.allocator, input, limits.attributes, limits.attribute_bytes);
     defer cursor.deinit();
     errdefer |err| {
-        // An index fault keeps the XML rule broken at the stored offset, when one was, as its
-        // detail.
         self.capture(err, if (cursor.failure != null and err != error.InvalidIndex) .xml else .index, Diagnostic.xmlDetail(&cursor));
         self.failure.?.location = .{ .input_event = cursor.offset };
         self.failure.?.translate(index_start, self.size - index_start, prefix_length);
@@ -521,8 +456,6 @@ fn readEmbeddedEntries(
     defer text.deinit(self.allocator);
     try cursor.advance(false);
     _ = try indexStart(&cursor, .indexed_mzml);
-    // The stored offset must lead to the index list's opening tag. Text, another element, or
-    // markup that does not parse there is the offset's fault, not the document's.
     cursor.advance(false) catch |err| return switch (err) {
         error.InvalidXml, error.InvalidEncoding => error.InvalidIndex,
         else => err,
@@ -556,7 +489,6 @@ fn readEmbeddedEntries(
                 self.failure.?.element = .offset;
                 self.failure.?.record = Diagnostic.RecordPosition.of(kind, self.counts[k]);
             }
-            // The attribute is borrowed from the cursor, so it is copied before reading on.
             try self.entryId(kind, (offset.attribute(null, "idRef") orelse return try self.attributeError(.id_ref)).value);
             const target = try cv.parseInteger(u64, try self.indexText(&cursor, &text, .offset));
             if (target <= previous or target >= index_start or target < minimum or
@@ -577,9 +509,7 @@ fn readEmbeddedEntries(
     _ = try self.indexText(&cursor, &text, .file_checksum);
     try indexEnd(&cursor, .indexed_mzml);
     if (cursor.current != null) return error.InvalidStructure;
-    // Each kind is already ordered. Rotate only when the two index elements are reversed.
     if (self.counts[0] != 0 and self.counts[1] != 0 and self.chromatograms_first) {
-        // IDs are kept per kind by ordinal, so only the spans move.
         std.mem.rotate(Stored, self.entry_list.items, self.counts[1]);
     }
 }
@@ -614,9 +544,6 @@ fn indexText(self: *IndexedReader, cursor: *xml.Cursor, text: *std.ArrayList(u8)
     return text.items;
 }
 
-// This only finds candidates. The XML cursor parses the candidate and complete trailer. Each
-// code unit walked back over a prefix takes one step from `work`, and the search ends when none
-// is left.
 fn offsetTag(bytes: []const u8, endian: ?std.builtin.Endian, work: *usize) ?usize {
     const name = "indexListOffset";
     var encoded: [name.len * 2]u8 = undefined;
@@ -641,24 +568,13 @@ fn offsetTag(bytes: []const u8, endian: ?std.builtin.Endian, work: *usize) ?usiz
             if (unit == '<') return before;
             if (unit == '/' or unit == '>' or unit <= ' ') break;
         }
-        // The walk met no '<', so a name it passed over would walk to the same place and be
-        // refused too: the search goes on before it, and each byte is walked once.
         end = before;
     }
     return null;
 }
 
-// The steps the embedded-index search may spend per byte of the tail it searches. A file's own
-// footer is checked in one pass over what follows it, and a stray candidate fails at its first
-// wrong tag, so the allowance runs out only on a tail built to be searched again and again; the
-// search then ends without an index.
 const TAIL_WORK = 8;
 
-// Whether the tail from an indexListOffset candidate has the only shape a footer can have:
-// the offset, fileChecksum, and the end of indexedmzML, apart only by whitespace, comments, and
-// processing instructions, then nothing else. Each code unit passed takes one step from `work`,
-// which every candidate shares, and the check fails when none is left; the parse that follows
-// still decides.
 fn footerShape(bytes: []const u8, start: usize, endian: ?std.builtin.Endian, work: *usize) bool {
     var shape: FooterShape = .{ .bytes = bytes, .endian = endian, .position = start, .work = work };
     return shape.element("indexListOffset") and shape.space() and
@@ -670,14 +586,12 @@ const FooterShape = struct {
     bytes: []const u8,
     endian: ?std.builtin.Endian,
     position: usize,
-    // Steps left, shared with the other candidates of the search.
     work: *usize,
 
     fn width(self: *const FooterShape) usize {
         return if (self.endian != null) 2 else 1;
     }
 
-    // Null at the end of the input, and once no steps are left, which ends every scan.
     fn peek(self: *const FooterShape, ahead: usize) ?u16 {
         const offset = self.position + ahead * self.width();
         if (self.work.* == 0 or offset + self.width() > self.bytes.len) return null;
@@ -694,7 +608,6 @@ const FooterShape = struct {
         return true;
     }
 
-    // Skips to just past end; false when the input ends first.
     fn skipPast(self: *FooterShape, end: []const u8) bool {
         while (self.peek(0) != null) : (self.skip(1)) {
             if (self.startsWith(end)) {
@@ -705,13 +618,11 @@ const FooterShape = struct {
         return false;
     }
 
-    // Whitespace, comments, and processing instructions.
     fn space(self: *FooterShape) bool {
         while (self.peek(0)) |unit| {
             if (unit == ' ' or unit == '\t' or unit == '\r' or unit == '\n') {
                 self.skip(1);
             } else if (self.startsWith("<!--")) {
-                // From past the opener: the text of "<!-->" has not ended.
                 self.skip(4);
                 if (!self.skipPast("-->")) return false;
             } else if (self.startsWith("<?")) {
@@ -722,7 +633,6 @@ const FooterShape = struct {
         return true;
     }
 
-    // An element with text and no children, or its empty form.
     fn element(self: *FooterShape, name: []const u8) bool {
         switch (self.tag(false, name)) {
             .none => return false,
@@ -733,7 +643,6 @@ const FooterShape = struct {
         return self.tag(true, name) != .none;
     }
 
-    // A start or end tag whose local name is name, with any prefix and, for a start, attributes.
     fn tag(self: *FooterShape, closing: bool, name: []const u8) enum { none, open, empty } {
         if (self.peek(0) != '<') return .none;
         self.skip(1);
@@ -781,8 +690,6 @@ fn encoding(self: *const IndexedReader) Error!?std.builtin.Endian {
 const Target = union(enum) { id: []const u8, ordinal: struct { kind: model.Kind, ordinal: usize } };
 
 fn lookup(self: *IndexedReader, allocator: std.mem.Allocator, target: Target, output: ?*DecodedArrays) Error!?owned.Record {
-    // Caller code runs inside a lookup (selection callbacks, the allocator, the source's Io);
-    // it must leave the lookup and its output alone.
     if (self.active) return error.InvalidState;
     if (output) |decoded| if (decoded.busy) return error.InvalidState;
     self.active = true;
@@ -829,8 +736,6 @@ fn readEntry(self: *IndexedReader, allocator: std.mem.Allocator, position: usize
         self.failure.?.record = Diagnostic.RecordPosition.of(entry.kind, entry.ordinal);
     }
     const context = self.contexts[kindIndex(entry.kind)].?;
-    // An embedded index gives no end for the last record it lists: that span runs to the index,
-    // over whatever follows the record. It is read up to the limit; any other is refused unread.
     const span = entry.end - entry.start;
     const maximum = self.options.record_span_bytes;
     const open_end = self.options.policy == .open_embedded and position + 1 == self.entry_list.items.len;
@@ -853,7 +758,6 @@ fn readEntry(self: *IndexedReader, allocator: std.mem.Allocator, position: usize
         self.lookup_reader = try Engine.init(self.allocator, &empty_input, self.options.reader);
         self.lookup_reader.?.cursor.resetEmpty();
     }
-    // The lookup reader borrows the index's groups and the decoded output for this fragment only.
     const fragment_reader = &self.lookup_reader.?;
     const groups = self.header().groups;
     fragment_reader.header.groups = groups;
@@ -893,7 +797,6 @@ const FragmentInput = struct {
     offset: u64,
     remaining: usize,
     suffix: []const u8,
-    // `record_span_bytes` ends the span early: the source goes on past `remaining`.
     cut: bool = false,
     failure: ?Error = null,
     interface: std.Io.Reader,
@@ -955,8 +858,6 @@ fn limitError(self: *IndexedReader, name: Diagnostic.Limit, maximum: usize, need
     return error.LimitExceeded;
 }
 
-// A failure of a kind's ID index, whose one limit is the steps a search takes. Out of line, as
-// every entry passes a call of it.
 noinline fn idError(self: *IndexedReader, err: IdIndex.AddError) Error!noreturn {
     if (err == error.LimitExceeded) return self.limitError(.id_search, text_table.MAX_STEPS, null);
     return err;
@@ -981,7 +882,6 @@ fn headerCopyError(self: *IndexedReader, err: owned.Error) Error!noreturn {
 fn inputError(self: *IndexedReader, input: *const FragmentInput, err: Error) Error!noreturn {
     const original = input.originalError(err);
     if (input.failure != null and err == error.ReadFailed) {
-        // Reading a span fails with LimitExceeded only where the limit cut it.
         self.failure = Diagnostic.init(original, .lookup_record, .index, if (original == error.LimitExceeded) .{
             .limit = .{ .name = .record_span_bytes, .maximum = self.options.record_span_bytes },
         } else .none);
@@ -1021,8 +921,6 @@ fn kindIndex(kind: model.Kind) usize {
 // --- Tests ---
 
 test "[regression] - [mzML index]: leaves the build reader's cursor on no input once the chromatogram list is found" {
-    // An embedded index with a spectrum and a chromatogram: the chromatogram list is found by
-    // reading on from the last spectrum, through an input that lives only for that step.
     const head = "<indexedmzML xmlns='http://psi.hupo.org/ms/mzml'><mzML xmlns='http://psi.hupo.org/ms/mzml'><run id='r'><spectrumList count='1'>";
     const spectrum = "<spectrum id='s' index='0' defaultArrayLength='0'/>";
     const between = "</spectrumList><chromatogramList count='1'>";
@@ -1051,7 +949,6 @@ test "[regression] - [mzML index]: leaves the build reader's cursor on no input 
     try self.openEmbedded(&reader);
     try std.testing.expectEqual(@as(usize, 2), self.entryCount());
     try std.testing.expectEqual(model.Kind.chromatogram, self.entryAt(1).?.kind);
-    // The step's input is gone; a cursor still pointing at it would read freed stack.
     try std.testing.expect(reader.cursor.source.reader == null);
 }
 
@@ -1063,7 +960,6 @@ test "[unit] - [mzML index]: an open index holds no read buffer, and a lookup ta
     const document = head ++ "<spectrum id='short' index='0' defaultArrayLength='0'/>" ++ long ++ longer ++ "</spectrumList></run></mzML>";
     var index = try IndexedReader.build(allocator, .{ .bytes = document }, .{ .policy = .rebuild });
     defer index.deinit();
-    // Its size follows the longest record looked up so far, up to BUFFER_BYTES.
     try std.testing.expectEqual(0, index.fragment_buffer.len);
     for ([_][]const u8{ "short", "long", "short", "longer", "long" }, [_]usize{ 4096, 32 * 1024, 32 * 1024, BUFFER_BYTES, BUFFER_BYTES }) |id, size| {
         var found = (try index.byId(allocator, id)).?;

@@ -17,9 +17,6 @@ fn run(dir: std.Io.Dir, executable: []const u8, args: []const []const u8) ![]u8 
     return result.stdout;
 }
 
-// A failing example exits with 1, prints nothing to stdout, and names its error on a stderr line.
-// With report_path, stderr starts with the saved diagnostic for that file. Debug builds add an
-// error trace, so the rest of stderr is not compared.
 fn runFailing(dir: std.Io.Dir, executable: []const u8, args: []const []const u8, comptime err: anyerror, report_path: ?[]const u8) !void {
     const result = try runProcess(dir, executable, args);
     defer std.testing.allocator.free(result.stdout);
@@ -398,7 +395,6 @@ test "[cli] - [mzml-rewrite]: replaces and removes ordered record parameters wit
 test "[cli] - [mzml-rewrite]: a wrong source count is replaced by the count written" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    // The source declares two spectra and holds one, as some real files miscount.
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzML", .data = support.HEADER ++
         "<spectrumList count='2' defaultDataProcessingRef='dp'><spectrum index='0' id='scan=1' defaultArrayLength='0'>" ++
         "<binaryDataArrayList count='0'/></spectrum></spectrumList></run></mzML>" });
@@ -650,8 +646,6 @@ test "[cli] - [mzml-rewrite]: filtering assigns missing indexes and retains attr
     }
 }
 
-// Writes a continuous pair of three pixels into dir as NAME.imzML and NAME.ibd, the last pixel
-// with other intensities, and returns the pair's UUID.
 fn writeImage(dir: std.Io.Dir, comptime name: []const u8) !imzml.Uuid {
     const document = try dir.createFile(std.testing.io, name ++ ".imzML", .{ .read = true });
     defer document.close(std.testing.io);
@@ -703,11 +697,9 @@ test "[cli] - [imzml-image]: prints each pixel's intensity at the nearest m/z an
     defer std.testing.allocator.free(edge);
     try std.testing.expect(std.mem.endsWith(u8, edge, "3 1 300.125 9\n"));
 
-    // The binary file of another image, under this document's name: the UUIDs differ.
     _ = try writeImage(dir.dir, "other");
     try dir.dir.rename("other.ibd", dir.dir, "image.ibd", std.testing.io);
     try runFailing(dir.dir, options.image, &.{ "image.imzML", "210" }, error.PairMismatch, "image.imzML");
-    // A document without its binary file beside it, and a call without an m/z.
     try dir.dir.deleteFile(std.testing.io, "image.ibd");
     try runFailing(dir.dir, options.image, &.{ "image.imzML", "210" }, error.FileNotFound, null);
     try runFailing(dir.dir, options.image, &.{"image.imzML"}, error.InvalidArguments, null);

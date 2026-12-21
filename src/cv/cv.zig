@@ -1,4 +1,4 @@
-//! Exposes source parameter types and optional vocabulary interpretation.
+//! The parameters of a document, the numbers in them, and the vocabularies that explain them.
 
 const source = @import("source.zig");
 

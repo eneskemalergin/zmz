@@ -7,13 +7,10 @@ const support = @import("support.zig");
 const Kind = enum { start, end, text };
 const Seen = struct { kind: Kind, start: u64, end: u64, value: []const u8 };
 
-// Writes every event, then the failure if any, with names, spans, attribute offsets, and the
-// broken rule and its offset.
 fn trace(allocator: std.mem.Allocator, input: *std.Io.Reader, out: *std.Io.Writer) !void {
     return traceWith(allocator, input, out, .{}, false);
 }
 
-// As trace; with drop_blank, leaves out text events that hold only XML whitespace.
 fn traceWith(
     allocator: std.mem.Allocator,
     input: *std.Io.Reader,
@@ -91,8 +88,6 @@ test "[unit] - [mzML events]: report source spans of every element in any root a
     }
 }
 
-// The outcome of reading every event under an attribute byte limit: the error and its need, or
-// the decoded value of the run tag's attribute.
 fn attributeLimitOutcome(input: *std.Io.Reader, limit: usize, out: *std.Io.Writer) !void {
     var events = try mzml.Events.init(std.testing.allocator, input, .{ .attribute_bytes = limit });
     defer events.deinit();
@@ -111,8 +106,6 @@ fn attributeLimitOutcome(input: *std.Io.Reader, limit: usize, out: *std.Io.Write
 
 test "[edge] - [mzML events]: applies attribute byte limits to the same totals when raw and decoded lengths differ" {
     const namespace = "http://psi.hupo.org/ms/mzml";
-    // Entities make the raw value longer than the decoded one; a line feed and a tab stay one
-    // byte each but leave the buffered path.
     for ([_][]const u8{ "a='&amp;&amp;&lt;&gt;'", "a='&#x1F600;'", "a='x&#10;y\tz'" }) |attributes| {
         const document = try std.fmt.allocPrint(std.testing.allocator, "<mzML xmlns='{s}'><run {s}/></mzML>", .{ namespace, attributes });
         defer std.testing.allocator.free(document);
@@ -123,7 +116,6 @@ test "[edge] - [mzML events]: applies attribute byte limits to the same totals w
             var whole = std.Io.Reader.fixed(document);
             try attributeLimitOutcome(&whole, limit, &whole_out);
             if (std.mem.startsWith(u8, whole_out.buffered(), "LimitExceeded")) refused += 1;
-            // Cut inside the run tag, so it is parsed a codepoint at a time.
             const cut = std.mem.indexOf(u8, document, "<run ").? + 5;
             var buffer: [256]u8 = undefined;
             var split: std.testing.Reader = .init(&buffer, &.{ .{ .buffer = document[0..cut] }, .{ .buffer = document[cut..] } });
@@ -171,7 +163,6 @@ test "[unit] - [mzML events]: list in-scope bindings without shadowed ones, rest
         "<c xmlns:p='urn:q' xmlns=''><e/></c><f/></r>");
     var events = try mzml.Events.init(std.testing.allocator, &input, .{});
     defer events.deinit();
-    // Expected per start tag, outermost first; the xml prefix is never listed.
     const expected = [_][]const u8{ "=urn:d;p=urn:p;", "p=urn:q;=;", "p=urn:q;=;", "=urn:d;p=urn:p;" };
     var starts: usize = 0;
     while (try events.next()) |event| {
@@ -187,7 +178,6 @@ test "[unit] - [mzML events]: list in-scope bindings without shadowed ones, rest
 }
 
 test "[unit] - [mzML events]: decode UTF-8 at the bounds of every well-formed range" {
-    // U+0080, U+07FF, U+0800, U+D7FF, U+E000, U+FFFD, U+10000, U+10FFFF.
     const text = "\xc2\x80\xdf\xbf\xe0\xa0\x80\xed\x9f\xbf\xee\x80\x80\xef\xbf\xbd\xf0\x90\x80\x80\xf4\x8f\xbf\xbf";
     for ([_]usize{ 0, 1 }) |buffer_size| {
         var fixed = std.Io.Reader.fixed("<m>" ++ text ++ "</m>");
@@ -284,7 +274,6 @@ test "[unit] - [mzML events]: stream long text in bounded runs" {
 }
 
 test "[failure] - [mzML events]: name the broken rule and where, keep the first failure, and refuse reuse" {
-    // Each case's offset is the first byte of what broke the rule, or the end of input.
     const Rule = mzml.Diagnostic.XmlRule;
     const cases = .{
         .{ "<mzML><spectrum>", Rule.unexpected_end, 16 },
@@ -313,7 +302,6 @@ test "[failure] - [mzML events]: name the broken rule and where, keep the first 
         .{ "<mzML a='&#0;'/>", Rule.invalid_character_reference, 9 },
         .{ "<mzML>\x01</mzML>", Rule.invalid_character, 6 },
     };
-    // A one-byte buffer takes the character-by-character paths instead of the buffered scans.
     for ([_]usize{ 0, 1 }) |buffer_size| {
         inline for (cases) |case| {
             var fixed = std.Io.Reader.fixed(case[0]);
@@ -335,8 +323,6 @@ test "[failure] - [mzML events]: name the broken rule and where, keep the first 
 }
 
 test "[failure] - [mzML events]: report a broken encoding at the byte that cannot continue it" {
-    // A broken encoding is reported at the first byte that cannot continue a well-formed
-    // sequence (the end of input when cut off); in UTF-16, offsets count two bytes per unit.
     const encoded = .{
         .{ "<mzML>ab\xc3(</mzML>", error.InvalidEncoding, 9 },
         .{ "<mzML a='\xe2\x82'/>", error.InvalidEncoding, 11 },
@@ -345,7 +331,6 @@ test "[failure] - [mzML events]: report a broken encoding at the byte that canno
         .{ "<mzML>\xe0\x9f\xbf</mzML>", error.InvalidEncoding, 7 },
         .{ "<mzML>\xed\xa0\x80</mzML>", error.InvalidEncoding, 7 },
         .{ "<mzML>\xf4\x90\x80\x80</mzML>", error.InvalidEncoding, 7 },
-        // An overlong four-byte form, and leads that start no sequence.
         .{ "<mzML>\xf0\x8f\xbf\xbf</mzML>", error.InvalidEncoding, 7 },
         .{ "<mzML>\xc1\xbf</mzML>", error.InvalidEncoding, 6 },
         .{ "<mzML>\xf5\x80\x80\x80</mzML>", error.InvalidEncoding, 6 },
@@ -366,7 +351,6 @@ test "[failure] - [mzML events]: report a broken encoding at the byte that canno
     const utf16 = .{
         .{ "<?xml version='1.0' encoding='ISO-8859-1'?><mzML/>", error.InvalidEncoding, 2 + 30 * 2 },
         .{ "<mzML>]]></mzML>", error.InvalidXml, 2 + 6 * 2 },
-        // '#' stands for a high surrogate unit and '%' for a low one.
         .{ "<mzML>#a</mzML>", error.InvalidEncoding, 2 + 7 * 2 },
         .{ "<mzML>%</mzML>", error.InvalidEncoding, 2 + 6 * 2 },
     };
@@ -395,7 +379,6 @@ test "[failure] - [mzML events]: report a broken encoding at the byte that canno
 test "[property] - [mzML events]: every input split gives the same tags, spans, and failures" {
     const document = "<r xmlns:p='urn:p'><a/><a></a><b x='1' y='2'></b ><p:c p:z='3'></p:c>" ++
         "<d>t</d><!-- c --><?pi x?><e><![CDATA[<]]></e><f\n/><g><?pi y?></g></r>";
-    // Text with tabs, line ends, an entity, brackets, and runs past one 64-byte block.
     const text = "<r>\n\t <a>one\ttwo\nthree\r\nfour&amp;five]]six</a>\r\n" ++ " " ** 40 ++ "<b>" ++ "x" ** 70 ++ "</b>\n</r>";
     const cases = [_][]const u8{
         document,
@@ -427,8 +410,6 @@ test "[property] - [mzML events]: every input split gives the same tags, spans, 
     }
 }
 
-// Bytes fuzzed XML is drawn from: markup punctuation, names, and whitespace most often, any byte
-// sometimes.
 const XML_BYTES = [_]std.testing.Smith.Weight{
     .rangeAtMost(u8, 0x00, 0xff, 1), .rangeAtMost(u8, 'a', 'z', 6), .rangeAtMost(u8, '0', '9', 2),
     .value(u8, '<', 12),             .value(u8, '>', 10),           .value(u8, '/', 6),
@@ -489,7 +470,6 @@ test "[property] - [mzML events]: skipping whitespace text drops exactly the bla
         "<r>   <a/>  t  <b/>   </r>",
         "<r>\n  <a></b>\n</r>",
         "<r> x </r> y",
-        // Indentation across 16-byte steps, and a long blank run before text.
         "<r>\n" ++ " " ** 15 ++ "<a/>\r\n" ++ " " ** 16 ++ "<b/>\n" ++ "\t" ** 33 ++ "<c/>" ++ " " ** 47 ++ "x</r>",
     };
     for (cases) |source| {
@@ -537,7 +517,6 @@ test "[failure] - [mzML events]: an input reader cannot reenter the stream it fe
 test "[failure] - [mzML events]: report limits with their maximum" {
     const cases = .{
         .{ "<root a='1' b='2' c='3'/>", mzml.Diagnostic.Limit.attributes, 2 },
-        // Namespace declarations count as attributes.
         .{ "<root xmlns='urn:d' xmlns:p='urn:p' a='1'/>", mzml.Diagnostic.Limit.attributes, 2 },
         .{ "<?xml version='1.0'" ++ " " ** 4096 ++ "?><root/>", mzml.Diagnostic.Limit.xml_declaration_bytes, 4096 },
     };
@@ -592,7 +571,6 @@ test "[unit] - [mzML events]: name modeled elements in both mzML namespaces only
     try std.testing.expectEqual(expected.len, position);
 }
 
-// What the event stream calls an element with this name in the mzML namespace.
 fn kindOf(name: []const u8) ?mzml.model.Kind {
     const uri = "http://psi.hupo.org/ms/mzml";
     return mzml.Events.kindOf(.{ .raw = name, .expanded = .{ .prefix = null, .local = name, .namespace_uri = uri } });
@@ -602,7 +580,6 @@ test "[unit] - [mzML events]: name every modeled element and no near miss" {
     for (std.meta.tags(mzml.model.Kind)) |kind| {
         const name = kind.xmlName();
         try std.testing.expectEqual(kind, kindOf(name));
-        // A byte more, a byte less, and another second byte name no element.
         var buffer: [64]u8 = undefined;
         const near = [_][]const u8{
             std.fmt.bufPrint(&buffer, "{s}x", .{name}) catch unreachable,
@@ -627,8 +604,6 @@ test "[property] - [mzML encoding terms]: classify encoding terms with the reade
     try std.testing.expectEqual(mzml.model.EncodingTerm{ .unsupported = .compression }, mzml.model.encodingTerm("MS:1003782").?);
     try std.testing.expectEqual(mzml.model.EncodingTerm{ .unsupported = .primitive }, mzml.model.encodingTerm("MS:1001479").?);
     try std.testing.expectEqual(null, mzml.model.encodingTerm("MS:1000514"));
-    // Every current binary data type and compression type term is classified, so none is
-    // silently ignored, and nothing else is.
     const ms = for (mzml.cv.Resolver.BUNDLED) |vocabulary| {
         if (std.mem.eql(u8, vocabulary.identity.key, "psi-ms")) break vocabulary;
     } else return error.TestUnexpectedResult;
@@ -661,7 +636,6 @@ fn wide(value: anytype) f64 {
     return if (@typeInfo(@TypeOf(value)) == .float) @floatCast(value) else @floatFromInt(value);
 }
 
-// What an event app does: the array's text runs, ending at its next element event.
 const TextRuns = struct {
     events: *mzml.Events,
 
@@ -708,7 +682,6 @@ test "[integration] - [mzML events]: decode arrays from text runs as the readers
         var position: usize = 0;
         while (try events.next()) |event| switch (event.data) {
             .start_element => |start| switch (mzml.Events.kindOf(start.name) orelse {
-                // Parameters are entries of a node, not node kinds.
                 if (!std.mem.eql(u8, start.name.expanded.local, "cvParam")) continue;
                 if (mzml.model.encodingTerm(start.attribute(null, "accession").?.value)) |term| switch (term) {
                     .primitive => |value| primitive = value,
@@ -743,8 +716,6 @@ test "[integration] - [mzML events]: decode arrays from text runs as the readers
     }
 }
 
-// The text a document's root holds, joined across text events, with whitespace-only events left
-// out as `skip_whitespace_text` leaves them.
 fn rootText(document: []const u8, skip: bool) ![]u8 {
     var input = std.Io.Reader.fixed(document);
     var events = try mzml.Events.init(std.testing.allocator, &input, .{ .skip_whitespace_text = skip });
@@ -759,10 +730,6 @@ fn rootText(document: []const u8, skip: bool) ![]u8 {
 }
 
 test "[property] - [mzML events]: skipping whitespace judges chunk-sized runs alike at every buffer size" {
-    // Whitespace runs around one 64 KiB text chunk, of spaces alone or with line feeds, tabs, or
-    // CR LF line ends, before a reference or markup. Chunks are judged whole: one a reference
-    // follows is kept, other blank chunks and runs before markup are dropped, and the input's
-    // buffer size changes nothing.
     for ([_]usize{ 64 * 1024 - 1, 64 * 1024, 64 * 1024 + 7, 128 * 1024 }) |length| {
         for ([_][]const u8{ "&amp;", "&#32;", "<b/>" }) |after| for (0..4) |shape| {
             const run = try std.testing.allocator.alloc(u8, length);
@@ -793,7 +760,6 @@ test "[property] - [mzML events]: skipping whitespace judges chunk-sized runs al
                 try std.testing.expectEqualStrings(whole, split.items);
             }
             if (after[0] == '<') try std.testing.expectEqual(@as(usize, 0), whole.len);
-            // A run of spaces that is exactly one chunk, before a reference, is kept whole.
             if (shape == 0 and length == 64 * 1024 and std.mem.eql(u8, after, "&amp;")) try std.testing.expectEqual(length + 1, whole.len);
         };
     }

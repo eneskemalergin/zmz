@@ -1,24 +1,14 @@
-//! Writes an imzML pair: the document through the mzML writer, and the arrays into the binary
-//! file, each array's place written into the document as it goes.
+//! Writes an imzML pair: the document through the mzML writer, and the arrays into the binary file,
+//! with each array's place written into the document. The document needs a positional file writer,
+//! since the checksum of the binary file belongs near its start and is known only at the end.
 //!
-//! The document goes to a positional file writer, as `mzml.Writer.initFile` takes, because the
-//! binary file's checksum is known only at the end and belongs near the document's start: it is
-//! written as a placeholder and patched by `finish`. The binary file goes to any writer, forward
-//! only. Both sinks are borrowed until deinit and are the caller's to flush and close, after
-//! `finish` too. Arguments are borrowed only until each call returns.
+//! The caller's nodes are written as given, except for what makes them a pair: the UUID, the mode,
+//! the checksum, the vocabulary's declaration, positions, and places. Both sinks are borrowed until
+//! `deinit`, and the caller flushes and closes them.
 //!
-//! The caller's nodes are written as given, except for what makes them a pair: the UUID, the
-//! storage mode, and the checksum in `fileContent`; an entry for the imaging vocabulary in
-//! `cvList` when it has none; a spectrum's position when one is passed; and each array's place,
-//! with the mzML lengths set to zero and the `binary` element empty. A term that is already in
-//! effect through a parameter group is left there, so a pair read and written keeps its groups.
-//!
-//! This writer's own checks of a call run before the call's first byte goes to either file, so a
-//! call it refuses leaves both files and the writer as they were, and `diagnostic()` reports it
-//! until the next call. A failure of the mzML writer or of an output stops the writer: later
-//! calls return `FailedState`, `diagnostic()` keeps the failure, and the pair is not complete.
-//! A call made while another runs, from the binary file's writer or the allocator, returns
-//! `InvalidState` and changes nothing, `diagnostic()` included.
+//! A call that this writer refuses writes nothing, and the writer goes on; a failure of the mzML
+//! writer or of an output stops it. A call made while another runs returns `InvalidState` and
+//! changes nothing.
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
@@ -37,13 +27,8 @@ const Uuid = @import("uuid.zig").Uuid;
 const Writer = @This();
 
 pub const Options = struct {
-    /// What the document declares. In `continuous` the first spectrum's m/z array is written once
-    /// and every later spectrum must pass the same values, which get the same place.
     mode: parameters.Mode = .processed,
-    /// The checksum written for the binary file: SHA-1 or MD5, the two kinds imzML 1.1 names
-    /// (`sha256` is `InvalidOptions`).
     checksum: Ibd.ChecksumKind = .sha1,
-    /// The pair's UUID; null draws a random one (version 4) from the document writer's `std.Io`.
     uuid: ?Uuid = null,
     limits: MzmlWriter.Limits = .{},
 };
@@ -51,7 +36,6 @@ pub const Options = struct {
 pub const Error = MzmlWriter.Error || External.Error || std.Io.Writer.Error || std.mem.Allocator.Error ||
     error{ TypeMismatch, ConflictingParameter, RepeatedArray, LengthOverflow };
 
-// The `cv` entry added to a `cvList` that declares no imaging vocabulary.
 const VOCABULARY = [_]model.Attribute{
     .{ .name = "id", .value = "IMS" },
     .{ .name = "fullName", .value = "Mass Spectrometry Imaging Ontology" },
@@ -64,24 +48,17 @@ inner: MzmlWriter,
 binary: *std.Io.Writer,
 options: Options,
 id: Uuid,
-// Edited copies of the caller's nodes, for one call.
 scratch: std.heap.ArenaAllocator,
 hasher: Ibd.Hasher,
-// Bytes written to the binary file so far, which is where the next array starts.
 written: u64 = 0,
-// In continuous mode, the first spectrum's m/z array: its place and its bytes, to compare with.
 shared: ?External = null,
 shared_bytes: std.ArrayList(u8) = .empty,
 spectra: usize = 0,
 phase: enum { initial, header, spectra, done } = .initial,
-// The failure that stopped the writer, and the last call this writer refused itself.
 failure: ?Diagnostic = null,
 refusal: ?Diagnostic = null,
-// Set while a public call runs, so that a call made from the caller's code it runs is refused.
 active: bool = false,
 
-/// Takes the document's file writer, at offset zero of an empty file, and the binary file's
-/// writer. Nothing is written until `writeHeader`. Call deinit even after a failure.
 pub fn init(
     allocator: std.mem.Allocator,
     document: *std.Io.File.Writer,
@@ -92,7 +69,6 @@ pub fn init(
     const id = options.uuid orelse random: {
         var bytes: [16]u8 = undefined;
         document.io.random(&bytes);
-        // Version 4, variant 1 of RFC 4122.
         bytes[6] = (bytes[6] & 0x0f) | 0x40;
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
         break :random Uuid{ .bytes = bytes };
@@ -108,7 +84,6 @@ pub fn init(
     };
 }
 
-/// Neither finishes nor flushes either output.
 pub fn deinit(self: *Writer) void {
     self.inner.deinit();
     self.scratch.deinit();
@@ -116,22 +91,14 @@ pub fn deinit(self: *Writer) void {
     self.* = undefined;
 }
 
-/// The pair's UUID: the one given, or the one drawn.
 pub fn uuid(self: *const Writer) Uuid {
     return self.id;
 }
 
-/// Returns the failure that stopped the writer, or else the report of the last call it refused;
-/// a call that succeeds clears a refusal.
 pub fn diagnostic(self: *const Writer) ?Diagnostic {
     return self.failure orelse self.refusal;
 }
 
-/// Writes the UUID to the binary file and the header to the document, with the pair's three
-/// terms in `fileContent` in place of any the header carries. The header must have a `cvList`
-/// and a `fileDescription` with its `fileContent`, as mzML requires (`InvalidStructure`); one of
-/// the three terms reaching `fileContent` through a parameter group is `ConflictingParameter`,
-/// since the group cannot be changed from here.
 pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
     try self.enter();
     defer self.active = false;
@@ -178,13 +145,11 @@ pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
     edited.document.children = children;
 
     self.inner.value_mark = .{ .accession = checksum_term.raw };
-    // The mzML writer checks the header before it writes; the UUID follows a header it accepted.
     self.inner.writeHeader(edited) catch |err| return try self.failDocument(err, .write_header);
     self.append(&self.id.bytes) catch |err| return try self.fail(err, .write_header, .binary);
     self.phase = .header;
 }
 
-/// Opens the spectrum list. A null count is filled in by `finish`.
 pub fn beginSpectra(self: *Writer, count: ?usize, processing_ref: []const u8) Error!void {
     try self.enter();
     defer self.active = false;
@@ -196,23 +161,6 @@ pub fn beginSpectra(self: *Writer, count: ?usize, processing_ref: []const u8) Er
     self.phase = .spectra;
 }
 
-/// Writes one spectrum: its node to the document and its arrays to the binary file.
-///
-/// `node` is a `spectrum` whose `binaryDataArrayList` has one `binaryDataArray` for each slice
-/// of `values`, in order (`CountMismatch` otherwise); `groups` are the header's, through which
-/// each array's terms are judged. An array's type term must be absent, in which case it is
-/// added, or name the slice's type (`TypeMismatch`; the two narrow integer types of the imaging
-/// vocabulary are not written); its compression term must be absent or say none
-/// (`UnsupportedEncoding`). A second array with the m/z or the intensity role is
-/// `RepeatedArray`, since a pixel is read by one of each. Each array is written little-endian and
-/// uncompressed where the file ends, and gets its offset, array length, and encoded length.
-///
-/// The spectrum's `index` is set to its ordinal in this document and its `defaultArrayLength` to
-/// zero.
-///
-/// A non-null `position` replaces the position terms on the spectrum's first scan, or adds a
-/// scan list with one scan to a spectrum that has none. A null one leaves the scans as given.
-/// Positions are written as passed: readers count from 1.
 pub fn writeSpectrum(
     self: *Writer,
     node: model.Node,
@@ -233,7 +181,6 @@ pub fn writeSpectrum(
 
     var edited = node;
     edited.attributes = try withAttribute(arena, node.attributes, "defaultArrayLength", "0", null);
-    // The spectrum's place in this document, whatever place it had in another.
     edited.attributes = try withAttribute(arena, edited.attributes, "index", try std.fmt.allocPrint(arena, "{d}", .{self.spectra}), null);
     const given: []const model.Node = if (node.child(.binary_data_array_list)) |list| list.children else &.{};
     if (given.len != values.len) return error.CountMismatch;
@@ -243,7 +190,6 @@ pub fn writeSpectrum(
         try arena.dupe(model.Node, node.children);
     edited.children = children;
 
-    // Every array gets its place before anything is written.
     var places: Places = .{ .next = self.written };
     const stored = try arena.alloc(bool, values.len);
     for (children) |*list| {
@@ -257,7 +203,6 @@ pub fn writeSpectrum(
         break;
     }
     failing_array = null;
-    // Kept before anything is written, so that running out of memory here refuses the call.
     if (places.shared) |found| {
         self.shared_bytes.clearRetainingCapacity();
         try self.shared_bytes.appendSlice(self.allocator, bytesOf(values[found.index]));
@@ -271,8 +216,6 @@ pub fn writeSpectrum(
     self.spectra += 1;
 }
 
-/// Closes the spectrum list and the document, and writes the binary file's checksum over its
-/// placeholder. The caller then flushes both sinks. Can succeed only once.
 pub fn finish(self: *Writer) Error!void {
     try self.enter();
     defer self.active = false;
@@ -310,8 +253,6 @@ fn term(accession: cv.Accession, name: []const u8, value: ?[]const u8) cv.Entry 
     return .{ .cv = .{ .cv_ref = "IMS", .accession = accession, .name = name, .value = value } };
 }
 
-// The children of a spectrum with `position` on its first scan, in place of the position given
-// there, or in a scan list of its own when it has none.
 fn withPosition(arena: std.mem.Allocator, node: model.Node, groups: []const cv.Group, position: parameters.Position) Error![]model.Node {
     const accessions = [_]cv.Accession{ Terms.POSITION_X, Terms.POSITION_Y, Terms.POSITION_Z };
     const names = [_][]const u8{ "position x", "position y", "position z" };
@@ -334,7 +275,6 @@ fn withPosition(arena: std.mem.Allocator, node: model.Node, groups: []const cv.G
         }
         return error.InvalidStructure;
     }
-    // The new list comes before the lists that may follow it in a spectrum.
     if (node.content != null) return error.InvalidStructure;
     const at = for (children, 0..) |child, i| switch (child.kind) {
         .precursor_list, .product_list, .binary_data_array_list => break i,
@@ -351,19 +291,12 @@ fn withPosition(arena: std.mem.Allocator, node: model.Node, groups: []const cv.G
     return grown;
 }
 
-// Where the arrays of one spectrum go in the binary file.
 const Places = struct {
-    // The offset of the next array.
     next: u64,
-    // Whether an m/z and an intensity array were placed: a pixel is read by one of each, and the
-    // index refuses a second.
     seen: [2]bool = .{ false, false },
-    // The m/z array of a continuous pair's first spectrum, which the later ones share.
     shared: ?struct { index: usize, place: External } = null,
 };
 
-// Gives one array its place, and tells whether its bytes go to the file: all but a continuous
-// pair's repeated m/z array.
 fn placeArray(
     self: *const Writer,
     arena: std.mem.Allocator,
@@ -396,7 +329,6 @@ fn placeArray(
     };
     if (self.options.mode == .continuous and declared.role == .mz) {
         if (self.shared) |first| {
-            // The mode promises one m/z array for every spectrum.
             if (first.storage != place.storage or !std.mem.eql(u8, self.shared_bytes.items, bytes)) return error.InvalidOptions;
             array.* = try withPlace(arena, array.*, groups, &declared, first);
             return false;
@@ -408,8 +340,6 @@ fn placeArray(
     return true;
 }
 
-// A copy of `array` that states `place`, and its type and compression where it did not, with mzML's
-// own lengths left to zero and one empty `binary`, whatever text the array carried.
 fn withPlace(
     arena: std.mem.Allocator,
     array: model.Node,
@@ -429,8 +359,6 @@ fn withPlace(
         added[count] = .{ .cv = .{ .cv_ref = "MS", .accession = .{ .raw = none.accession }, .name = none.name } };
         count += 1;
     }
-    // External data that says true is kept wherever it is; any other value is replaced on the
-    // array, or refused when it comes through a group.
     const stated = if (declared.external_data) |param| cv.parseBoolean(param.value) catch false else false;
     if (!stated) {
         added[count] = term(Terms.EXTERNAL_DATA, "external data", "true");
@@ -467,8 +395,6 @@ fn withPlace(
     return result;
 }
 
-// A copy of `node` without its own parameters of the `removed` accessions and with `added` after
-// the rest. A removed term that still reaches the node through a group is `ConflictingParameter`.
 fn replaceParams(
     arena: std.mem.Allocator,
     node: model.Node,
@@ -480,8 +406,6 @@ fn replaceParams(
     var kept: usize = 0;
     var result = node;
     if (node.content) |content| {
-        // The node orders its parameters among its children in runs; each run keeps what is left
-        // of it, and the added parameters are a run of their own at the end.
         const runs = try arena.alloc(model.Content.Item, content.items.len + 1);
         var run_count: usize = 0;
         var source: usize = 0;
@@ -532,7 +456,6 @@ fn isOneOf(entry: cv.Entry, accessions: []const cv.Accession) bool {
     return false;
 }
 
-// A copy of the attributes with the unqualified `name` set to `value`, and without `dropped`.
 fn withAttribute(
     arena: std.mem.Allocator,
     attributes: []const model.Attribute,
@@ -563,14 +486,12 @@ fn withAttribute(
     return result[0..count];
 }
 
-// A copy of a `cvList` that declares the imaging vocabulary as `IMS`, with its count kept right.
 fn withVocabulary(arena: std.mem.Allocator, list: model.Node) (std.mem.Allocator.Error || error{InvalidStructure})!model.Node {
     for (list.children) |child| {
         if (child.kind == .cv) if (child.attribute("id")) |id| {
             if (std.mem.eql(u8, cv.idKey(id), "IMS")) return list;
         };
     }
-    // Entries ordered among other XML would need their runs rewritten; no writer produces that.
     if (list.content != null) return error.InvalidStructure;
     var result = list;
     const children = try arena.alloc(model.Node, list.children.len + 1);
@@ -583,7 +504,6 @@ fn withVocabulary(arena: std.mem.Allocator, list: model.Node) (std.mem.Allocator
     return result;
 }
 
-// An output failure: the writer stops.
 fn fail(self: *Writer, err: Error, operation: Diagnostic.Operation, file: Diagnostic.File) Error!noreturn {
     if (self.failure == null) {
         self.failure = Diagnostic.init(err, operation, file, .none);
@@ -592,7 +512,6 @@ fn fail(self: *Writer, err: Error, operation: Diagnostic.Operation, file: Diagno
     return err;
 }
 
-// A failure of the mzML writer, which stops it whatever the cause, and so stops this writer.
 fn failDocument(self: *Writer, err: MzmlWriter.Error, operation: Diagnostic.Operation) Error!noreturn {
     if (self.failure == null) {
         self.failure = if (self.inner.diagnostic()) |report|
@@ -604,8 +523,6 @@ fn failDocument(self: *Writer, err: MzmlWriter.Error, operation: Diagnostic.Oper
     return err;
 }
 
-// The report of a call this writer refused before writing anything; a failure that stopped the
-// writer is kept in its place.
 fn refuse(self: *Writer, err: anyerror, operation: Diagnostic.Operation, array: ?usize) void {
     if (self.failure != null) return;
     self.refusal = Diagnostic.init(err, operation, .document, .none);

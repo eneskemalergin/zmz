@@ -28,7 +28,7 @@ You will see a few conventions; follow them where it is convenient, and I will a
 
 - tests are named `[type] - [target]: behavior`, for example `test "[failure] - [mzML reader]: rejects an unterminated binary element"`;
 - tests of public behavior live in `tests/`, and tests never read files outside the repository;
-- comments explain why the code does something, not what it does or how it changed.
+- each file explains itself once, in the `//!` overview at its top, and has no other comments than the dividers between its parts.
 
 ## License
 

@@ -1,15 +1,14 @@
-//! Strict decimal spellings shared by every format: XML Schema boolean, integer, and float lexical
-//! forms after surrounding white space is trimmed. No comma, hexadecimal, or digit separator is
-//! accepted. The module is internal; `cv` re-exports the parsers.
+//! The decimal spellings that every format shares: XML Schema's boolean, integer, and float,
+//! without the XML white space around them. A comma, a hexadecimal number, or a digit separator is
+//! refused, and a number past its type's range is `Overflow`. Internal; `cv` re-exports the
+//! parsers.
 
 const std = @import("std");
 
-// The white space trimmed around a value: XML's, which also covers a text line's CR.
 pub const WHITESPACE = " \t\r\n";
 
 pub const ValueError = error{ MissingValue, EmptyValue, InvalidValue, Overflow };
 
-/// Parses XML Schema boolean spellings after XML whitespace collapse.
 pub fn parseBoolean(value: ?[]const u8) error{ MissingValue, EmptyValue, InvalidValue }!bool {
     const bytes = try lexical(value);
     if (std.mem.eql(u8, bytes, "true") or std.mem.eql(u8, bytes, "1")) return true;
@@ -17,7 +16,6 @@ pub fn parseBoolean(value: ?[]const u8) error{ MissingValue, EmptyValue, Invalid
     return error.InvalidValue;
 }
 
-/// Parses a decimal integer; out of range is Overflow.
 pub fn parseInteger(comptime T: type, value: ?[]const u8) ValueError!T {
     const bytes = try lexical(value);
     const digits = if (bytes[0] == '+' or bytes[0] == '-') bytes[1..] else bytes;
@@ -29,8 +27,6 @@ pub fn parseInteger(comptime T: type, value: ?[]const u8) ValueError!T {
     };
 }
 
-/// Parses XML Schema float and double spellings, including INF, -INF, and NaN, keeping the sign
-/// of zero. Finite spellings that overflow return Overflow; underflow rounds normally.
 pub fn parseFloat(comptime T: type, value: ?[]const u8) ValueError!T {
     if (T != f32 and T != f64) @compileError("parseFloat requires f32 or f64");
     const bytes = try lexical(value);
@@ -62,7 +58,6 @@ pub fn parseFloat(comptime T: type, value: ?[]const u8) ValueError!T {
     return result;
 }
 
-// Writes an integer that a document states, such as a count, a length, or an offset.
 pub fn formatInteger(buffer: *[20]u8, value: u64) []const u8 {
     return buffer[0..std.fmt.printInt(buffer, value, 10, .lower, .{})];
 }

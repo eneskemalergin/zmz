@@ -1,8 +1,11 @@
-//! Defines the zmz module and its `-Dkernel-backend` option (`dispatch` also builds a separate
-//! object with the zlib and Zstandard decoders for x86-64-v3), the example programs, the
-//! `check-mzml`, `check-mgf`, `check-imzml`, `vocabulary`, and `libm-data` tool steps, the `bench`
-//! step, and the test steps.
-//! `-Dtest-filter=TEXT` (repeatable) runs only the tests whose names contain one of the texts.
+//! Builds the `zmz` module, its example programs, the checkers and generators under `tools/`, the
+//! benchmark, and the tests.
+//!
+//! `-Dkernel-backend` chooses every CPU-specific path at once; `dispatch` also builds the zlib and
+//! Zstandard decoders a second time for x86-64-v3. `-Dtest-filter=TEXT` (repeatable) runs only the
+//! tests whose names contain a text. The library suites are one executable a group, so that they
+//! run in parallel; the tests of the examples, the tools, and the benchmark run in Debug only. The
+//! benchmark is always built in ReleaseFast.
 
 const std = @import("std");
 
@@ -16,12 +19,8 @@ pub fn build(b: *std.Build) void {
         "dispatch: pick CPU-specific code for the running CPU; portable: never use it",
     ) orelse .dispatch;
     const library_kernels = buildKernels(b, target, optimize, kernel_backend);
-    // `zmz.version` comes from build.zig.zon, so the library and its package cannot disagree.
     const package_options = b.addOptions();
     package_options.addOption([]const u8, "version", @import("build.zig.zon").version);
-    // The build cache stores generated option files by content, and Zig refuses one file in two
-    // modules, so a dependency whose options hold only the same version would collide with these
-    // in a consumer's build. The package name keeps this file zmz's own.
     package_options.addOption([]const u8, "package", "zmz");
     const zmz = b.addModule("zmz", .{
         .root_source_file = b.path("src/root.zig"),
@@ -31,15 +30,10 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run the library tests, and in Debug the example, tool, and benchmark tests");
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this text (repeatable)") orelse &.{};
-    // The example, tool, and benchmark tests check logic the build mode does not change, so they
-    // run in Debug; other modes run the library suites, whose generated code is what differs.
     const tool_tests = optimize == .Debug;
     const empty_run = b.path("tests/data/gates/empty_run.mzML");
-    // build.zig.zon's version on its own, for the test that `zmz.version` matches it.
     const declared_version = b.addOptions();
     declared_version.addOption([]const u8, "text", @import("build.zig.zon").version);
-    // The library suites in groups of similar run time, one executable each, so the build runs
-    // them in parallel; a test runner runs one executable's tests one after another.
     for ([_][]const u8{ "indexing", "lookup", "reading", "writing", "building" }) |group| {
         const library_tests_module = b.createModule(.{
             .root_source_file = b.path("tests/library.zig"),
@@ -71,7 +65,6 @@ pub fn build(b: *std.Build) void {
     const example_test_options = b.addOptions();
     for ([_][]const u8{ "stream", "select", "indexed", "write", "rewrite", "image" }) |name| {
         const executable = b.addExecutable(.{
-            // Every example reads or writes mzML but the last, which reads an imzML pair.
             .name = b.fmt("{s}-{s}", .{ if (std.mem.eql(u8, name, "image")) "imzml" else "mzml", name }),
             .root_module = b.createModule(.{
                 .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
@@ -175,8 +168,6 @@ pub fn build(b: *std.Build) void {
     }) });
     if (tool_tests) test_step.dependOn(&b.addRunArtifact(check_imzml_tests).step);
 
-    // Always ReleaseFast, the library and its dependency included: the numbers describe release
-    // builds whatever -Doptimize says.
     const bench_zmz = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = .ReleaseFast });
     configureLibraryModule(bench_zmz, buildKernels(b, target, .ReleaseFast, kernel_backend), package_options);
     const bench = b.addExecutable(.{
@@ -189,7 +180,6 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "zmz", .module = bench_zmz }},
         }),
     });
-    // The generator and cases are checked like the rest, in the requested mode, on tiny inputs.
     const bench_tests = b.addTest(.{ .filters = test_filters, .root_module = b.createModule(.{
         .root_source_file = b.path("bench/bench.zig"),
         .target = target,
@@ -202,7 +192,6 @@ pub fn build(b: *std.Build) void {
     bench_run.addArg(b.cache_root.join(b.allocator, &.{"zmz-bench"}) catch @panic("OOM"));
     b.step("bench", "Generate inputs and time reading, decoding, lookup, copying, and writing (ReleaseFast)").dependOn(&bench_run.step);
 
-    // Generates source, so it runs on the build machine whatever the target.
     const libm_data = b.addExecutable(.{ .name = "libm-data", .root_module = b.createModule(.{
         .root_source_file = b.path("tools/libm_data.zig"),
         .target = b.graph.host,
@@ -251,8 +240,6 @@ pub fn build(b: *std.Build) void {
 }
 
 const KernelBackend = enum { dispatch, portable };
-// How the x86-64-v3 zlib and Zstandard decoders reach a build: the target already has the features
-// (the module's own decoders are that fast), a separate object chosen at run time, or not at all.
 const FastZlib = enum { direct, object, absent };
 const V3_FEATURES = [_]std.Target.x86.Feature{ .avx, .avx2, .bmi, .bmi2, .f16c, .fma, .lzcnt, .movbe };
 
@@ -269,9 +256,6 @@ fn configureLibraryModule(module: *std.Build.Module, library_kernels: Kernels, p
     if (library_kernels.fast_zlib) |object| module.addObject(object);
 }
 
-// One option for every CPU-specific path: the AVX2 of Base64 and the XML text scan, SHA-1's SHA
-// extensions, zipir's checksum kernels, and the x86-64-v3 zlib and Zstandard decoders, each
-// chosen at run time under dispatch.
 fn buildKernels(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, backend: KernelBackend) Kernels {
     const zipir = b.dependency("zipir", .{ .target = target, .optimize = optimize, .@"kernel-backend" = backend }).module("zipir");
     const fast_zlib: FastZlib = if (backend == .portable or target.result.cpu.arch != .x86_64)
@@ -288,12 +272,9 @@ fn buildKernels(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     if (fast_zlib == .object) {
         var query = target.query;
         query.cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 };
-        // PCLMUL (on every x86-64-v3 CPU) keeps zipir's CRC-32 kernel inside this instance, so
-        // its exported symbols are not linked twice.
         query.cpu_features_add = std.Target.x86.featureSet(&.{.pclmul});
         query.cpu_features_sub = .empty;
         const v3_target = b.resolveTargetQuery(query);
-        // zlib.zig again, built for x86-64-v3, exporting its fast decoder (see zlib.zig).
         const object_options = b.addOptions();
         object_options.addOption(bool, "as_object", true);
         const module = b.createModule(.{

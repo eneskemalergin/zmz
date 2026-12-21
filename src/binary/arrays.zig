@@ -1,10 +1,12 @@
-//! Composes primitive, shuffled, or Numpress bytes, optional zlib or Zstandard, and padded Base64.
+//! Composes the steps between typed values and an array's text: primitive bytes, the shuffle, or
+//! MS-Numpress, then zlib or Zstandard, then Base64. "Wire" bytes are those before Base64.
 //!
-//! Only `Encoder` allocates. Caller buffers must be disjoint unless a function says otherwise
-//! (`OverlappingBuffers` otherwise), and their contents after a failure are unspecified.
+//! Only `Encoder` allocates. What it returns lasts until its `reset`, and it must not be copied.
+//! The free functions work in the caller's buffers, which must not overlap (`OverlappingBuffers`),
+//! except that `decodeWire` can convert plain values in place; after a failure they hold garbage.
+//! `Source` is borrowed values that a writer encodes while it writes.
 //!
-//! `Encoder.reuses` is internal: the writer checks with it that a payload is not in a slot the
-//! next encode reuses.
+//! `Encoder.reuses` is internal.
 
 const std = @import("std");
 const base64 = @import("base64.zig");
@@ -16,25 +18,16 @@ const overlaps = @import("core.zig").overlaps;
 
 pub const Pipeline = encoding.Pipeline;
 
-/// Caller-owned scratch, disjoint from each other and from input and output.
-/// Decoding: wire holds the Base64-decoded bytes of any pipeline except none, and
-/// transformed holds the decompressed bytes of Numpress with zlib or Zstandard and of the
-/// shuffle (the array's bytes); primitive zlib and Zstandard expand straight into the typed
-/// output. Encoding: transformed holds Numpress bytes without compression; with compression
-/// they stream into the compressor and wire holds its output. Primitives without compression
-/// borrow the values' bytes.
 pub const Scratch = struct {
     wire: []u8,
     transformed: []u8,
 };
 
-/// Linear and SLOF need `fixed_point`; every other pipeline rejects one.
 pub const EncodeOptions = struct {
     pipeline: Pipeline = .none,
     fixed_point: ?f64 = null,
 };
 
-/// Typed array values, borrowed.
 pub const Values = union(encoding.Primitive) {
     float32: []const f32,
     float64: []const f64,
@@ -46,17 +39,11 @@ pub const Values = union(encoding.Primitive) {
     }
 };
 
-/// A compressor for the free encoding functions; its kind must match the pipeline's
-/// compression (`MissingCompressor` otherwise).
 pub const Compressor = union(enum) {
     zlib: *zlib.Compressor,
     zstd: *zstd.Compressor,
 };
 
-/// Borrowed values and how to encode them, for encoding while they are written instead of
-/// into a buffer first. The values must stay unchanged until they are written. encoder
-/// supplies the zlib or Zstandard compressor, and a buffer where a length must be known before
-/// writing.
 pub const Source = struct {
     values: Values,
     options: EncodeOptions,
@@ -66,8 +53,6 @@ pub const Source = struct {
         return .{ .values = .of(T, values), .options = options, .encoder = encoder };
     }
 
-    /// Checks the options against the values, with the errors encode would return: the type,
-    /// the compressor, and the fixed point's presence and value.
     pub fn check(self: Source) OptionsError!void {
         switch (self.values) {
             inline else => |values| try checkOptions(
@@ -79,8 +64,6 @@ pub const Source = struct {
         }
     }
 
-    /// Returns the exact wire size when it is known without encoding: primitives without
-    /// compression.
     pub fn wireSize(self: Source) ?usize {
         if (self.options.pipeline != .none) return null;
         return switch (self.values) {
@@ -88,9 +71,6 @@ pub const Source = struct {
         };
     }
 
-    /// Writes the wire bytes to writer, through the encoder's compressor for compressed
-    /// pipelines. Numpress value errors surface here; after one, writer holds an unspecified
-    /// prefix.
     pub fn writeTo(self: Source, writer: *std.Io.Writer) WriteError!void {
         try self.check();
         switch (self.values) {
@@ -121,14 +101,8 @@ pub const OptionsError = error{ TypeMismatch, MissingFixedPoint, UnexpectedFixed
 pub const EncodeError = base64.EncodeError || zlib.Compressor.Error || zstd.Compressor.Error || numpress.EncodeError || OptionsError;
 pub const WriteError = OptionsError || numpress.WriteError || std.mem.Allocator.Error || error{InvalidState};
 
-// What an encoder's output buffer starts with, when its array can need as much.
 const FIRST_BYTES = 16 * 1024;
 
-/// Encodes arrays with storage it owns: the zlib and Zstandard compressors (each allocated on its
-/// first use; the Zstandard one takes about 4.8 MiB) and one output buffer per array encoded since
-/// the last reset, which grows with its wire. With compression, primitive, shuffled, or Numpress
-/// bytes go straight into the compressor, so no buffer holds them whole. Do not copy an initialized
-/// encoder: a copy and the original would free the same storage on deinit.
 pub const Encoder = struct {
     allocator: std.mem.Allocator,
     preset: zlib.Preset,
@@ -149,21 +123,16 @@ pub const Encoder = struct {
         self.* = undefined;
     }
 
-    /// Invalidates every wire returned since the last reset; capacity is kept for reuse.
     pub fn reset(self: *Encoder) void {
         self.used = 0;
     }
 
-    /// Encodes values into wire bytes (primitive, shuffled, or Numpress, then optional zlib or
-    /// Zstandard), valid until reset or deinit. Primitives without compression borrow values
-    /// instead.
     pub fn encode(
         self: *Encoder,
         comptime T: type,
         values: []const T,
         options: EncodeOptions,
     ) (EncodeError || std.mem.Allocator.Error)![]const u8 {
-        // Bad options fail before the compressor or an output slot is allocated.
         try checkOptions(T, values.len, options, true);
         const bound = try wireBound(T, values.len, options.pipeline);
         const compressed = options.pipeline.compression() != .none;
@@ -171,8 +140,6 @@ pub const Encoder = struct {
             return encodeWire(T, values, options, .{ .wire = &.{}, .transformed = &.{} }, null);
         const output = try self.nextOutput();
         output.clearRetainingCapacity();
-        // A compressed output grows with what the compressor writes, mostly far less than its
-        // bound.
         const first = if (compressed) @min(compressBound(options.pipeline, bound), FIRST_BYTES) else bound;
         try output.ensureTotalCapacity(self.allocator, first);
         if (!compressed) return encodeWire(T, values, options, .{ .wire = &.{}, .transformed = output.allocatedSlice()[0..bound] }, null);
@@ -191,19 +158,16 @@ pub const Encoder = struct {
         };
     }
 
-    /// Returns the encoder's zlib compressor, allocating it on first use.
     pub fn compressor(self: *Encoder) std.mem.Allocator.Error!*zlib.Compressor {
         if (self.compressor_state == null) self.compressor_state = try zlib.Compressor.init(self.allocator, self.preset);
         return &self.compressor_state.?;
     }
 
-    /// Returns the encoder's Zstandard compressor, allocating it on first use.
     pub fn zstdCompressor(self: *Encoder) std.mem.Allocator.Error!*zstd.Compressor {
         if (self.zstd_state == null) self.zstd_state = try zstd.Compressor.init(self.allocator, self.preset);
         return &self.zstd_state.?;
     }
 
-    /// Returns the compressor a pipeline's compression needs, or null without compression.
     pub fn compressorFor(self: *Encoder, pipeline: Pipeline) std.mem.Allocator.Error!?Compressor {
         return switch (pipeline.compression()) {
             .none => null,
@@ -212,14 +176,11 @@ pub const Encoder = struct {
         };
     }
 
-    // Whether the next encode reuses storage holding bytes, which a reset left there: the
-    // encode would overwrite or free them.
     pub fn reuses(self: *const Encoder, bytes: []const u8) bool {
         if (self.used == self.outputs.items.len) return false;
         return overlaps(self.outputs.items[self.used].allocatedSlice(), bytes);
     }
 
-    // The slot for one more wire; a wire in it from before the last reset is gone.
     fn nextOutput(self: *Encoder) std.mem.Allocator.Error!*std.ArrayList(u8) {
         if (self.used == self.outputs.items.len) try self.outputs.append(self.allocator, .empty);
         defer self.used += 1;
@@ -227,9 +188,6 @@ pub const Encoder = struct {
     }
 };
 
-/// Decodes exactly `output.len` values. T is f32, f64, i32, or i64, and Numpress needs f64.
-/// Primitive bytes are little endian, and float bits are kept exactly. Zstandard decodes with
-/// 26 KiB of tables on the stack.
 pub fn decode(
     comptime T: type,
     output: []T,
@@ -243,8 +201,6 @@ pub fn decode(
     const destination = if (pipeline == .none) std.mem.sliceAsBytes(output) else scratch.wire;
     const wire = base64.decode(destination, source) catch |err| {
         if (err != error.OutputTooSmall) return err;
-        // Filling output, or Numpress scratch as large as its bound, means the text holds more
-        // than the declared values; shorter scratch is the caller's buffer.
         if (pipeline == .none) return error.DecodedSizeMismatch;
         if (pipeline.isNumpress() and pipeline.compression() == .none and scratch.wire.len >= try wireBound(T, output.len, pipeline))
             return error.DecodedSizeMismatch;
@@ -253,9 +209,6 @@ pub fn decode(
     try decodeWireInner(T, output, wire, pipeline, scratch.transformed, null);
 }
 
-/// Like decode, starting from the bytes after Base64. transformed is used only by Numpress
-/// with compression and by the shuffle. With pipeline none, source may start at output's
-/// address to convert in place.
 pub fn decodeWire(
     comptime T: type,
     output: []T,
@@ -272,8 +225,6 @@ pub fn decodeWire(
     try decodeWireInner(T, output, source, pipeline, transformed, null);
 }
 
-/// Like decodeWire, with Zstandard tables the caller reuses across arrays. The buffers must not
-/// overlap (`OverlappingBuffers`), with no in-place exception.
 pub fn decodeWireWith(
     comptime T: type,
     output: []T,
@@ -288,9 +239,6 @@ pub fn decodeWireWith(
     try decodeWireInner(T, output, source, pipeline, transformed, decoder);
 }
 
-/// Encodes values as Base64 into output and returns the written prefix. compressor is needed
-/// only for compressed pipelines, of the pipeline's kind. Numpress takes f32 or f64 values and
-/// always decodes to f64.
 pub fn encode(
     comptime T: type,
     output: []u8,
@@ -303,8 +251,6 @@ pub fn encode(
     return base64.encode(output, try encodeWire(T, values, options, scratch, compressor));
 }
 
-/// Like encode, stopping before Base64. The result borrows values for primitives without
-/// compression, and scratch otherwise.
 pub fn encodeWire(
     comptime T: type,
     values: []const T,
@@ -335,8 +281,6 @@ pub fn encodeWire(
         },
     };
 
-    // Numpress slice encoding reports the exact error for short scratch, which a fixed
-    // writer cannot.
     if (options.pipeline.transform()) |transform| {
         if (T != f64 and T != f32) return error.TypeMismatch;
         return scratch.transformed[0..try numpress.encode(transform, values, options.fixed_point orelse 0, scratch.transformed)];
@@ -344,8 +288,6 @@ pub fn encodeWire(
     return std.mem.sliceAsBytes(values);
 }
 
-/// Returns the primitive or Numpress wire capacity before optional compression. This is not a
-/// bound for the compressed stream or its Base64 representation.
 pub fn wireBound(comptime T: type, count: usize, pipeline: Pipeline) error{ LengthOverflow, TypeMismatch }!usize {
     _ = encoding.Primitive.of(T);
     const transform = pipeline.transform() orelse
@@ -354,7 +296,6 @@ pub fn wireBound(comptime T: type, count: usize, pipeline: Pipeline) error{ Leng
     return numpress.encodedBound(transform, count);
 }
 
-/// Returns the largest compressed stream for `bound` bytes before compression.
 pub fn compressBound(pipeline: Pipeline, bound: usize) usize {
     return switch (pipeline.compression()) {
         .none => bound,
@@ -377,8 +318,6 @@ fn decodeWireInner(
         const maximum = try wireBound(T, output.len, pipeline);
         const into_scratch = pipeline.isNumpress() or pipeline.isShuffled();
         const inflated = if (into_scratch) transformed[0..@min(maximum, transformed.len)] else std.mem.sliceAsBytes(output);
-        // Filling the full bound means the stream holds more than the declared values;
-        // shorter transformed scratch is the caller's buffer.
         const result = if (pipeline.hasZlib())
             zlib.decompress(inflated, wire)
         else if (decoder) |tables|
@@ -398,15 +337,11 @@ fn decodeWireInner(
     if (bytes.ptr != wire.ptr) @memcpy(bytes, wire);
 }
 
-// The byte count before compression when it is known without encoding: primitives and the
-// shuffle, not Numpress.
 fn plainSize(comptime T: type, count: usize, pipeline: Pipeline) ?u64 {
     if (pipeline.isNumpress()) return null;
     return std.math.mul(u64, count, @sizeOf(T)) catch null;
 }
 
-// Writes the bytes of values in planes: byte 0 of every value, then byte 1, and so on, through
-// a stack buffer.
 fn writeShuffled(comptime T: type, values: []const T, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     const width = @sizeOf(T);
     const bytes = std.mem.sliceAsBytes(values);
@@ -422,8 +357,6 @@ fn writeShuffled(comptime T: type, values: []const T, writer: *std.Io.Writer) st
     }
 }
 
-// Interleaves the low (`high` false) or high halves of a and b, element by element: a0 b0 a1 b1
-// and so on. On x86-64 each is one unpack instruction.
 fn zip(comptime E: type, a: @Vector(16 / @sizeOf(E), E), b: @Vector(16 / @sizeOf(E), E), comptime high: bool) @Vector(16 / @sizeOf(E), E) {
     const n = 16 / @sizeOf(E);
     const mask = comptime mask: {
@@ -442,27 +375,20 @@ fn as(comptime E: type, vector: anytype) @Vector(16 / @sizeOf(E), E) {
     return @bitCast(vector);
 }
 
-/// Gathers byte planes back into values of `width` bytes: byte i of value j is
-/// `planes[i * count + j]`. `planes` must be as long as `output`, a whole number of values
-/// (`DecodedSizeMismatch`), and apart from it (`OverlappingBuffers`).
 pub fn unshuffle(comptime width: usize, output: []u8, planes: []const u8) error{ DecodedSizeMismatch, OverlappingBuffers }!void {
     if (planes.len != output.len or output.len % width != 0) return error.DecodedSizeMismatch;
     if (overlaps(output, planes)) return error.OverlappingBuffers;
-    // Sixteen values a step: byte planes are interleaved into pairs, pairs into quads, and quads
-    // into eights.
     const count = output.len / width;
     var value: usize = 0;
     while (value + 16 <= count) : (value += 16) {
         var rows: [width]@Vector(16, u8) = undefined;
         inline for (0..width) |plane| rows[plane] = planes[plane * count + value ..][0..16].*;
         const out = output[value * width ..][0 .. width * 16];
-        // Pairs: bytes of planes 2k and 2k+1 of eight values each.
         var pairs: [width]@Vector(8, u16) = undefined;
         inline for (0..width / 2) |k| {
             pairs[2 * k] = as(u16, zip(u8, rows[2 * k], rows[2 * k + 1], false));
             pairs[2 * k + 1] = as(u16, zip(u8, rows[2 * k], rows[2 * k + 1], true));
         }
-        // Quads: planes 4k to 4k+3 of four values each, in value order.
         var quads: [width]@Vector(4, u32) = undefined;
         inline for (0..width / 4) |k| {
             inline for (0..2) |half| {
@@ -475,7 +401,6 @@ pub fn unshuffle(comptime width: usize, output: []u8, planes: []const u8) error{
         if (width == 4) {
             inline for (0..4) |group| out[group * 16 ..][0..16].* = @bitCast(quads[group]);
         } else {
-            // Eights: planes 0 to 3 beside planes 4 to 7, two values a vector.
             inline for (0..4) |group| {
                 out[group * 32 ..][0..16].* = @bitCast(zip(u32, quads[group], quads[4 + group], false));
                 out[group * 32 + 16 ..][0..16].* = @bitCast(zip(u32, quads[group], quads[4 + group], true));

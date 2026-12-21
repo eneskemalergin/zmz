@@ -13,8 +13,6 @@ const Entry = mzml.cv.Entry;
 const Values = mzml.arrays.Values;
 const io = std.testing.io;
 
-// A header that already carries pair terms of another pair, a term of its own in `fileContent`,
-// and the type, compression, and role of each array in a group, as the example pairs have them.
 const HEADER =
     "<mzML xmlns='http://psi.hupo.org/ms/mzml' version='1.1' id='image'>" ++
     "<cvList count='1'><cv id='MS' fullName='PSI-MS' URI='urn:test' version='4.1.0'/></cvList>" ++
@@ -40,7 +38,6 @@ const MZ = [_]f64{ 100.5, 200.25, 300.125 };
 const FIRST = [_]f32{ 1, 2.5, 3 };
 const SECOND = [_]f32{ 40, 50, 60 };
 
-// The values of a spectrum's two arrays.
 const FIRST_VALUES = [_]Values{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } };
 const SECOND_VALUES = [_]Values{ .{ .float64 = &MZ }, .{ .float32 = &SECOND } };
 
@@ -48,12 +45,10 @@ fn refTo(comptime id: []const u8) Entry {
     return .{ .group_ref = .{ .ref = id } };
 }
 
-// The node fixtures below are built at compile time, so the slices they point at are constants.
 fn array(comptime params: []const Entry) Node {
     return .{ .kind = .binary_data_array, .params = params, .children = &.{.{ .kind = .binary, .text = "" }} };
 }
 
-// A spectrum with an m/z array and an intensity array described through the header's groups.
 fn spectrum(comptime id: []const u8) Node {
     return comptime .{
         .kind = .spectrum,
@@ -65,7 +60,6 @@ fn spectrum(comptime id: []const u8) Node {
     };
 }
 
-// A spectrum with one array of the given parameters.
 fn lone(comptime id: []const u8, comptime params: []const Entry) Node {
     return comptime .{
         .kind = .spectrum,
@@ -74,7 +68,6 @@ fn lone(comptime id: []const u8, comptime params: []const Entry) Node {
     };
 }
 
-// The two outputs of a writer: the document in a file, and the binary file in memory.
 const Out = struct {
     dir: std.testing.TmpDir,
     file: std.Io.File,
@@ -102,7 +95,6 @@ const Out = struct {
         self.dir.cleanup();
     }
 
-    // The document as written so far; the caller frees it.
     fn document(self: *Out) ![]u8 {
         try self.sink.interface.flush();
         return self.dir.dir.readFileAlloc(io, "out.imzML", std.testing.allocator, .limited(1 << 20));
@@ -129,12 +121,10 @@ test "[integration] - [imzML writing]: writes a pair that reads back, with the p
     defer std.testing.allocator.free(document);
     const ibd = out.binary.written();
 
-    // The binary file: the UUID, then each array where the last one ended.
     try std.testing.expectEqual(@as(usize, 16 + 2 * 24 + 2 * 12), ibd.len);
     try std.testing.expectEqualSlices(u8, &writer.uuid().bytes, ibd[0..16]);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&MZ), ibd[16..40]);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&SECOND), ibd[76..88]);
-    // A drawn UUID is version 4 of the RFC's variant.
     try std.testing.expectEqual(@as(u8, 0x40), ibd[6] & 0xf0);
     try std.testing.expectEqual(@as(u8, 0x80), ibd[8] & 0xc0);
 
@@ -142,7 +132,6 @@ test "[integration] - [imzML writing]: writes a pair that reads back, with the p
     var reader = try imzml.Reader.init(std.testing.allocator, &input, .{ .bytes = ibd }, .{});
     defer reader.deinit();
     const read = try reader.readHeader();
-    // The pair's own terms, once each, where the header had another pair's.
     try std.testing.expect((try imzml.uuid(read)).?.eql(writer.uuid()));
     try std.testing.expectEqual(imzml.Mode.processed, (try imzml.mode(read)).?);
     const sums = try imzml.checksums(read);
@@ -151,15 +140,12 @@ test "[integration] - [imzML writing]: writes a pair that reads back, with the p
     try std.testing.expectEqual(@as(usize, 40), sums.sha1.?.len);
     try std.testing.expectEqual(@as(usize, 1), count(document, "IMS:1000080"));
     try std.testing.expectEqual(@as(usize, 1), count(document, &writer.uuid().text()));
-    // What the header said beside them is kept, and the vocabulary is declared.
     try std.testing.expectEqual(@as(usize, 1), count(document, "<userParam name=\"kept\" value=\"as written\"/>"));
     try std.testing.expectEqual(@as(usize, 1), count(document, "<cvList count=\"2\">"));
     try std.testing.expectEqual(@as(usize, 1), count(document, "<cv id=\"IMS\" fullName=\"Mass Spectrometry Imaging Ontology\""));
-    // The mzML lengths say zero and no array has text.
     try std.testing.expectEqual(@as(usize, 2), count(document, "defaultArrayLength=\"0\""));
     try std.testing.expectEqual(@as(usize, 4), count(document, "<binaryDataArray encodedLength=\"0\">"));
     try std.testing.expectEqual(@as(usize, 4), count(document, "<binary></binary>") + count(document, "<binary/>"));
-    // The groups already say what the arrays hold, so nothing is said twice.
     try std.testing.expectEqual(@as(usize, 1), count(document, "MS:1000523"));
     try std.testing.expectEqual(@as(usize, 2), count(document, "IMS:1000101"));
 
@@ -195,12 +181,10 @@ test "[integration] - [imzML writing]: writes a continuous pair's m/z array once
     defer writer.deinit();
     try std.testing.expect(writer.uuid().eql(id));
     try writer.writeHeader(header.*);
-    // The count is not known yet; finish fills it in.
     try writer.beginSpectra(null, "dp");
     try writer.writeSpectrum(spectrum("a"), header.groups, .{ .x = 1, .y = 1 }, &FIRST_VALUES);
     try std.testing.expectEqual(@as(usize, 16 + 24 + 12), out.binary.written().len);
 
-    // Other m/z values, or the same in another type, break the mode's promise: nothing is written.
     const other = [_]f64{ 100.5, 200.25, 300.5 };
     const narrow = [_]f32{ 100.5, 200.25, 300.125 };
     const before = try out.document();
@@ -222,7 +206,6 @@ test "[integration] - [imzML writing]: writes a continuous pair's m/z array once
     defer std.testing.allocator.free(after);
     try std.testing.expectEqualStrings(before, after);
 
-    // The writer goes on, and the refusal is forgotten.
     try writer.writeSpectrum(spectrum("b"), header.groups, .{ .x = 2, .y = 1 }, &SECOND_VALUES);
     try std.testing.expectEqual(null, writer.diagnostic());
     try writer.finish();
@@ -261,7 +244,6 @@ test "[edge] - [imzML writing]: writes each type, empty arrays, and positions on
     const f32s = [_]f32{ 0.25, -8 };
     const i32s = [_]i32{ std.math.minInt(i32), 7 };
     const i64s = [_]i64{ std.math.maxInt(i64), -9 };
-    // Four arrays that say nothing of their type or compression: the writer says it for them.
     const bare: Node = .{ .kind = .spectrum, .attributes = &.{.{ .name = "id", .value = "types" }}, .children = &.{.{
         .kind = .binary_data_array_list,
         .children = comptime &.{ array(&.{}), array(&.{}), array(&.{}), array(&.{}), array(&.{}) },
@@ -273,14 +255,12 @@ test "[edge] - [imzML writing]: writes each type, empty arrays, and positions on
         .{ .int64 = &i64s },
         .{ .float32 = &.{} },
     });
-    // No arrays at all.
     try writer.writeSpectrum(
         .{ .kind = .spectrum, .attributes = &.{.{ .name = "id", .value = "none" }} },
         header.groups,
         .{ .x = 0, .y = 9 },
         &.{},
     );
-    // A scan that has a position, one of its terms through a group the writer cannot change.
     const placed: Node = .{ .kind = .spectrum, .attributes = &.{.{ .name = "id", .value = "moved" }}, .children = &.{
         .{ .kind = .scan_list, .attributes = &.{.{ .name = "count", .value = "1" }}, .children = &.{.{ .kind = .scan, .params = &.{
             .{ .cv = .{ .accession = imzml.Terms.POSITION_X, .value = "70" } },
@@ -308,19 +288,15 @@ test "[edge] - [imzML writing]: writes each type, empty arrays, and positions on
     try std.testing.expectEqualSlices(i32, &i32s, decoded.get(2).?.values.int32);
     try std.testing.expectEqualSlices(i64, &i64s, decoded.get(3).?.values.int64);
     try std.testing.expectEqual(@as(usize, 0), decoded.get(4).?.values.float32.len);
-    // The empty array lies where the file ended, and takes nothing.
     const empty = (try imzml.External.read(types.binaryArrays()[4], read.groups)).?;
     try std.testing.expectEqual(@as(u64, out.binary.written().len), empty.offset);
 
-    // A spectrum without a scan gets one for its position, written as passed.
     const none = (try reader.next(&decoded)).?;
     try std.testing.expectEqual(imzml.Position{ .x = 0, .y = 9 }, (try imzml.position(none, read.groups)).?);
     try std.testing.expectEqual(@as(usize, 1), none.scans().len);
-    // A new position replaces all three terms and leaves the scan's other parameters.
     const moved = (try reader.next(&decoded)).?;
     try std.testing.expectEqual(imzml.Position{ .x = 5, .y = 6 }, (try imzml.position(moved, read.groups)).?);
     try std.testing.expectEqualStrings("kept", moved.scans()[0].params[0].user.value.?);
-    // No position passed: the scan is the caller's.
     const kept = (try reader.next(&decoded)).?;
     try std.testing.expectEqual(imzml.Position{ .x = 70, .y = 80, .z = 90 }, (try imzml.position(kept, read.groups)).?);
     try std.testing.expectEqual(null, try reader.next(&decoded));
@@ -338,13 +314,11 @@ test "[failure] - [imzML writing]: refuses what would not read back, writes noth
     defer writer.deinit();
     const values = FIRST_VALUES;
 
-    // Calls out of order.
     try std.testing.expectError(error.InvalidState, writer.beginSpectra(1, "dp"));
     try std.testing.expectError(error.InvalidState, writer.writeSpectrum(spectrum("s"), header.groups, null, &values));
     try std.testing.expectError(error.InvalidState, writer.finish());
     try std.testing.expectEqual(error.InvalidState, writer.diagnostic().?.code);
 
-    // A header that mzML would not accept either, and one whose pair term sits in a group.
     var bare = header.*;
     bare.document.children = &.{};
     try std.testing.expectError(error.InvalidStructure, writer.writeHeader(bare));
@@ -367,15 +341,12 @@ test "[failure] - [imzML writing]: refuses what would not read back, writes noth
         .{ .node = .{ .kind = .chromatogram }, .values = &.{}, .expected = error.InvalidStructure },
         .{ .node = spectrum("s"), .values = values[0..1], .expected = error.CountMismatch },
         .{ .node = .{ .kind = .spectrum }, .values = &values, .expected = error.CountMismatch },
-        // The group says 64-bit floats and 32-bit floats, in that order.
         .{ .node = spectrum("s"), .values = &.{ values[1], values[1] }, .expected = error.TypeMismatch, .array = 0 },
         .{ .node = spectrum("s"), .values = &.{ values[0], .{ .int32 = &.{ 1, 2, 3 } } }, .expected = error.TypeMismatch, .array = 1 },
-        // The narrow types are read and not written.
         .{ .node = lone("s", &.{.{ .cv = .{ .accession = imzml.Terms.INT16 } }}), .values = &.{.{ .int32 = &.{1} }}, .expected = error.TypeMismatch, .array = 0 },
         .{ .node = lone("s", &.{.{ .cv = .{ .accession = .{ .raw = "MS:1000574" } } }}), .values = values[0..1], .expected = error.UnsupportedEncoding, .array = 0 },
         .{ .node = lone("s", &.{ .{ .cv = .{ .accession = .{ .raw = "MS:1000521" } } }, .{ .cv = .{ .accession = .{ .raw = "MS:1000523" } } } }), .values = values[0..1], .expected = error.ConflictingPrimitive, .array = 0 },
         .{ .node = lone("s", &.{refTo("absent")}), .values = values[0..1], .expected = error.MissingGroup, .array = 0 },
-        // A position term the writer would have to change inside a group.
         .{
             .node = .{ .kind = .spectrum, .children = &.{.{ .kind = .scan_list, .children = &.{.{ .kind = .scan, .params = &.{refTo("plane")} }} }} },
             .position = .{ .x = 1, .y = 1 },
@@ -396,7 +367,6 @@ test "[failure] - [imzML writing]: refuses what would not read back, writes noth
         defer std.testing.allocator.free(after);
         try std.testing.expectEqualStrings(before, after);
     }
-    // After every refusal the pair still comes out whole.
     try writer.writeSpectrum(spectrum("s"), header.groups, .{ .x = 1, .y = 1 }, &values);
     try writer.finish();
     try std.testing.expectError(error.InvalidState, writer.finish());
@@ -418,8 +388,6 @@ test "[edge] - [imzML writing]: says every array it stores is external data, wha
     try writer.beginSpectra(null, "dp");
     const float64: Entry = .{ .cv = .{ .cv_ref = "MS", .accession = .{ .raw = "MS:1000523" }, .name = "64-bit float" } };
     const none: Entry = .{ .cv = .{ .cv_ref = "MS", .accession = .{ .raw = "MS:1000576" }, .name = "no compression" } };
-    // The array's own term says the opposite of where the writer puts the values, or says nothing
-    // a reader can parse: both are replaced.
     inline for (.{ "false", "yes" }, .{ "a", "b" }) |value, id| {
         const node = comptime lone(id, &.{
             float64,
@@ -428,8 +396,6 @@ test "[edge] - [imzML writing]: says every array it stores is external data, wha
         });
         try writer.writeSpectrum(node, header.groups, null, &.{.{ .float64 = &MZ }});
     }
-    // A false through a group cannot be changed from here: the spectrum is refused, and nothing
-    // is written.
     const groups = [_]mzml.cv.Group{.{
         .id = "local",
         .entries = &.{.{ .cv = .{ .accession = imzml.Terms.EXTERNAL_DATA, .value = "false" } }},
@@ -445,13 +411,11 @@ test "[edge] - [imzML writing]: says every array it stores is external data, wha
 
     const document = try out.document();
     defer std.testing.allocator.free(document);
-    // Two in the header's groups, and one for each array written.
     try std.testing.expectEqual(@as(usize, 4), count(document, "accession=\"IMS:1000101\" name=\"external data\" value=\"true\""));
     try std.testing.expectEqual(@as(usize, 0), count(document, "value=\"false\""));
     try std.testing.expectEqual(@as(usize, 0), count(document, "value=\"yes\""));
 }
 
-// A spectrum with two arrays described by one group.
 fn twin(comptime id: []const u8, comptime group: []const u8) Node {
     return comptime .{
         .kind = .spectrum,
@@ -471,7 +435,6 @@ test "[failure] - [imzML writing]: refuses a second m/z or intensity array in a 
         try writer.beginSpectra(null, "dp");
         try writer.writeSpectrum(spectrum("first"), header.groups, null, &FIRST_VALUES);
         const written = out.binary.written().len;
-        // A pixel is read by one array of each role; the index refuses a spectrum with two.
         try std.testing.expectError(
             error.RepeatedArray,
             writer.writeSpectrum(twin("mz", "mz"), header.groups, null, &.{ .{ .float64 = &MZ }, .{ .float64 = &MZ } }),
@@ -482,7 +445,6 @@ test "[failure] - [imzML writing]: refuses a second m/z or intensity array in a 
             writer.writeSpectrum(twin("intensity", "intensity"), header.groups, null, &.{ .{ .float32 = &FIRST }, .{ .float32 = &SECOND } }),
         );
         try std.testing.expectEqual(written, out.binary.written().len);
-        // Arrays of other roles may repeat.
         const plain = comptime Node{
             .kind = .spectrum,
             .attributes = &.{.{ .name = "id", .value = "plain" }},
@@ -502,7 +464,6 @@ test "[failure] - [imzML writing]: stops for good when an output fails" {
     var out: Out = undefined;
     const header = try out.init();
     defer out.deinit();
-    // A binary file with room for the UUID and one m/z array, and no more.
     var small: [16 + 24]u8 = undefined;
     var binary = std.Io.Writer.fixed(&small);
     var writer = try imzml.Writer.init(std.testing.allocator, &out.sink, &binary, .{});
@@ -518,7 +479,6 @@ test "[failure] - [imzML writing]: stops for good when an output fails" {
     try std.testing.expectError(error.FailedState, writer.finish());
     try std.testing.expectEqual(error.WriteFailed, writer.diagnostic().?.code);
 
-    // A failure of the mzML writer stops this one too: a second spectrum list is not mzML.
     var second: Out = undefined;
     const again = try second.init();
     defer second.deinit();
@@ -527,11 +487,9 @@ test "[failure] - [imzML writing]: stops for good when an output fails" {
     try other.writeHeader(again.*);
     try other.beginSpectra(1, "dp");
     try other.writeSpectrum(spectrum("s"), again.groups, null, &FIRST_VALUES);
-    // One more than the count the list was opened with.
     try std.testing.expectError(error.CountMismatch, other.writeSpectrum(spectrum("t"), again.groups, null, &FIRST_VALUES));
     try std.testing.expectEqual(imzml.Diagnostic.File.document, other.diagnostic().?.file);
     try std.testing.expectEqual(mzml.Diagnostic.Operation.write_record, other.diagnostic().?.detail.document.operation);
-    // The refused spectrum's arrays did not reach the binary file.
     try std.testing.expectEqual(@as(usize, 16 + 24 + 12), second.binary.written().len);
     try std.testing.expectError(error.FailedState, other.finish());
 }
@@ -579,8 +537,6 @@ test "[failure] - [imzML writing]: a binary sink cannot call back into the write
         try writer.finish();
         sink.context = null;
         try sink.interface.flush();
-        // Each call from the sink is refused without a report, and the pair is the one written
-        // without them.
         if (calls_back) try hook.calls.expectAll();
         try std.testing.expectEqual(null, writer.diagnostic());
         document.* = try out.document();
@@ -598,7 +554,6 @@ test "[integration] - [imzML writing]: copies a pair spectrum by spectrum with e
     const big = [_]i64{ 1, -2 };
     var pair = try support.Pair.init(std.testing.allocator, .{ .mode = "IMS:1000031" });
     defer pair.deinit();
-    // Arrays out of file order, a gap, a third array, and a pixel without arrays.
     var late: support.Array = .of(f32, &SECOND, support.INTENSITY);
     late.encoded_length = 999;
     try pair.spectrum(.{ .x = 1, .y = 1 }, &.{ .of(f32, &FIRST, support.INTENSITY), .of(f64, &MZ, support.MZ), .of(i64, &big, null) });
@@ -623,7 +578,6 @@ test "[integration] - [imzML writing]: copies a pair spectrum by spectrum with e
     var values: [4]Values = undefined;
     while (try reader.next(&decoded)) |record| {
         for (0..decoded.len()) |position| values[position] = decoded.get(position).?.values;
-        // The scans are copied as they are.
         try writer.writeSpectrum(record.node, header.groups, null, values[0..decoded.len()]);
     }
     try writer.finish();
@@ -631,7 +585,6 @@ test "[integration] - [imzML writing]: copies a pair spectrum by spectrum with e
     const document = try out.document();
     defer std.testing.allocator.free(document);
     const ibd = out.binary.written();
-    // Packed: the UUID and the five arrays, without the gap.
     try std.testing.expectEqual(@as(usize, 16 + 12 + 24 + 16 + 16 + 12), ibd.len);
     var copied = std.Io.Reader.fixed(document);
     var again = try imzml.Reader.init(std.testing.allocator, &copied, .{ .bytes = ibd }, .{});
@@ -647,7 +600,6 @@ test "[integration] - [imzML writing]: copies a pair spectrum by spectrum with e
     try std.testing.expectEqual(imzml.Position{ .x = 2, .y = 1, .z = 4 }, (try imzml.position(second, read.groups)).?);
     try std.testing.expectEqualSlices(f64, &mz_b, decoded.get(0).?.values.float64);
     try std.testing.expectEqualSlices(f32, &SECOND, decoded.get(1).?.values.float32);
-    // Each array's terms are there once, and say where the copy put it.
     const place = (try imzml.External.read(second.binaryArrays()[1], read.groups)).?;
     try std.testing.expectEqual(@as(u64, 12), place.encoded_length.?);
     try std.testing.expectEqual(@as(u64, ibd.len - 12), place.offset);

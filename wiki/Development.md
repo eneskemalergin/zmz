@@ -56,6 +56,6 @@ flowchart TB
 
 ## Style
 
-Ordinary Zig: `zig fmt`, explicit allocators, error unions. Some habits recur in the code. Comments say why, in the terms of the format. Tests are named by type, target, and behavior, such as `[failure] - [MGF reading]: reports nested, stray, and unterminated markers with their line`. Whatever grows with the input has a limit.
+Ordinary Zig: `zig fmt`, explicit allocators, error unions. Some habits recur in the code. Each file explains itself once, in the overview at its top, and has no other comments than the dividers between its parts. Tests are named by type, target, and behavior, such as `[failure] - [MGF reading]: reports nested, stray, and unterminated markers with their line`. Whatever grows with the input has a limit.
 
 These are not a gate for contributions; follow what is convenient. CI checks the formatting and the tests.

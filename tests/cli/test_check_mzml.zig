@@ -5,7 +5,6 @@ const options = @import("check_test_options");
 const support = @import("support.zig");
 const run = support.run;
 
-// A document up to its run's opening tag.
 const HEAD =
     "<?xml version='1.0' encoding='UTF-8'?><mzML xmlns='http://psi.hupo.org/ms/mzml' version='1.1.0'>" ++
     "<cvList count='1'><cv id='MS' fullName='PSI-MS' URI='urn:test'/></cvList>" ++
@@ -15,8 +14,6 @@ const HEAD =
     "<dataProcessingList count='1'><dataProcessing id='dp'/></dataProcessingList>" ++
     "<run id='r' defaultInstrumentConfigurationRef='ic'>";
 
-// One MS2 spectrum whose peak intensity and lower isolation offset are malformed, beside a valid
-// m/z, charge, and target.
 const MALFORMED_FIELDS =
     HEAD ++ "<spectrumList count='1' defaultDataProcessingRef='dp'>" ++
     "<spectrum id='scan=1' index='0' defaultArrayLength='0'>" ++
@@ -66,7 +63,6 @@ test "[cli] - [check-mzml]: stops at a file it cannot read, names it, and reject
     try std.testing.expectEqualStrings("usage: zig build check-mzml -- FILE.mzML [FILE.mzML ...]\n", usage.stderr);
 }
 
-// Two spectra; the second declares both polarities.
 const CONFLICTING_POLARITY =
     HEAD ++ "<spectrumList count='2' defaultDataProcessingRef='dp'>" ++
     "<spectrum id='scan=1' index='0' defaultArrayLength='0'/>" ++
@@ -90,7 +86,6 @@ test "[cli] - [check-mzml]: names the record a metadata failure stops at" {
 const NO_METADATA = "metadata: scans=0 precursors=0 selected_ions=0 products=0 quantities=0 unresolved_units=0" ++
     " disallowed_units=0 invalid_fields=0\n";
 
-// Writes the writer fixture, indexed or plain, into dir as name, changed by edit when given.
 fn writeFixture(dir: std.Io.Dir, source: []const u8, name: []const u8, edit: ?[2][]const u8, keep: ?usize) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, source, std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
@@ -115,8 +110,6 @@ test "[cli] - [check-mzml]: decodes every array and checks an embedded index aga
     defer dir.cleanup();
     try writeFixture(dir.dir, "tests/mzml/data/writer_indexed.mzML", "indexed.mzML", null, null);
     try writeFixture(dir.dir, "tests/mzml/data/writer_plain.mzML", "plain.mzML", null, null);
-    // Eight spectra and eight chromatograms, each with two arrays of three values, in every
-    // encoding the writer has; lookups at the first, middle, and last record.
     for ([_][2][]const u8{ .{ "indexed.mzML", "matches" }, .{ "plain.mzML", "none" } }) |case| {
         const result = try runChecker(dir.dir, case[0]);
         defer std.testing.allocator.free(result.stdout);
@@ -132,8 +125,6 @@ test "[cli] - [check-mzml]: decodes every array and checks an embedded index aga
 test "[cli] - [check-mzml]: reports an embedded index the library refuses and checks the records anyway" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    // A file changed after it was indexed: the stored indexListOffset no longer points at the
-    // index, so readers refuse the stored index and rebuild it from the records.
     try writeFixture(dir.dir, "tests/mzml/data/writer_indexed.mzML", "stale.mzML", .{ "<indexListOffset>14077<", "<indexListOffset>14000<" }, null);
     const result = try runChecker(dir.dir, "stale.mzML");
     defer std.testing.allocator.free(result.stdout);
@@ -146,7 +137,6 @@ test "[cli] - [check-mzml]: reports an embedded index the library refuses and ch
 test "[cli] - [check-mzml]: stops at an embedded index that disagrees with the records, and at a cut file" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    // The same length, so every stored offset stays right and only the stored ID differs.
     try writeFixture(dir.dir, "tests/mzml/data/writer_indexed.mzML", "mismatch.mzML", .{ "idRef=\"scan=pic\"", "idRef=\"scan=pIc\"" }, null);
     const mismatch = try runChecker(dir.dir, "mismatch.mzML");
     defer std.testing.allocator.free(mismatch.stdout);
@@ -175,7 +165,6 @@ test "[cli] - [check-mzml]: reads a gzip file forward to its last checksum, with
     const damaged = try std.testing.allocator.dupe(u8, file);
     defer std.testing.allocator.free(damaged);
     damaged[damaged.len - 8] ^= 1;
-    // A byte of the text itself, changed in stored blocks: the document breaks before the checksum.
     var stored: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer stored.deinit();
     const length: u16 = @intCast(plain.len);
@@ -199,8 +188,6 @@ test "[cli] - [check-mzml]: reads a gzip file forward to its last checksum, with
         try std.testing.expectEqual(std.process.Child.Term{ .exited = @intFromBool(case[2].len != 0) }, result.term);
         try std.testing.expectEqualStrings(case[1], result.stdout);
         try std.testing.expectStringStartsWith(result.stderr, case[2]);
-        // When the document breaks before the checksum is reached, the damage is told after it, on
-        // a line of its own.
         const told = std.mem.indexOf(u8, result.stderr, "\nthe gzip file is damaged: ChecksumMismatch\n") != null;
         try std.testing.expectEqual(case[0].ptr == stored.written().ptr, told);
     }

@@ -14,7 +14,6 @@ const GROUPS = "</fileContent></fileDescription><referenceableParamGroupList cou
     "<referenceableParamGroup id='intensity'><cvParam cvRef='MS' accession='MS:1000515' name='intensity array'/>" ++
     "<cvParam cvRef='MS' accession='MS:1000521' name='32-bit float'/><cvParam cvRef='MS' accession='MS:1000576' name='no compression'/>" ++
     "<cvParam cvRef='IMS' accession='IMS:1000101' name='external data' value='true'/></referenceableParamGroup>" ++
-    // The same without the external data term.
     "<referenceableParamGroup id='bare'><cvParam cvRef='MS' accession='MS:1000515' name='intensity array'/>" ++
     "<cvParam cvRef='MS' accession='MS:1000521' name='32-bit float'/><cvParam cvRef='MS' accession='MS:1000576' name='no compression'/>" ++
     "</referenceableParamGroup></referenceableParamGroupList>" ++
@@ -28,7 +27,6 @@ fn scan(comptime x: u32, comptime y: u32) []const u8 {
         "<cvParam cvRef='IMS' accession='IMS:1000051' name='position y' value='{d}'/></scan></scanList>", .{ x, y });
 }
 
-// An array of three 32-bit floats in the binary file; `encoded` is its encoded length term.
 fn external(comptime group: []const u8, comptime offset: u64, comptime count: u64, comptime encoded: u64) []const u8 {
     return std.fmt.comptimePrint("<binaryDataArray encodedLength='0'><referenceableParamGroupRef ref='{s}'/>" ++
         "<cvParam cvRef='IMS' accession='IMS:1000102' name='external offset' value='{d}'/>" ++
@@ -36,7 +34,6 @@ fn external(comptime group: []const u8, comptime offset: u64, comptime count: u6
         "<cvParam cvRef='IMS' accession='IMS:1000104' name='external encoded length' value='{d}'/><binary/></binaryDataArray>", .{ group, offset, count, encoded });
 }
 
-// A continuous pair of two pixels: one m/z array at 16, and intensity arrays at 28 and 40.
 const GOOD_SPECTRA = "<spectrumList count='2' defaultDataProcessingRef='dp'>" ++
     "<spectrum id='Scan=1' index='0' defaultArrayLength='0'>" ++ scan(1, 1) ++ "<binaryDataArrayList count='2'>" ++
     external("mz", 16, 3, 12) ++ external("intensity", 28, 3, 12) ++ "</binaryDataArrayList></spectrum>" ++
@@ -44,10 +41,6 @@ const GOOD_SPECTRA = "<spectrumList count='2' defaultDataProcessingRef='dp'>" ++
     external("mz", 16, 3, 12) ++ external("intensity", 40, 3, 12) ++ "</binaryDataArrayList></spectrum>" ++
     "</spectrumList></run></mzML>";
 
-// Everything the checker counts without stopping, in a binary file of 60 bytes: a spectrum
-// outside the declared image with its m/z array kept in the document and an encoded length that
-// is not its bytes; one without a position whose array overlaps the first's; two at one pixel
-// that share an array; a chromatogram; eight unused bytes in the middle and eight at the end.
 const ODD_SPECTRA = "<spectrumList count='4' defaultDataProcessingRef='dp'>" ++
     "<spectrum id='A' index='0' defaultArrayLength='0'>" ++ scan(3, 1) ++ "<binaryDataArrayList count='2'>" ++
     "<binaryDataArray encodedLength='12' arrayLength='1'><cvParam cvRef='MS' accession='MS:1000514' name='m/z array'/>" ++
@@ -62,7 +55,6 @@ fn term(comptime accession: []const u8, comptime value: ?[]const u8) []const u8 
     return "<cvParam cvRef='IMS' accession='" ++ accession ++ "' name='term'" ++ (if (value) |text| " value='" ++ text ++ "'" else "") ++ "/>";
 }
 
-// The binary file: the UUID, then bytes that count up, so every array has values of its own.
 fn binary(comptime size: usize) [size]u8 {
     var bytes: [size]u8 = undefined;
     @memcpy(bytes[0..16], &UUID);
@@ -87,7 +79,6 @@ test "[cli] - [check-imzml]: reads a pair, compares lookups, and verifies each d
     const expected = "good.imzML: spectra=2 chromatograms=0 arrays=4 values=12 lookups=3 uuid=matches mode=continuous mz_places=1 sha1=matches\n" ++
         "oddities: no_position=0 outside_declared_counts=0 repeated_positions=0 inline_arrays=0 no_external_data=0" ++
         " encoded_length_differs=0 overlapping_arrays=0 unused_bytes=0\n";
-    // The binary file is the document's name with `.ibd`, or the argument after it.
     for ([_][]const []const u8{ &.{ executable, "good.imzML" }, &.{ executable, "good.imzML", "elsewhere.IBD" } }) |argv| {
         const result = try run(dir.dir, argv);
         defer std.testing.allocator.free(result.stdout);
@@ -96,7 +87,6 @@ test "[cli] - [check-imzml]: reads a pair, compares lookups, and verifies each d
         try std.testing.expectEqualStrings("", result.stderr);
         try std.testing.expectEqualStrings(expected, result.stdout);
     }
-    // Two pairs in one call.
     const both = try run(dir.dir, &.{ executable, "good.imzML", "good.imzML", "good.ibd" });
     defer std.testing.allocator.free(both.stdout);
     defer std.testing.allocator.free(both.stderr);
@@ -131,7 +121,6 @@ test "[cli] - [check-imzml]: reads a pair that fails its own checks to the end, 
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "first.ibd", .data = &ibd });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "second.ibd", .data = &ibd });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "third.ibd", .data = &ibd });
-    // A checksum that is not the file's, another data set's UUID, and a checksum that is no digest.
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "first.imzML", .data = comptime HEAD ++ term("IMS:1000080", "5233f9e609b94a00ab01af5df4be3815") ++ term("IMS:1000090", "0" ** 32) ++ GROUPS ++ GOOD_SPECTRA });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "second.imzML", .data = comptime HEAD ++ term("IMS:1000080", "00000000-0000-4000-8000-000000000001") ++ GROUPS ++ GOOD_SPECTRA });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "third.imzML", .data = comptime HEAD ++ term("IMS:1000080", "5233f9e609b94a00ab01af5df4be3815") ++ term("IMS:1000092", "not a digest") ++ GROUPS ++ GOOD_SPECTRA });
@@ -149,7 +138,6 @@ test "[cli] - [check-imzml]: reads a pair that fails its own checks to the end, 
         defer std.testing.allocator.free(result.stdout);
         defer std.testing.allocator.free(result.stderr);
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
-        // Every array is still read and counted; the status says the pair does not hold together.
         const first_line = try std.fmt.allocPrint(std.testing.allocator, "{s}: spectra=2 chromatograms=0 arrays=4 values=12 lookups=3 {s}\n", .{ document, case.fields });
         defer std.testing.allocator.free(first_line);
         try std.testing.expect(std.mem.startsWith(u8, result.stdout, first_line));
@@ -157,7 +145,6 @@ test "[cli] - [check-imzml]: reads a pair that fails its own checks to the end, 
         defer std.testing.allocator.free(message);
         try std.testing.expectEqualStrings(message, result.stderr);
     }
-    // The pair after a failing one is still checked.
     const both = try run(dir.dir, &.{ executable, "second.imzML", "first.imzML" });
     defer std.testing.allocator.free(both.stdout);
     defer std.testing.allocator.free(both.stderr);
@@ -171,7 +158,6 @@ test "[cli] - [check-imzml]: reads a pair that fails its own checks to the end, 
 test "[cli] - [check-imzml]: stops at a pair the library refuses, with the report, and rejects a call without a document" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    // The first array claims a hundred values of a file that holds nine.
     try dir.dir.writeFile(std.testing.io, .{
         .sub_path = "short.imzML",
         .data = comptime HEAD ++ GROUPS ++ "<spectrumList count='1' defaultDataProcessingRef='dp'><spectrum id='Scan=1' index='0' defaultArrayLength='0'>" ++
@@ -191,7 +177,6 @@ test "[cli] - [check-imzml]: stops at a pair the library refuses, with the repor
         "[ZMZ0026] read_array: source ended before the requested bytes (TruncatedSource); file=binary; spectrum_ordinal=0; array_position=0;" ++
         " offset=16; needed=400; file_size=52\n", refused.stderr);
 
-    // A document whose binary file is not there, and a call that names only a binary file.
     const alone = try run(dir.dir, &.{ executable, "alone.imzML" });
     defer std.testing.allocator.free(alone.stdout);
     defer std.testing.allocator.free(alone.stderr);

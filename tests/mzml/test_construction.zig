@@ -346,7 +346,6 @@ fn replaceArrayAllocated(allocator: std.mem.Allocator) !void {
             try std.testing.expect(source.attribute("dataProcessingRef").?.ptr != result.array.node.attribute("dataProcessingRef").?.ptr);
             try std.testing.expectEqualStrings("keep", result.array.node.attribute("extra").?);
             try std.testing.expectEqual(length, try mzml.cv.parseInteger(usize, result.array.node.attribute("arrayLength")));
-            // The source's encodedLength is kept; the writer replaces it.
             try std.testing.expectEqualStrings("12", result.array.node.attribute("encodedLength").?);
             try std.testing.expectEqualDeep(
                 mzml.model.Encoding{ .primitive = .float32, .pipeline = pipeline },
@@ -541,7 +540,6 @@ test "[integration] - [prepared construction]: keeps builder and writer failure 
     const b = try builder.prepareArray(f64, &.{2}, intensity_options, &encoder);
     try std.testing.expectError(error.InvalidState, other.record(.spectrum, "scan=1", 0, 1, &.{}, &.{}, &.{ a.array, b.array }));
     try std.testing.expectError(error.InvalidOptions, builder.record(.spectrum, "scan=1", 0, 2, &.{}, &.{}, &.{ a.array, b.array }));
-    // Every argument the builder cannot use is the same caller mistake.
     try std.testing.expectError(error.InvalidOptions, builder.record(.scan, "bad", 0, 0, &.{}, &.{}, &.{}));
     try std.testing.expectError(error.InvalidOptions, builder.record(.spectrum, "", 0, 0, &.{}, &.{}, &.{}));
     try std.testing.expectError(
@@ -554,7 +552,6 @@ test "[integration] - [prepared construction]: keeps builder and writer failure 
     try std.testing.expectError(error.InvalidOptions, builder.prepareArray(f64, &.{1}, unnamed, &encoder));
     const single = try builder.record(.spectrum, "scan=1", 0, 1, &.{}, &.{}, &.{a.array});
     try std.testing.expectEqual(@as(usize, 1), single.binaryArrays().len);
-    // A reset frees what the arrays point into.
     var stale = mzml.Builder.init(std.testing.allocator, .{});
     defer stale.deinit();
     const old = try stale.prepareArray(f64, &.{1}, options, &encoder);
@@ -566,13 +563,11 @@ test "[integration] - [prepared construction]: keeps builder and writer failure 
     try std.testing.expectEqualDeep(bad.role.unit, partial.array.node.params[0].cv.unit);
     bad = options;
     bad.encoding.pipeline = .zlib;
-    // The encoder supplies its own compressor for zlib pipelines when the record is written.
     try std.testing.expect((try builder.prepareArray(f64, &.{1}, bad, &encoder)).payload == .source);
     bad.encoding.pipeline = .linear;
     try std.testing.expectError(error.MissingFixedPoint, builder.prepareArray(f64, &.{1}, bad, &encoder));
     try std.testing.expectError(error.MissingFixedPoint, builder.prepareArray(f32, &.{1}, bad, &encoder));
     try std.testing.expectError(error.TypeMismatch, builder.prepareArray(i32, &.{1}, bad, &encoder));
-    // A bad fixed point fails here, not midway through a written record.
     for ([_]mzml.arrays.Pipeline{ .linear, .slof_zlib }) |pipeline| {
         bad.encoding.pipeline = pipeline;
         for ([_]f64{ 0, -1, std.math.nan(f64), std.math.inf(f64) }) |fixed_point| {
@@ -625,7 +620,6 @@ test "[integration] - [mzML construction]: writes and decodes every declared pip
             if (encoding.pipeline == .pic or encoding.pipeline == .pic_zlib) {
                 const decoded = try mzml.base64.decode(&wire_buffer, array.node.child(.binary).?.text.?);
                 const wire = if (encoding.pipeline == .pic_zlib) try mzml.zlib.decompress(&transformed, decoded) else decoded;
-                // Each PIC integer has seven leading zero nibbles, followed by 1, 2, or 3.
                 try std.testing.expectEqualSlices(u8, &.{ 0x71, 0x72, 0x73 }, wire);
             }
         }
@@ -688,7 +682,6 @@ test "[integration] - [mzML construction]: cleans failed allocations and keeps s
     bad = options;
     bad.encoding.pipeline = .pic;
     try std.testing.expectError(error.TypeMismatch, builder.prepareArray(i64, &.{1}, bad, &encoder));
-    // f32 Numpress input keeps its declared 32-bit float term; reading decodes it to f64.
     const narrow = (try builder.prepareArray(f32, &.{1}, bad, &encoder)).array;
     try std.testing.expectEqualStrings("MS:1000521", narrow.node.params[1].cv.accession.?.raw);
 }
@@ -806,7 +799,6 @@ test "[integration] - [mzML header IDs]: preserves document labels, run labels, 
     var header = (try reader.readHeader()).*;
     var builder = mzml.Builder.init(std.testing.allocator, .{});
     defer builder.deinit();
-    // A reference to the document's ID, to no ID, and to an ID of another kind stays as written.
     for ([_][]const u8{ "example", "missing", "sw" }) |reference| {
         header.run.attributes = &.{
             .{ .name = "id", .value = "r" },
@@ -842,7 +834,6 @@ test "[failure] - [mzML builder]: resolves an annotated group reference as param
     const float32: mzml.cv.Entry = .{ .cv = .{ .accession = .{ .raw = "MS:1000521" } } };
     const float64: mzml.cv.Entry = .{ .cv = .{ .accession = .{ .raw = "MS:1000523" } } };
     const none: mzml.cv.Entry = .{ .cv = .{ .accession = .{ .raw = "MS:1000576" } } };
-    // The reader accepts a repeated group ID, which the schema forbids.
     const groups = [_]mzml.cv.Group{
         .{ .id = "g", .entries = &.{ float32, none } },
         .{ .id = "g", .entries = &.{ float64, none } },
@@ -864,14 +855,11 @@ test "[failure] - [mzML builder]: resolves an annotated group reference as param
         }
     }.array;
 
-    // A reference that names its group's position means that group, the second "g" here, whose
-    // 64-bit type needs no rewrite; the first "g" would.
     const second = referring(.{ .ref = "g", .xml = &annotation, .position = 1 });
     const hinted = try builder.prepareArrayFrom(f64, &values, second, &groups, .{}, &encoder);
     try std.testing.expectEqualStrings("g", hinted.array.node.params[0].group_ref.ref.?);
     for ([_]struct { anyerror, mzml.cv.GroupRef }{
         .{ error.GroupRewriteRequired, .{ .ref = "g", .xml = &annotation, .position = 0 } },
-        // A position whose ID does not match is no hint, and the repeated ID is then ambiguous.
         .{ error.DuplicateGroup, .{ .ref = "g", .xml = &annotation, .position = 2 } },
         .{ error.DuplicateGroup, .{ .ref = "g", .xml = &annotation } },
         .{ error.MissingGroup, .{ .ref = "absent", .xml = &annotation } },

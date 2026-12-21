@@ -116,7 +116,9 @@ pub const Compressor = union(enum) {
 - **`decode`** starts from Base64 text, **`decodeWire`** from the bytes after it. `output` has exactly as many places as the array has values (`BinaryArray.decode` also takes a longer one), and `T` is the declared type, or `f64` for MS-Numpress.
 - **`Scratch.wire`** holds the bytes after Base64, needed by every pipeline but `.none`. **`Scratch.transformed`** holds the unpacked bytes of a compressed MS-Numpress or shuffled array. Pass empty slices for what a pipeline does not need.
 - **`encode`** returns Base64 text, and **`encodeWire`** the bytes before it. `compressor` must fit the pipeline.
+- **`decodeWireWith`** takes its Zstandard tables from a decoder that you keep, where `decodeWire` puts 26 KiB on the stack. With the pipeline `.none`, `decodeWire` may read its `source` from the start of `output`, to convert in place.
 - **`wireBound`** is the most that `count` values can take before compression, and **`compressBound`** the most that a compressed stream of so many bytes can.
+- **`unshuffle`** puts the bytes of [shuffled values](Binary-arrays) back together: byte `i` of value `j` is `planes[i * count + j]`.
 
 `Source` holds values and how to encode them, for a writer that encodes while it writes:
 
@@ -139,7 +141,7 @@ pub const Source = struct {
 };
 ```
 
-`wireSize` is null when only encoding would tell. The values stay unchanged until they are written.
+`check` gives the errors that encoding would, before anything is written, except for values that MS-Numpress cannot take. `wireSize` is null when only encoding would tell. The values stay unchanged until they are written.
 
 ## Encoding
 
@@ -247,8 +249,8 @@ pub const Decoder = struct {
 ```
 
 - `input` is a slice of `f32` or `f64`, finite and not negative (`InvalidValue`). Decoding always gives `f64`.
-- **`linearFixedPointForAbsoluteError`** picks the fixed point from the largest error you accept, and is the one to use for m/z. The two `optimal...` calls give the largest that fits. PIC has none: these functions ignore the number you pass for it.
-- **`decodeExact`** needs `output` to have exactly as many places as there are values. **`Decoder`** takes a payload in pieces of any size and gives the same values and errors however it is cut; `init` allows for fewer values than places.
+- **`linearFixedPointForAbsoluteError`** picks the fixed point from the largest error you accept, and is the one to use for m/z. The two `optimal...` calls give the largest that fits. PIC has none: these functions ignore the number you pass for it. Values that are all zero get 2,147,483,647 from `optimalLinearFixedPoint`.
+- **`decodeExact`** needs `output` to have exactly as many places as there are values. **`Decoder`** takes a payload in pieces of any size and gives the same values and errors however it is cut; `init` allows for fewer values than places. What depends on the whole payload, such as a cut one, shows in `finish`.
 - One transform at a time: `encodeLinear`, `encodePic`, and `encodeSlof` into a slice, `encodeLinearTo`, `encodePicTo`, and `encodeSlofTo` into a writer, `decodeLinear`, `decodePic`, `decodeSlof`, and their `...Exact` forms, `linearEncodedBound`, `picEncodedBound`, and `slofEncodedSize`.
 
 ## zlib
