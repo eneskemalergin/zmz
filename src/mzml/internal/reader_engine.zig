@@ -313,89 +313,15 @@ fn integerAttribute(self: *Engine, node: model.Node, attribute: Diagnostic.Attri
 
 fn readHeaderInner(self: *Engine) Error!void {
     try self.cursor.advance(false);
-    var indexed = false;
-    if (try self.kind() == .indexed_mzml) {
-        indexed = true;
-        self.scopes[self.scope_count] = try self.captureScope();
-        self.scope_count += 1;
+    const indexed = try self.kind() == .indexed_mzml;
+    if (indexed) {
+        try self.enterScope();
         try self.cursor.advance(false);
     }
     if (try self.kind() != .mzml) return error.InvalidStructure;
-    self.scopes[self.scope_count] = try self.captureScope();
-    self.scope_count += 1;
-    var document: model.Node = .{ .kind = .mzml };
-    try self.startNodeFor(&document, &self.header_store, true);
-    try self.cursor.advance(false);
-    const sections = schema.children(.mzml);
-    var seen = std.EnumSet(model.Kind).initEmpty();
-    var metadata: std.ArrayList(model.Node) = .empty;
-    defer metadata.deinit(self.allocator);
-    try metadata.ensureTotalCapacity(self.allocator, sections.len - 1);
-    var document_params: usize = 0;
-    var content: std.ArrayList(model.Content.Item) = .empty;
-    defer content.deinit(self.allocator);
-    while (true) {
-        const before = document_params;
-        const current = self.cursor.current orelse return error.UnexpectedEnd;
-        if (current.data != .start_element) return error.InvalidStructure;
-        if (self.paramKind(&current.data.start_element) != null and
-            metadata.items.len != 0 and content.items.len == 0)
-            try self.startContent(&content, document_params, metadata.items.len);
-        try self.parseParams(&self.header_store, true, &document_params);
-        if (content.items.len != 0 and document_params != before)
-            try content.append(self.allocator, .{ .params = document_params - before });
-        const kind_value = self.firstChildKind(.mzml, seen) orelse {
-            if (content.items.len == 0) try self.startContent(&content, document_params, metadata.items.len);
-            const fragment = try self.readXml(&self.header_store, true);
-            try content.append(self.allocator, .{ .xml = fragment });
-            try self.cursor.advance(false);
-            continue;
-        };
-        if (kind_value == .run) break;
-        seen.insert(kind_value);
-        try self.parseNodeFor(try metadata.addOne(self.allocator), &self.header_store, kind_value, 1, true, self.options.payload, .tree);
-        if (content.items.len != 0) try content.append(self.allocator, .{ .children = 1 });
-    }
-    document.params = try self.header_store.copy(cv.Entry, self.param_scratch.items);
-    self.param_scratch.clearRetainingCapacity();
-    document.children = try self.header_store.copy(model.Node, metadata.items);
-    document.content = try saveContent(&self.header_store, content.items);
-    content.clearRetainingCapacity();
-    metadata.clearRetainingCapacity();
-    var run: model.Node = .{ .kind = .run };
-    try self.startNodeFor(&run, &self.header_store, true);
-    self.scopes[self.scope_count] = try self.captureScope();
-    self.scope_count += 1;
-    try self.cursor.advance(false);
-    var param_count: usize = 0;
-    while (true) {
-        const before = param_count;
-        const current = self.cursor.current orelse return error.UnexpectedEnd;
-        if (current.data == .start_element and self.paramKind(&current.data.start_element) != null and
-            metadata.items.len != 0 and content.items.len == 0)
-            try self.startContent(&content, param_count, metadata.items.len);
-        try self.parseParams(&self.header_store, true, &param_count);
-        if (content.items.len != 0 and param_count != before)
-            try content.append(self.allocator, .{ .params = param_count - before });
-        const event = self.cursor.current orelse return error.UnexpectedEnd;
-        if (event.data == .end_element) break;
-        const kind_value = self.childKind(.run);
-        if (kind_value != null and kind_value != .source_file_ref_list) break;
-        if (kind_value == .source_file_ref_list and metadata.items.len == 0) {
-            try self.parseNodeFor(try metadata.addOne(self.allocator), &self.header_store, .source_file_ref_list, 1, true, self.options.payload, .tree);
-            if (content.items.len != 0) try content.append(self.allocator, .{ .children = 1 });
-        } else {
-            if (content.items.len == 0) try self.startContent(&content, param_count, metadata.items.len);
-            try content.append(self.allocator, .{ .xml = try self.readXml(&self.header_store, true) });
-            try self.cursor.advance(false);
-        }
-    }
-    run.params = try self.header_store.copy(cv.Entry, self.param_scratch.items);
-    self.param_scratch.clearRetainingCapacity();
-    run.children = try self.header_store.copy(model.Node, metadata.items);
-    run.content = try saveContent(&self.header_store, content.items);
-    const group_list = document.child(.referenceable_param_group_list);
-    const group_nodes = if (group_list) |list| list.children else &.{};
+    const document = try self.readDocument();
+    const run = try self.readRun();
+    const group_nodes = if (document.child(.referenceable_param_group_list)) |list| list.children else &.{};
     const groups = try self.header_store.alloc(cv.Group, group_nodes.len);
     for (group_nodes, groups) |node, *group| {
         if (node.params.len > self.options.limits.group_params)
@@ -406,6 +332,103 @@ fn readHeaderInner(self: *Engine) Error!void {
     self.header_ready = true;
     self.reference_groups = groups;
     try self.openList();
+}
+
+fn enterScope(self: *Engine) Error!void {
+    self.scopes[self.scope_count] = try self.captureScope();
+    self.scope_count += 1;
+}
+
+// Reads the document's element up to the start of its run.
+fn readDocument(self: *Engine) Error!model.Node {
+    try self.enterScope();
+    var node: model.Node = .{ .kind = .mzml };
+    try self.startNodeFor(&node, &self.header_store, true);
+    try self.cursor.advance(false);
+    var parts: HeaderParts = .{};
+    defer parts.deinit(self.allocator);
+    try parts.children.ensureTotalCapacity(self.allocator, schema.children(.mzml).len - 1);
+    var seen = std.EnumSet(model.Kind).initEmpty();
+    while (true) {
+        const event = self.cursor.current orelse return error.UnexpectedEnd;
+        if (event.data != .start_element) return error.InvalidStructure;
+        try self.readHeaderParams(&parts);
+        const kind_value = self.firstChildKind(.mzml, seen) orelse {
+            try self.readHeaderXml(&parts);
+            continue;
+        };
+        if (kind_value == .run) break;
+        seen.insert(kind_value);
+        try self.readHeaderChild(&parts, kind_value);
+    }
+    try self.fillHeaderNode(&node, &parts);
+    return node;
+}
+
+// Reads the run up to its first list, or to its end.
+fn readRun(self: *Engine) Error!model.Node {
+    var node: model.Node = .{ .kind = .run };
+    try self.startNodeFor(&node, &self.header_store, true);
+    try self.enterScope();
+    try self.cursor.advance(false);
+    var parts: HeaderParts = .{};
+    defer parts.deinit(self.allocator);
+    while (true) {
+        try self.readHeaderParams(&parts);
+        const event = self.cursor.current orelse return error.UnexpectedEnd;
+        if (event.data == .end_element) break;
+        const kind_value = self.childKind(.run);
+        if (kind_value != null and kind_value != .source_file_ref_list) break;
+        if (kind_value != null and parts.children.items.len == 0)
+            try self.readHeaderChild(&parts, .source_file_ref_list)
+        else
+            try self.readHeaderXml(&parts);
+    }
+    try self.fillHeaderNode(&node, &parts);
+    return node;
+}
+
+// What the document's element or the run holds, while it is read: its children, how many parameters
+// it has, and, once they do not all come before the children, the order of everything.
+const HeaderParts = struct {
+    children: std.ArrayList(model.Node) = .empty,
+    params: usize = 0,
+    content: std.ArrayList(model.Content.Item) = .empty,
+
+    fn deinit(self: *HeaderParts, allocator: std.mem.Allocator) void {
+        self.children.deinit(allocator);
+        self.content.deinit(allocator);
+    }
+};
+
+fn readHeaderParams(self: *Engine, parts: *HeaderParts) Error!void {
+    const event = self.cursor.current orelse return error.UnexpectedEnd;
+    if (event.data == .start_element and self.paramKind(&event.data.start_element) != null and
+        parts.children.items.len != 0 and parts.content.items.len == 0)
+        try self.startContent(&parts.content, parts.params, parts.children.items.len);
+    const before = parts.params;
+    try self.parseParams(&self.header_store, true, &parts.params);
+    if (parts.content.items.len != 0 and parts.params != before)
+        try parts.content.append(self.allocator, .{ .params = parts.params - before });
+}
+
+fn readHeaderChild(self: *Engine, parts: *HeaderParts, kind_value: model.Kind) Error!void {
+    const child = try parts.children.addOne(self.allocator);
+    try self.parseNodeFor(child, &self.header_store, kind_value, 1, true, self.options.payload, .tree);
+    if (parts.content.items.len != 0) try parts.content.append(self.allocator, .{ .children = 1 });
+}
+
+fn readHeaderXml(self: *Engine, parts: *HeaderParts) Error!void {
+    if (parts.content.items.len == 0) try self.startContent(&parts.content, parts.params, parts.children.items.len);
+    try parts.content.append(self.allocator, .{ .xml = try self.readXml(&self.header_store, true) });
+    try self.cursor.advance(false);
+}
+
+fn fillHeaderNode(self: *Engine, node: *model.Node, parts: *const HeaderParts) Error!void {
+    node.params = try self.header_store.copy(cv.Entry, self.param_scratch.items);
+    self.param_scratch.clearRetainingCapacity();
+    node.children = try self.header_store.copy(model.Node, parts.children.items);
+    node.content = try saveContent(&self.header_store, parts.content.items);
 }
 
 fn openList(self: *Engine) Error!void {
@@ -821,6 +844,34 @@ const TextSource = struct {
     }
 };
 
+// Reads the content of an element that holds text, keeping it in `node` or only counting it. Inline:
+// it has one caller, once for each such element.
+inline fn parseText(self: *Engine, node: *model.Node, storage: *Storage, kind_value: model.Kind, retain: bool) Error!void {
+    // Text that is only counted may come in pieces.
+    self.cursor.text_pieces = !retain and !self.decode_binary;
+    errdefer self.cursor.text_pieces = false;
+    try self.cursor.advance(true);
+    var source: TextSource = .{ .reader = self, .storage = storage, .retain = retain };
+    if (kind_value == .binary) {
+        const hint = self.encoded_length;
+        self.encoded_length = null;
+        // Reserved once, from a declaration that is never trusted for more than RESERVE_BYTES.
+        if (retain) if (hint) |declared| try source.text.ensureTotalCapacityPrecise(
+            storage.arena.allocator(),
+            @min(declared, self.options.limits.binary_text_bytes, storage.limit -| storage.used -| storage.unused, RESERVE_BYTES),
+        );
+    }
+    if (kind_value == .binary and self.decode_binary) {
+        try self.decoded_arrays.?.decodeText(&source);
+    } else while (try source.next()) |_| {}
+    self.cursor.text_pieces = false;
+    if (retain) {
+        storage.used += source.text.items.len;
+        storage.unused +|= source.text.capacity - source.text.items.len;
+        node.text = source.text.items;
+    }
+}
+
 // Reads into `node` the element whose start is current, of the kind the caller found it to be.
 fn parseNodeFor(
     self: *Engine,
@@ -847,40 +898,12 @@ fn parseNodeFor(
     };
     try self.startNodeFor(node, storage, retention != .none);
     var child_payload = payload;
-    if (storage == &self.record_store and depth == 1) {
-        if (self.decoded_arrays != null) {
-            self.record_default_length = try self.integerAttribute(node.*, .default_array_length);
-            child_payload = .retain;
-        }
+    if (storage == &self.record_store and depth == 1 and self.decoded_arrays != null) {
+        self.record_default_length = try self.integerAttribute(node.*, .default_array_length);
+        child_payload = .retain;
     }
-    const has_text = kind_value == .binary or kind_value == .offset or kind_value == .index_list_offset or kind_value == .file_checksum;
-    const retain_text = payload == .retain or kind_value != .binary;
-    // Skipped binary text is only counted, so it may come in pieces.
-    if (has_text) self.cursor.text_pieces = !retain_text and !self.decode_binary;
-    errdefer self.cursor.text_pieces = false;
-    if (has_text) {
-        try self.cursor.advance(true);
-        var source: TextSource = .{ .reader = self, .storage = storage, .retain = retain_text };
-        if (kind_value == .binary) {
-            const hint = self.encoded_length;
-            self.encoded_length = null;
-            // Reserved once, from a declaration that is never trusted for more than RESERVE_BYTES.
-            if (retain_text) if (hint) |declared| try source.text.ensureTotalCapacityPrecise(
-                storage.arena.allocator(),
-                @min(declared, self.options.limits.binary_text_bytes, storage.limit -| storage.used -| storage.unused, RESERVE_BYTES),
-            );
-        }
-        if (kind_value == .binary and self.decode_binary) {
-            try self.decoded_arrays.?.decodeText(&source);
-        } else {
-            while (try source.next()) |_| {}
-        }
-        self.cursor.text_pieces = false;
-        if (source.retain) {
-            storage.used += source.text.items.len;
-            storage.unused +|= source.text.capacity - source.text.items.len;
-            node.text = source.text.items;
-        }
+    if (kind_value == .binary or kind_value == .offset or kind_value == .index_list_offset or kind_value == .file_checksum) {
+        try self.parseText(node, storage, kind_value, payload == .retain or kind_value != .binary);
     } else {
         const params_start = self.param_scratch.items.len;
         defer self.param_scratch.shrinkRetainingCapacity(params_start);
@@ -903,25 +926,12 @@ fn parseNodeFor(
             }
         }
         node.params = self.param_scratch.items[params_start..];
-        var decode_array = false;
-        if (kind_value == .binary_data_array and storage == &self.record_store) {
-            const position = storage.arrays;
+        const is_array = kind_value == .binary_data_array and storage == &self.record_store;
+        if (is_array) {
             storage.arrays += 1;
-            if (child_payload == .retain) {
-                if (self.options.array_selector) |selector|
-                    child_payload = try selector.select(
-                        selector.user_data,
-                        .{ .node = node.*, .position = position, .groups = self.header.groups },
-                    );
-            }
-            if (self.decoded_arrays) |output| {
-                decode_array = child_payload == .retain;
-                if (decode_array) output.beginArray(node.*, self.record_default_length, self.header.groups, position) catch |err|
-                    return try self.arrayError(err);
-                child_payload = .skip;
-            }
-            self.decode_binary = decode_array;
+            if (child_payload == .retain) child_payload = try self.selectArray(node, array_position);
         }
+        const decode_array = is_array and self.decode_binary;
         defer if (decode_array) {
             self.decode_binary = false;
         };
@@ -949,18 +959,7 @@ fn parseNodeFor(
                     try content.append(self.allocator, .{ .params = param_count - before });
                 if (decode_array) {
                     node.params = self.param_scratch.items[params_start..];
-                    // Late declarations must agree with the bytes already decoded. The terms before
-                    // the first late run decoded the array, so they classify completely.
-                    if (array_terms == null) {
-                        array_terms = .{};
-                        _ = array_terms.?.add(self.param_scratch.items[params_start..run_start], self.header.groups) catch {};
-                    }
-                    _ = array_terms.?.add(self.param_scratch.items[run_start..], self.header.groups) catch |err|
-                        return try self.arrayError(err);
-                    // The array's role is read from all of its parameters, as it is for a record
-                    // read first and decoded after.
-                    self.decoded_arrays.?.setRole(model.arrayRole(node.*, self.header.groups) catch |err|
-                        return try self.arrayError(err));
+                    array_terms = try self.checkLateParams(node, run_start - params_start, array_terms);
                 }
                 continue;
             }
@@ -976,14 +975,10 @@ fn parseNodeFor(
             if (child_count == self.options.limits.list_entries)
                 return try self.limitError(.metadata, .list_entries, self.options.limits.list_entries, null);
             if (child_kind == .binary_data_array_list and storage == &self.record_store and child_payload == .retain) {
-                if (self.options.array_selector) |selector| {
-                    if (selector.select_record) |select| {
-                        var view = node.*;
-                        view.params = self.param_scratch.items[params_start..];
-                        view.children = self.child_scratch.items[children_start..];
-                        child_payload = try select(selector.user_data, .{ .node = view, .groups = self.header.groups });
-                    }
-                }
+                var view = node.*;
+                view.params = self.param_scratch.items[params_start..];
+                view.children = self.child_scratch.items[children_start..];
+                child_payload = try self.selectRecord(view);
             }
             var child: model.Node = undefined;
             try self.parseNodeFor(&child, storage, child_kind, depth + 1, true, child_payload, if (retention == .tree) .tree else .none);
@@ -1005,6 +1000,42 @@ fn parseNodeFor(
     const end = if (self.cursor.current) |*current| current else return error.UnexpectedEnd;
     node.end_offset = end.span.end;
     try self.consumeEnd(kind_value, advance_after);
+}
+
+// What becomes of the arrays of the record read so far, by the caller's choice.
+fn selectRecord(self: *Engine, record: model.Node) Error!Payload {
+    const selector = self.options.array_selector orelse return .retain;
+    const select = selector.select_record orelse return .retain;
+    return select(selector.user_data, .{ .node = record, .groups = self.header.groups });
+}
+
+// What becomes of the text of the array whose leading parameters are read, by the caller's choice. A
+// decoded read keeps no text; there `decode_binary` says that the array was chosen.
+fn selectArray(self: *Engine, array: *const model.Node, position: usize) Error!Payload {
+    var chosen: Payload = .retain;
+    if (self.options.array_selector) |selector|
+        chosen = try selector.select(selector.user_data, .{ .node = array.*, .position = position, .groups = self.header.groups });
+    const output = self.decoded_arrays orelse return chosen;
+    if (chosen == .retain) output.beginArray(array.*, self.record_default_length, self.header.groups, position) catch |err|
+        return try self.arrayError(err);
+    self.decode_binary = chosen == .retain;
+    return .skip;
+}
+
+// Parameters after the binary element of a decoded array, from `run_start` on: they must agree with
+// the bytes already decoded, and the array's role is read from all of its parameters, as it is for a
+// record read first and decoded after. `known` is what an earlier such call returned.
+noinline fn checkLateParams(self: *Engine, array: *const model.Node, run_start: usize, known: ?encoding.Terms) Error!encoding.Terms {
+    const groups = self.header.groups;
+    var terms = known orelse before: {
+        // The terms before the first late run decoded the array, so they classify completely.
+        var first: encoding.Terms = .{};
+        _ = first.add(array.params[0..run_start], groups) catch {};
+        break :before first;
+    };
+    _ = terms.add(array.params[run_start..], groups) catch |err| return try self.arrayError(err);
+    self.decoded_arrays.?.setRole(model.arrayRole(array.*, groups) catch |err| return try self.arrayError(err));
+    return terms;
 }
 
 const ParamField = enum { cv_ref, accession, name, value, unit_cv_ref, unit_accession, unit_name, value_type, ref };

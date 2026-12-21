@@ -230,167 +230,30 @@ pub fn writeSpectrum(
     edited.attributes = try withAttribute(arena, node.attributes, "defaultArrayLength", "0", null);
     // The spectrum's place in this document, whatever place it had in another.
     edited.attributes = try withAttribute(arena, edited.attributes, "index", try std.fmt.allocPrint(arena, "{d}", .{self.spectra}), null);
-    const children = try arena.dupe(model.Node, node.children);
+    const given: []const model.Node = if (node.child(.binary_data_array_list)) |list| list.children else &.{};
+    if (given.len != values.len) return error.CountMismatch;
+    const children = if (position) |place|
+        try withPosition(arena, node, groups, place)
+    else
+        try arena.dupe(model.Node, node.children);
     edited.children = children;
-    var list: ?*model.Node = null;
-    var scans: ?*model.Node = null;
-    for (children) |*child| switch (child.kind) {
-        .binary_data_array_list => if (list == null) {
-            list = child;
-        },
-        .scan_list => if (scans == null) {
-            scans = child;
-        },
-        else => {},
-    };
-    const array_nodes: []const model.Node = if (list) |found| found.children else &.{};
-    if (array_nodes.len != values.len) return error.CountMismatch;
 
-    if (position) |place| {
-        var terms: [3]cv.Entry = undefined;
-        var term_count: usize = 0;
-        inline for (.{ place.x, place.y, place.z }, .{ Terms.POSITION_X, Terms.POSITION_Y, Terms.POSITION_Z }, .{ "position x", "position y", "position z" }) |coordinate, accession, name| {
-            if (@as(?u32, coordinate)) |value| {
-                terms[term_count] = term(accession, name, try std.fmt.allocPrint(arena, "{d}", .{value}));
-                term_count += 1;
-            }
-        }
-        const written_terms = terms[0..term_count];
-        const removed = [_]cv.Accession{ Terms.POSITION_X, Terms.POSITION_Y, Terms.POSITION_Z };
-        if (scans) |scan_list| {
-            const scan_nodes = try arena.dupe(model.Node, scan_list.children);
-            const first = for (scan_nodes) |*scan| {
-                if (scan.kind == .scan) break scan;
-            } else return error.InvalidStructure;
-            first.* = try replaceParams(arena, first.*, groups, &removed, written_terms);
-            scan_list.children = scan_nodes;
-        } else {
-            // A scan list comes before the lists that may follow it in a spectrum.
-            if (node.content != null) return error.InvalidStructure;
-            const scan_list: model.Node = .{
-                .kind = .scan_list,
-                .attributes = try arena.dupe(model.Attribute, &.{.{ .name = "count", .value = "1" }}),
-                .children = try arena.dupe(model.Node, &.{.{ .kind = .scan, .params = try arena.dupe(cv.Entry, written_terms) }}),
-            };
-            const at = for (children, 0..) |child, i| switch (child.kind) {
-                .precursor_list, .product_list, .binary_data_array_list => break i,
-                else => {},
-            } else children.len;
-            const grown = try arena.alloc(model.Node, children.len + 1);
-            @memcpy(grown[0..at], children[0..at]);
-            grown[at] = scan_list;
-            @memcpy(grown[at + 1 ..], children[at..]);
-            edited.children = grown;
-            // The array list moved with its siblings.
-            if (list != null) list = for (grown) |*child| {
-                if (child.kind == .binary_data_array_list) break child;
-            } else unreachable;
-        }
-    }
-
-    // Each array's place, before anything is written.
-    var offset = self.written;
-    var share: ?struct { index: usize, place: External } = null;
-    // Whether each array's bytes go to the file: all but a continuous pair's repeated m/z array.
+    // Every array gets its place before anything is written.
+    var places: Places = .{ .next = self.written };
     const stored = try arena.alloc(bool, values.len);
-    if (list) |found| {
-        const placed = try arena.dupe(model.Node, found.children);
-        // A pixel is read by one m/z and one intensity array: the index refuses a second.
-        var roles: [2]bool = .{ false, false };
+    for (children) |*list| {
+        if (list.kind != .binary_data_array_list) continue;
+        const placed = try arena.dupe(model.Node, list.children);
         for (placed, values, stored, 0..) |*array, slice, *goes, index| {
             failing_array = index;
-            goes.* = true;
-            const bytes = bytesOf(slice);
-            const primitive: model.Primitive = std.meta.activeTag(slice);
-            const declared = try External.declared(array.*, groups);
-            if (declared.failure) |err| return @as(Error!void, err);
-            if (declared.role == .mz or declared.role == .intensity) {
-                const role = &roles[@intFromBool(declared.role == .intensity)];
-                if (role.*) return error.RepeatedArray;
-                role.* = true;
-            }
-            if (declared.storage) |storage| {
-                if (storage.size() < 4 or storage.primitive() != primitive) return error.TypeMismatch;
-            }
-            if (declared.compression) |compression| if (compression != .none) return error.UnsupportedEncoding;
-
-            var place: External = .{
-                .offset = offset,
-                .count = bytes.len / primitive.size(),
-                .encoded_length = bytes.len,
-                .storage = External.storageOf(primitive),
-                .compression = .none,
-                .role = declared.role,
-            };
-            if (self.options.mode == .continuous and declared.role == .mz) {
-                if (self.shared) |first| {
-                    // The mode promises one m/z array for every spectrum.
-                    if (first.storage != place.storage or !std.mem.eql(u8, self.shared_bytes.items, bytes)) return error.InvalidOptions;
-                    place = first;
-                    goes.* = false;
-                } else {
-                    share = .{ .index = index, .place = place };
-                }
-            }
-            if (goes.*) offset = std.math.add(u64, offset, bytes.len) catch return error.LengthOverflow;
-
-            var texts: [3][]const u8 = undefined;
-            for ([_]u64{ place.offset, place.count, place.encoded_length.? }, &texts) |number, *text| {
-                text.* = try std.fmt.allocPrint(arena, "{d}", .{number});
-            }
-            var added: [6]cv.Entry = undefined;
-            var count: usize = 0;
-            if (declared.storage == null) {
-                const type_term = encoding.primitiveTerm(primitive);
-                added[count] = .{ .cv = .{ .cv_ref = "MS", .accession = .{ .raw = type_term.accession }, .name = type_term.name } };
-                count += 1;
-            }
-            if (declared.compression == null) {
-                const none = encoding.codecTerm(.none);
-                added[count] = .{ .cv = .{ .cv_ref = "MS", .accession = .{ .raw = none.accession }, .name = none.name } };
-                count += 1;
-            }
-            // External data that says true is kept wherever it is; any other value is replaced on
-            // the array, or refused when it comes through a group.
-            const stated = if (declared.external_data) |param| cv.parseBoolean(param.value) catch false else false;
-            if (!stated) {
-                added[count] = term(Terms.EXTERNAL_DATA, "external data", "true");
-                count += 1;
-            }
-            added[count..][0..3].* = .{
-                term(Terms.EXTERNAL_OFFSET, "external offset", texts[0]),
-                term(Terms.EXTERNAL_ARRAY_LENGTH, "external array length", texts[1]),
-                term(Terms.EXTERNAL_ENCODED_LENGTH, "external encoded length", texts[2]),
-            };
-            count += 3;
-            const replaced = [_]cv.Accession{ Terms.EXTERNAL_OFFSET, Terms.EXTERNAL_ARRAY_LENGTH, Terms.EXTERNAL_ENCODED_LENGTH, Terms.EXTERNAL_DATA };
-            var result = try replaceParams(arena, array.*, groups, replaced[0..if (stated) 3 else 4], added[0..count]);
-            result.attributes = try withAttribute(arena, result.attributes, "encodedLength", "0", "arrayLength");
-            // One empty binary element, whatever text the node carried.
-            const kept = try arena.alloc(model.Node, result.children.len + 1);
-            var kept_count: usize = 0;
-            var emptied = false;
-            for (result.children) |child| {
-                if (child.kind == .binary) {
-                    if (emptied) continue;
-                    emptied = true;
-                    kept[kept_count] = .{ .kind = .binary, .text = "" };
-                } else kept[kept_count] = child;
-                kept_count += 1;
-            }
-            if (!emptied) {
-                if (result.content != null) return error.InvalidStructure;
-                kept[kept_count] = .{ .kind = .binary, .text = "" };
-                kept_count += 1;
-            }
-            result.children = kept[0..kept_count];
-            array.* = result;
+            goes.* = try self.placeArray(arena, array, groups, slice, index, &places);
         }
-        found.children = placed;
+        list.children = placed;
+        break;
     }
     failing_array = null;
     // Kept before anything is written, so that running out of memory here refuses the call.
-    if (share) |found| {
+    if (places.shared) |found| {
         self.shared_bytes.clearRetainingCapacity();
         try self.shared_bytes.appendSlice(self.allocator, bytesOf(values[found.index]));
     }
@@ -399,7 +262,7 @@ pub fn writeSpectrum(
     for (values, stored) |slice, goes| {
         if (goes) self.append(bytesOf(slice)) catch |err| return try self.fail(err, .write_record, .binary);
     }
-    if (share) |found| self.shared = found.place;
+    if (places.shared) |found| self.shared = found.place;
     self.spectra += 1;
 }
 
@@ -440,6 +303,163 @@ fn bytesOf(values: arrays.Values) []const u8 {
 
 fn term(accession: cv.Accession, name: []const u8, value: ?[]const u8) cv.Entry {
     return .{ .cv = .{ .cv_ref = "IMS", .accession = accession, .name = name, .value = value } };
+}
+
+// The children of a spectrum with `position` on its first scan, in place of the position given there,
+// or in a scan list of its own when it has none.
+fn withPosition(arena: std.mem.Allocator, node: model.Node, groups: []const cv.Group, position: parameters.Position) Error![]model.Node {
+    const accessions = [_]cv.Accession{ Terms.POSITION_X, Terms.POSITION_Y, Terms.POSITION_Z };
+    const names = [_][]const u8{ "position x", "position y", "position z" };
+    var terms: [3]cv.Entry = undefined;
+    var count: usize = 0;
+    for ([_]?u32{ position.x, position.y, position.z }, accessions, names) |coordinate, accession, name| {
+        const value = coordinate orelse continue;
+        terms[count] = term(accession, name, try std.fmt.allocPrint(arena, "{d}", .{value}));
+        count += 1;
+    }
+    const children = try arena.dupe(model.Node, node.children);
+    for (children) |*list| {
+        if (list.kind != .scan_list) continue;
+        const scans = try arena.dupe(model.Node, list.children);
+        list.children = scans;
+        for (scans) |*scan| {
+            if (scan.kind != .scan) continue;
+            scan.* = try replaceParams(arena, scan.*, groups, &accessions, terms[0..count]);
+            return children;
+        }
+        return error.InvalidStructure;
+    }
+    // The new list comes before the lists that may follow it in a spectrum.
+    if (node.content != null) return error.InvalidStructure;
+    const at = for (children, 0..) |child, i| switch (child.kind) {
+        .precursor_list, .product_list, .binary_data_array_list => break i,
+        else => {},
+    } else children.len;
+    const grown = try arena.alloc(model.Node, children.len + 1);
+    @memcpy(grown[0..at], children[0..at]);
+    grown[at] = .{
+        .kind = .scan_list,
+        .attributes = try arena.dupe(model.Attribute, &.{.{ .name = "count", .value = "1" }}),
+        .children = try arena.dupe(model.Node, &.{.{ .kind = .scan, .params = try arena.dupe(cv.Entry, terms[0..count]) }}),
+    };
+    @memcpy(grown[at + 1 ..], children[at..]);
+    return grown;
+}
+
+// Where the arrays of one spectrum go in the binary file.
+const Places = struct {
+    // The offset of the next array.
+    next: u64,
+    // Whether an m/z and an intensity array were placed: a pixel is read by one of each, and the
+    // index refuses a second.
+    seen: [2]bool = .{ false, false },
+    // The m/z array of a continuous pair's first spectrum, which the later ones share.
+    shared: ?struct { index: usize, place: External } = null,
+};
+
+// Gives one array its place, and tells whether its bytes go to the file: all but a continuous pair's
+// repeated m/z array.
+fn placeArray(
+    self: *const Writer,
+    arena: std.mem.Allocator,
+    array: *model.Node,
+    groups: []const cv.Group,
+    values: arrays.Values,
+    index: usize,
+    places: *Places,
+) Error!bool {
+    const bytes = bytesOf(values);
+    const primitive: model.Primitive = values;
+    const declared = try External.declared(array.*, groups);
+    if (declared.failure) |err| return err;
+    if (declared.role == .mz or declared.role == .intensity) {
+        const seen = &places.seen[@intFromBool(declared.role == .intensity)];
+        if (seen.*) return error.RepeatedArray;
+        seen.* = true;
+    }
+    if (declared.storage) |storage| {
+        if (storage.size() < 4 or storage.primitive() != primitive) return error.TypeMismatch;
+    }
+    if (declared.compression) |compression| if (compression != .none) return error.UnsupportedEncoding;
+    const place: External = .{
+        .offset = places.next,
+        .count = bytes.len / primitive.size(),
+        .encoded_length = bytes.len,
+        .storage = External.storageOf(primitive),
+        .compression = .none,
+        .role = declared.role,
+    };
+    if (self.options.mode == .continuous and declared.role == .mz) {
+        if (self.shared) |first| {
+            // The mode promises one m/z array for every spectrum.
+            if (first.storage != place.storage or !std.mem.eql(u8, self.shared_bytes.items, bytes)) return error.InvalidOptions;
+            array.* = try withPlace(arena, array.*, groups, &declared, first);
+            return false;
+        }
+        places.shared = .{ .index = index, .place = place };
+    }
+    places.next = std.math.add(u64, places.next, bytes.len) catch return error.LengthOverflow;
+    array.* = try withPlace(arena, array.*, groups, &declared, place);
+    return true;
+}
+
+// A copy of `array` that states `place`, and its type and compression where it did not, with mzML's
+// own lengths left to zero and one empty `binary`, whatever text the array carried.
+fn withPlace(
+    arena: std.mem.Allocator,
+    array: model.Node,
+    groups: []const cv.Group,
+    declared: *const External.Declared,
+    place: External,
+) Error!model.Node {
+    var added: [6]cv.Entry = undefined;
+    var count: usize = 0;
+    if (declared.storage == null) {
+        const stored = encoding.primitiveTerm(place.storage.primitive());
+        added[count] = .{ .cv = .{ .cv_ref = "MS", .accession = .{ .raw = stored.accession }, .name = stored.name } };
+        count += 1;
+    }
+    if (declared.compression == null) {
+        const none = encoding.codecTerm(.none);
+        added[count] = .{ .cv = .{ .cv_ref = "MS", .accession = .{ .raw = none.accession }, .name = none.name } };
+        count += 1;
+    }
+    // External data that says true is kept wherever it is; any other value is replaced on the array,
+    // or refused when it comes through a group.
+    const stated = if (declared.external_data) |param| cv.parseBoolean(param.value) catch false else false;
+    if (!stated) {
+        added[count] = term(Terms.EXTERNAL_DATA, "external data", "true");
+        count += 1;
+    }
+    added[count..][0..3].* = .{
+        term(Terms.EXTERNAL_OFFSET, "external offset", try std.fmt.allocPrint(arena, "{d}", .{place.offset})),
+        term(Terms.EXTERNAL_ARRAY_LENGTH, "external array length", try std.fmt.allocPrint(arena, "{d}", .{place.count})),
+        term(Terms.EXTERNAL_ENCODED_LENGTH, "external encoded length", try std.fmt.allocPrint(arena, "{d}", .{place.encoded_length.?})),
+    };
+    count += 3;
+    const replaced = [_]cv.Accession{
+        Terms.EXTERNAL_OFFSET, Terms.EXTERNAL_ARRAY_LENGTH, Terms.EXTERNAL_ENCODED_LENGTH, Terms.EXTERNAL_DATA,
+    };
+    var result = try replaceParams(arena, array, groups, replaced[0..if (stated) 3 else 4], added[0..count]);
+    result.attributes = try withAttribute(arena, result.attributes, "encodedLength", "0", "arrayLength");
+    const kept = try arena.alloc(model.Node, result.children.len + 1);
+    var kept_count: usize = 0;
+    var emptied = false;
+    for (result.children) |child| {
+        if (child.kind == .binary) {
+            if (emptied) continue;
+            emptied = true;
+            kept[kept_count] = .{ .kind = .binary, .text = "" };
+        } else kept[kept_count] = child;
+        kept_count += 1;
+    }
+    if (!emptied) {
+        if (result.content != null) return error.InvalidStructure;
+        kept[kept_count] = .{ .kind = .binary, .text = "" };
+        kept_count += 1;
+    }
+    result.children = kept[0..kept_count];
+    return result;
 }
 
 // A copy of `node` without its own parameters of the `removed` accessions and with `added` after

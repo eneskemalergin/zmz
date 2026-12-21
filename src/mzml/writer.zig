@@ -343,14 +343,17 @@ pub fn finish(self: *Writer) Error!void {
 // then patched with patchDigits.
 const PLACEHOLDER = "0" ** std.fmt.comptimePrint("{d}", .{std.math.maxInt(usize)}).len;
 
-// How one modeled array is written: its retained text, Base64 of wire bytes, or a source
-// encoded while written, with its known text length or, for a patched placeholder, null and
-// the placeholder's width.
+// How one modeled array is written: its retained text, Base64 of wire bytes, or values encoded while
+// they are written, with their known text length or, for a patched placeholder, null and the
+// placeholder's width.
 const Plan = union(enum) {
     keep,
     wire: []const u8,
-    source: struct { payload: arrays.Source, text_length: ?usize, width: usize = 0 },
-    stream: struct { payload: ValueStream, text_length: ?usize, width: usize = 0 },
+    encoded: struct {
+        values: union(enum) { source: arrays.Source, stream: ValueStream },
+        text_length: ?usize,
+        width: usize = 0,
+    },
 };
 
 fn enter(self: *Writer) error{InvalidState}!void {
@@ -458,84 +461,87 @@ fn writeRecordInner(self: *Writer, node: model.Node, comptime replace_arrays: bo
     if (self.phase != .list) return error.InvalidState;
     const expected: model.Kind = if (self.list_kind == .spectrum_list) .spectrum else .chromatogram;
     if (node.kind != expected) return error.InvalidStructure;
-    if (self.written_count == self.expected_count) {
-        if (self.written_count < std.math.maxInt(usize))
-            return try self.sizeError(error.CountMismatch, self.expected_count, self.written_count + 1, .records);
-        return error.CountMismatch;
-    }
+    if (self.written_count == self.expected_count)
+        return try self.sizeError(error.CountMismatch, self.expected_count, self.written_count +| 1, .records);
     self.plans.clearRetainingCapacity();
-    if (replace_arrays) {
-        const list = node.child(.binary_data_array_list);
-        const array_nodes = if (list) |value| value.children else &.{};
-        if (array_nodes.len != payloads.len) return try self.sizeError(error.CountMismatch, array_nodes.len, payloads.len, .arrays);
-        if (self.engine.overlapsOutput(std.mem.sliceAsBytes(payloads))) return error.OverlappingBuffers;
-        try self.plans.ensureTotalCapacity(self.allocator, payloads.len);
-        for (array_nodes, payloads, 0..) |array, supplied, position| {
-            const payload = @as(?ArrayPayload, supplied) orelse {
-                self.plans.appendAssumeCapacity(.keep);
-                continue;
-            };
-            errdefer |err| {
-                self.capture(err, .array, .none);
-                self.failure.?.element = .binary_data_array;
-                self.failure.?.array_position = position;
-            }
-            if (array.kind != .binary_data_array or array.children.len != 1 or
-                array.children[0].kind != .binary) return error.InvalidStructure;
-            self.plans.appendAssumeCapacity(switch (payload) {
-                .wire => |wire| plan: {
-                    if (self.engine.overlapsOutput(wire)) return error.OverlappingBuffers;
-                    _ = try self.textLength(wire.len);
-                    break :plan .{ .wire = wire };
-                },
-                .source => |source| plan: {
-                    try self.checkArrayLength(node, array, switch (source.values) {
-                        inline else => |values| values.len,
-                    });
-                    break :plan try self.planSource(source, payloads);
-                },
-                .stream => |stream| plan: {
-                    try self.checkArrayLength(node, array, stream.count);
-                    break :plan try self.planStream(stream);
-                },
-            });
-        }
-    }
+    if (replace_arrays) try self.planArrays(node, payloads);
     const index = try self.integerAttribute(node, .index);
     if (index != self.written_count) return try self.sizeError(error.InvalidIndex, self.written_count, index, .index);
-    if (self.index) |state| {
-        try self.engine.text("");
-        const offset = self.engine.byteOffset() orelse return error.LimitExceeded;
-        if (offset > std.math.maxInt(i64)) return error.LimitExceeded;
-        errdefer |err| self.capture(err, .index, .none);
-        const id = node.attribute("id") orelse {
-            self.capture(error.MissingAttribute, .index, .{ .attribute = .id });
-            return error.MissingAttribute;
-        };
-        if (state.offsets.items.len == state.options.records) return try self.limitError(.index, .records, state.options.records, null);
-        try self.chargeId(state, id.len);
-        state.id_bytes += id.len;
-        // Historical IDs are copied and reserved first, so they stay parallel to the entries.
-        var native_id: ?[]const u8 = null;
-        var spot_id: ?[]const u8 = null;
-        if (state.historical) {
-            if (node.attribute("nativeID")) |value| native_id = try self.copyId(state, value);
-            if (node.attribute("spotID")) |value| spot_id = try self.copyId(state, value);
-            try state.historical_ids.ensureUnusedCapacity(state.allocator, 1);
-        }
-        const ids = &state.ids[if (node.kind == .spectrum) @as(usize, 0) else 1];
-        self.addId(state, ids, id) catch |err| switch (err) {
-            error.LimitExceeded => return try self.limitError(.index, .id_search, text_table.MAX_STEPS, null),
-            else => |other| return @as(Error!void, other),
-        };
-        state.offsets.appendAssumeCapacity(offset);
-        if (state.historical) state.historical_ids.appendAssumeCapacity(.{ .native_id = native_id, .spot_id = spot_id });
-    }
+    if (self.index) |state| try self.indexRecord(state, node);
     var remaining: []const Plan = self.plans.items;
     var budget = self.limits.nodes;
     try self.writeNode(node, replace_arrays, &remaining, &budget);
     if (remaining.len != 0) return try self.sizeError(error.CountMismatch, payloads.len - remaining.len, payloads.len, .arrays);
     self.written_count += 1;
+}
+
+// Checks each payload against its array and decides how it is written, before any of the record is.
+fn planArrays(self: *Writer, node: model.Node, payloads: anytype) Error!void {
+    const list = node.child(.binary_data_array_list);
+    const array_nodes = if (list) |value| value.children else &.{};
+    if (array_nodes.len != payloads.len) return try self.sizeError(error.CountMismatch, array_nodes.len, payloads.len, .arrays);
+    if (self.engine.overlapsOutput(std.mem.sliceAsBytes(payloads))) return error.OverlappingBuffers;
+    try self.plans.ensureTotalCapacity(self.allocator, payloads.len);
+    for (array_nodes, payloads, 0..) |array, supplied, position| {
+        const payload = @as(?ArrayPayload, supplied) orelse {
+            self.plans.appendAssumeCapacity(.keep);
+            continue;
+        };
+        errdefer |err| {
+            self.capture(err, .array, .none);
+            self.failure.?.element = .binary_data_array;
+            self.failure.?.array_position = position;
+        }
+        if (array.kind != .binary_data_array or array.children.len != 1 or
+            array.children[0].kind != .binary) return error.InvalidStructure;
+        self.plans.appendAssumeCapacity(switch (payload) {
+            .wire => |wire| plan: {
+                if (self.engine.overlapsOutput(wire)) return error.OverlappingBuffers;
+                _ = try self.textLength(wire.len);
+                break :plan .{ .wire = wire };
+            },
+            .source => |source| plan: {
+                try self.checkArrayLength(node, array, switch (source.values) {
+                    inline else => |values| values.len,
+                });
+                break :plan try self.planSource(source, payloads);
+            },
+            .stream => |stream| plan: {
+                try self.checkArrayLength(node, array, stream.count);
+                break :plan try self.planStream(stream);
+            },
+        });
+    }
+}
+
+// Adds the record about to be written to the index, at the offset its tag will have.
+fn indexRecord(self: *Writer, state: *Index, node: model.Node) Error!void {
+    try self.engine.text("");
+    const offset = self.engine.byteOffset() orelse return error.LimitExceeded;
+    if (offset > std.math.maxInt(i64)) return error.LimitExceeded;
+    errdefer |err| self.capture(err, .index, .none);
+    const id = node.attribute("id") orelse {
+        self.capture(error.MissingAttribute, .index, .{ .attribute = .id });
+        return error.MissingAttribute;
+    };
+    if (state.offsets.items.len == state.options.records) return try self.limitError(.index, .records, state.options.records, null);
+    try self.chargeId(state, id.len);
+    state.id_bytes += id.len;
+    // Historical IDs are copied and reserved first, so they stay parallel to the entries.
+    var native_id: ?[]const u8 = null;
+    var spot_id: ?[]const u8 = null;
+    if (state.historical) {
+        if (node.attribute("nativeID")) |value| native_id = try self.copyId(state, value);
+        if (node.attribute("spotID")) |value| spot_id = try self.copyId(state, value);
+        try state.historical_ids.ensureUnusedCapacity(state.allocator, 1);
+    }
+    const ids = &state.ids[if (node.kind == .spectrum) @as(usize, 0) else 1];
+    self.addId(state, ids, id) catch |err| switch (err) {
+        error.LimitExceeded => return try self.limitError(.index, .id_search, text_table.MAX_STEPS, null),
+        else => |other| return @as(Error!void, other),
+    };
+    state.offsets.appendAssumeCapacity(offset);
+    if (state.historical) state.historical_ids.appendAssumeCapacity(.{ .native_id = native_id, .spot_id = spot_id });
 }
 
 // Adds a record's ID to the index, and room for its offset and the next records' when there is none:
@@ -575,7 +581,8 @@ fn planSource(self: *Writer, source: arrays.Source, payloads: anytype) Error!Pla
     switch (source.values) {
         inline else => |values| if (self.engine.overlapsOutput(std.mem.sliceAsBytes(values))) return error.OverlappingBuffers,
     }
-    if (source.wireSize()) |length| return .{ .source = .{ .payload = source, .text_length = try self.textLength(length) } };
+    if (source.wireSize()) |length|
+        return .{ .encoded = .{ .values = .{ .source = source }, .text_length = try self.textLength(length) } };
     if (self.file_sink != null) {
         // The placeholder is as wide as the longest text the source could produce.
         var longest = switch (source.values) {
@@ -584,7 +591,7 @@ fn planSource(self: *Writer, source: arrays.Source, payloads: anytype) Error!Pla
         longest = arrays.compressBound(source.options.pipeline, longest);
         var digits: [20]u8 = undefined;
         const width = formatInteger(&digits, try base64.encodedSize(longest)).len;
-        return .{ .source = .{ .payload = source, .text_length = null, .width = width } };
+        return .{ .encoded = .{ .values = .{ .source = source }, .text_length = null, .width = width } };
     }
     if (source.options.pipeline.compression() == .none) {
         var counter = std.Io.Writer.Discarding.init(&.{});
@@ -592,12 +599,7 @@ fn planSource(self: *Writer, source: arrays.Source, payloads: anytype) Error!Pla
             error.WriteFailed => unreachable,
             else => |e| return e,
         };
-        return .{
-            .source = .{
-                .payload = source,
-                .text_length = try self.textLength(counter.fullCount()),
-            },
-        };
+        return .{ .encoded = .{ .values = .{ .source = source }, .text_length = try self.textLength(counter.fullCount()) } };
     }
     // A wire of this record left in the slot this encode reuses (the encoder was reset after
     // making it) would be freed or overwritten before it is written.
@@ -622,10 +624,10 @@ fn planStream(self: *Writer, stream: ValueStream) Error!Plan {
     // makes, for a stream built directly.
     if (stream.options.fixed_point != null) return error.UnexpectedFixedPoint;
     const bytes = std.math.mul(usize, stream.count, stream.primitive.size()) catch return error.LimitExceeded;
-    if (!compressed) return .{ .stream = .{ .payload = stream, .text_length = try self.textLength(bytes) } };
+    if (!compressed) return .{ .encoded = .{ .values = .{ .stream = stream }, .text_length = try self.textLength(bytes) } };
     var digits: [20]u8 = undefined;
     const width = formatInteger(&digits, try base64.encodedSize(arrays.compressBound(pipeline, bytes))).len;
-    return .{ .stream = .{ .payload = stream, .text_length = null, .width = width } };
+    return .{ .encoded = .{ .values = .{ .stream = stream }, .text_length = null, .width = width } };
 }
 
 // Pulls a stream's pieces into the open binary element, Base64-encoded, through the encoder's
@@ -824,31 +826,24 @@ fn writeNode(self: *Writer, node: model.Node, comptime replace_arrays: bool, rem
     } else if (node.text != null) return error.InvalidStructure;
     try self.startKnown(node.kind.xmlName(), node.attributes, false);
     var placeholder: ?u64 = null;
-    if (node.kind == .binary_data_array and plan == .source) {
-        placeholder = try self.writeArrayAttributes(node.attributes, plan.source.text_length, plan.source.width);
-    } else if (node.kind == .binary_data_array and plan == .stream) {
-        placeholder = try self.writeArrayAttributes(node.attributes, plan.stream.text_length, plan.stream.width);
-    } else if (node.kind == .binary_data_array and plan == .wire) {
-        _ = try self.writeArrayAttributes(node.attributes, try base64.encodedSize(plan.wire.len), 0);
+    if (node.kind == .binary_data_array) switch (plan) {
+        .keep => try self.writeAttributes(node.attributes),
+        .wire => |bytes| _ = try self.writeArrayAttributes(node.attributes, try base64.encodedSize(bytes.len), 0),
+        .encoded => |encoded| placeholder = try self.writeArrayAttributes(node.attributes, encoded.text_length, encoded.width),
     } else try self.writeAttributes(node.attributes);
     if (node.kind == .binary) switch (plan) {
         .wire => |bytes| try self.engine.binary(bytes),
-        .source => |source| {
+        .encoded => |encoded| {
             errdefer |err| {
                 // As on stream output, where the counting pass finds the error while planning.
                 self.capture(err, .array, .none);
                 self.failure.?.element = .binary_data_array;
                 self.failure.?.array_position = self.plans.items.len - remaining.len;
             }
-            try self.writeSource(source.payload);
-        },
-        .stream => |stream| {
-            errdefer |err| {
-                self.capture(err, .array, .none);
-                self.failure.?.element = .binary_data_array;
-                self.failure.?.array_position = self.plans.items.len - remaining.len;
+            switch (encoded.values) {
+                .source => |source| try self.writeSource(source),
+                .stream => |stream| try self.writeStream(stream),
             }
-            try self.writeStream(stream.payload);
         },
         .keep => {
             const text = node.text.?;
@@ -859,12 +854,12 @@ fn writeNode(self: *Writer, node: model.Node, comptime replace_arrays: bool, rem
     try self.writeContent(node, replace_arrays, remaining, budget);
     try self.engine.endElement();
     if (replace_arrays and node.kind == .binary_data_array) {
-        if (remaining.len == 0) return error.CountMismatch;
         remaining.* = remaining.*[1..];
-        if (placeholder) |offset| try self.patchDigits(offset, self.source_text_length, if (plan == .stream) plan.stream.width else plan.source.width);
-        // A counted length is already in the output, so the text must have matched it.
-        if (plan == .source) if (plan.source.text_length) |length| if (length != self.source_text_length) return error.InvalidState;
-        if (plan == .stream) if (plan.stream.text_length) |length| if (length != self.source_text_length) return error.InvalidState;
+        if (plan != .encoded) return;
+        // A length that was known is already in the output, so the text must have matched it.
+        const counted = plan.encoded.text_length orelse
+            return self.patchDigits(placeholder.?, self.source_text_length, plan.encoded.width);
+        if (counted != self.source_text_length) return error.InvalidState;
     }
 }
 
@@ -993,11 +988,8 @@ fn startKnown(self: *Writer, name: []const u8, attrs: []const model.Attribute, r
             const selected = prefix orelse return error.InvalidNamespace;
             var fallback = std.heap.stackFallback(128, self.allocator);
             const allocator = fallback.get();
-            const qualified = try allocator.alloc(u8, selected.len + 1 + name.len);
+            const qualified = try std.mem.concat(allocator, u8, &.{ selected, ":", name });
             defer allocator.free(qualified);
-            @memcpy(qualified[0..selected.len], selected);
-            qualified[selected.len] = ':';
-            @memcpy(qualified[selected.len + 1 ..], name);
             try self.engine.startElement(qualified);
         } else try self.engine.startElementTrusted(name);
     } else {
@@ -1097,10 +1089,7 @@ fn writeParam(
 
 fn copyId(self: *Writer, state: *Index, id: []const u8) Error![]const u8 {
     try self.chargeId(state, id.len);
-    const result = state.arena.allocator().dupe(u8, id) catch |err| {
-        self.capture(err, .index, .none);
-        return err;
-    };
+    const result = try state.arena.allocator().dupe(u8, id);
     state.id_bytes += id.len;
     return result;
 }
@@ -1123,30 +1112,28 @@ fn writeIndex(self: *Writer, state: *Index) Error!void {
     errdefer |err| self.capture(err, .index, .none);
     const offset = self.engine.byteOffset() orelse return error.LimitExceeded;
     if (offset > std.math.maxInt(i64)) return error.LimitExceeded;
+    const records = state.offsets.items.len;
     const spectra = state.ids[0].count();
-    const spectrum = spectra != 0 or state.offsets.items.len == 0;
-    const chromatogram = spectra != state.offsets.items.len;
     try self.engine.startElement("indexList");
-    try self.engine.attribute("count", if (spectrum and chromatogram) "2" else "1");
-    inline for (.{ model.Kind.spectrum, model.Kind.chromatogram }) |kind| {
-        if (if (kind == .spectrum) spectrum else chromatogram) {
-            try self.engine.startElement("index");
-            try self.engine.attribute("name", kind.xmlName());
-            const offsets = if (kind == .spectrum) state.offsets.items[0..spectra] else state.offsets.items[spectra..];
-            const ids = &state.ids[if (kind == .spectrum) @as(usize, 0) else 1];
-            for (offsets, 0.., if (kind == .spectrum) @as(usize, 0) else spectra..) |entry_offset, ordinal, i| {
-                try self.engine.startElement("offset");
-                try self.engine.attribute("idRef", ids.get(ordinal));
-                if (state.historical) {
-                    if (state.historical_ids.items[i].native_id) |id| try self.engine.attributeTrusted("nativeID", id, false);
-                    if (state.historical_ids.items[i].spot_id) |id| try self.engine.attributeTrusted("spotID", id, false);
-                }
-                var text: [20]u8 = undefined;
-                try self.engine.text(formatInteger(&text, entry_offset));
-                try self.engine.endElement();
+    try self.engine.attribute("count", if (spectra != 0 and spectra != records) "2" else "1");
+    const kinds = [_]model.Kind{ .spectrum, .chromatogram };
+    for (kinds, &state.ids, [_]usize{ 0, spectra }, [_]usize{ spectra, records }) |kind, *ids, first, end| {
+        // A document without records has one index, of no spectra.
+        if (first == end and (kind == .chromatogram or records != 0)) continue;
+        try self.engine.startElement("index");
+        try self.engine.attribute("name", kind.xmlName());
+        for (state.offsets.items[first..end], 0.., first..) |entry_offset, ordinal, i| {
+            try self.engine.startElement("offset");
+            try self.engine.attribute("idRef", ids.get(ordinal));
+            if (state.historical) {
+                if (state.historical_ids.items[i].native_id) |id| try self.engine.attributeTrusted("nativeID", id, false);
+                if (state.historical_ids.items[i].spot_id) |id| try self.engine.attributeTrusted("spotID", id, false);
             }
+            var text: [20]u8 = undefined;
+            try self.engine.text(formatInteger(&text, entry_offset));
             try self.engine.endElement();
         }
+        try self.engine.endElement();
     }
     try self.engine.endElement();
     try self.engine.startElement("indexListOffset");
@@ -1155,28 +1142,32 @@ fn writeIndex(self: *Writer, state: *Index) Error!void {
     try self.engine.endElement();
     try self.engine.startElement("fileChecksum");
     try self.engine.text("");
-    const digest = if (self.file_sink) |sink| digest: {
-        sink.interface.flush() catch |err| return try self.ioFailure(err);
-        const end = self.engine.byteOffset() orelse return error.LimitExceeded;
-        var hasher: Sha1 = .{};
-        // File output bypasses the hashed writer, so its idle buffer holds each read.
-        const buffer = state.hashed.writer.buffer;
-        var position: u64 = 0;
-        while (position < end) {
-            const length = sink.file.readPositional(sink.io, &.{buffer[0..@min(buffer.len, end - position)]}, position) catch |err| return try self.ioFailure(err);
-            if (length == 0) return try self.ioFailure(error.TruncatedSource);
-            hasher.update(buffer[0..length]);
-            position += length;
-        }
-        break :digest hasher.finalResult();
-    } else digest: {
-        try self.flushHashed(state);
-        break :digest state.hashed.hasher.finalResult();
-    };
-    const checksum = std.fmt.bytesToHex(digest, .lower);
+    const checksum = std.fmt.bytesToHex(try self.documentDigest(state), .lower);
     try self.engine.text(&checksum);
     try self.engine.endElement();
     try self.engine.endElement();
+}
+
+// The SHA-1 of everything written so far: of a stream as it went out, of a file read back.
+fn documentDigest(self: *Writer, state: *Index) Error![20]u8 {
+    const sink = self.file_sink orelse {
+        try self.flushHashed(state);
+        return state.hashed.hasher.finalResult();
+    };
+    sink.interface.flush() catch |err| return try self.ioFailure(err);
+    const end = self.engine.byteOffset() orelse return error.LimitExceeded;
+    var hasher: Sha1 = .{};
+    // File output bypasses the hashed writer, so its idle buffer holds each read.
+    const buffer = state.hashed.writer.buffer;
+    var position: u64 = 0;
+    while (position < end) {
+        const length = sink.file.readPositional(sink.io, &.{buffer[0..@min(buffer.len, end - position)]}, position) catch |err|
+            return try self.ioFailure(err);
+        if (length == 0) return try self.ioFailure(error.TruncatedSource);
+        hasher.update(buffer[0..length]);
+        position += length;
+    }
+    return hasher.finalResult();
 }
 
 // Indexed stream output is hashed and forwarded, and file output reread, in chunks of this

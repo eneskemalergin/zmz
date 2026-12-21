@@ -400,36 +400,7 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
     if (reader.list_scopes[0] != null) self.contexts[0] = try self.captureAncestors(reader, 0);
     if (reader.list_scopes[1] != null) self.contexts[1] = try self.captureAncestors(reader, 1);
     if (self.counts[1] != 0 and self.contexts[1] == null) {
-        // Chromatograms listed in the index must follow an open spectrum list.
-        if (reader.active_list != .spectrum_list) return error.InvalidIndex;
-        if (self.counts[0] == 0) {
-            // A spectrum list that still holds a spectrum is the index's fault: it lists none.
-            reader.finishEmptySpectrumList() catch |err| switch (err) {
-                error.InvalidStructure => {
-                    self.capture(error.InvalidIndex, .index, .none);
-                    return error.InvalidIndex;
-                },
-                else => |other| return other,
-            };
-        } else {
-            const last = self.entry_list.items[self.counts[0] - 1].span();
-            const context = self.contexts[0] orelse return error.InvalidIndex;
-            const span = last.end - last.start;
-            if (span > self.options.record_span_bytes) return try self.limitError(.record_span_bytes, self.options.record_span_bytes, span);
-            var fragment = FragmentInput.init(
-                self,
-                context.prefix,
-                last.start,
-                span,
-                &.{},
-                try self.fragmentBuffer(context.prefix.len + span),
-            );
-            reader.resumeFollowingList(&fragment.interface, context.ancestors, last.start, context.prefix.len) catch |err| {
-                self.failure = reader.diagnostic();
-                if (self.failure) |*report| report.translate(last.start, span, context.prefix.len);
-                return try self.inputError(&fragment, err);
-            };
-        }
+        try self.findChromatogramList(reader);
         self.contexts[1] = try self.captureAncestors(reader, 1);
     }
     const source_header = &reader.header;
@@ -441,6 +412,34 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
             }
         } else if (self.counts[k] != 0) return error.InvalidIndex;
     }
+}
+
+// Reads on from the last spectrum the index lists to the chromatogram list after it, for the index to
+// know where the list opens.
+fn findChromatogramList(self: *IndexedReader, reader: *Engine) Error!void {
+    // Chromatograms listed in the index must follow an open spectrum list.
+    if (reader.active_list != .spectrum_list) return error.InvalidIndex;
+    if (self.counts[0] == 0) {
+        // A spectrum list that still holds a spectrum is the index's fault: it lists none.
+        return reader.finishEmptySpectrumList() catch |err| switch (err) {
+            error.InvalidStructure => {
+                self.capture(error.InvalidIndex, .index, .none);
+                return error.InvalidIndex;
+            },
+            else => |other| return other,
+        };
+    }
+    const last = self.entry_list.items[self.counts[0] - 1].span();
+    const context = self.contexts[0] orelse return error.InvalidIndex;
+    const span = last.end - last.start;
+    if (span > self.options.record_span_bytes) return try self.limitError(.record_span_bytes, self.options.record_span_bytes, span);
+    const buffer = try self.fragmentBuffer(context.prefix.len + span);
+    var fragment = FragmentInput.init(self, context.prefix, last.start, span, &.{}, buffer);
+    reader.resumeFollowingList(&fragment.interface, context.ancestors, last.start, context.prefix.len) catch |err| {
+        self.failure = reader.diagnostic();
+        if (self.failure) |*report| report.translate(last.start, span, context.prefix.len);
+        return try self.inputError(&fragment, err);
+    };
 }
 
 // The offset the file's footer gives for its index, or null without a footer in the tail.
