@@ -6,11 +6,11 @@
 //! would free its storage twice. It checks the XML rules reading depends on (tags and their
 //! attributes, names, nesting, entities and references, characters, namespace bindings, the
 //! declaration) and nothing about mzML: any root element, any structure. A `DOCTYPE` is refused,
-//! and names are ASCII only. Input in UTF-8, UTF-16, or declared ISO-8859-1 or US-ASCII is
-//! returned as UTF-8; spans count source bytes. Comments, processing instructions, and the XML
-//! declaration produce no events. Each event's slices last until the next call. The first failure
-//! sets `diagnostic()` and later calls return `FailedState`; a call made while another runs, as from
-//! the input reader or the allocator, returns `InvalidState` and leaves it unharmed.
+//! and names are ASCII only. Input in UTF-8, UTF-16, or declared ISO-8859-1 or US-ASCII is returned
+//! as UTF-8; spans count source bytes. Comments, processing instructions, and the XML declaration
+//! produce no events. Each event's slices last until the next call. The first failure sets
+//! `diagnostic()` and later calls return `FailedState`; a call made while another runs, as from the
+//! input reader or the allocator, returns `InvalidState` and leaves it unharmed.
 //!
 //! An `Event` is an element's start or end, or a run of its text. Start spans run from `<`
 //! through `>` (an empty element also yields an end event with an empty span just after its
@@ -20,8 +20,8 @@
 //! and produces no event.
 
 const std = @import("std");
-const xml = @import("../xml/mzml_adapter.zig");
 const zlib = @import("../binary/zlib.zig");
+const xml = @import("../xml/mzml_adapter.zig");
 const Diagnostic = @import("diagnostic.zig");
 const model = @import("model.zig");
 const schema = @import("schema.zig");

@@ -128,7 +128,8 @@ const KIND_NAMES = blk: {
 const KIND_SLOT_BITS = 9;
 
 fn kindSlot(name: []const u8, multiplier: u32) usize {
-    const key = @as(u32, @truncate(name.len)) | @as(u32, name[0]) << 8 | @as(u32, name[name.len / 2]) << 16 | @as(u32, name[name.len - 1]) << 24;
+    const key = @as(u32, @truncate(name.len)) | @as(u32, name[0]) << 8 |
+        @as(u32, name[name.len / 2]) << 16 | @as(u32, name[name.len - 1]) << 24;
     return (key *% multiplier) >> (32 - KIND_SLOT_BITS);
 }
 

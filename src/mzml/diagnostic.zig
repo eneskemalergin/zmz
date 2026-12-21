@@ -8,17 +8,18 @@
 //! readers, writer, and `DecodedArrays` build reports with them.
 
 const std = @import("std");
+const diagnostic_id = @import("../diagnostic_id.zig");
 const cv = @import("../cv/source.zig");
+const Gzip = @import("../binary/zlib.zig").gzip.Decompressor;
 const xml = @import("../xml/mzml_adapter.zig");
 const model = @import("model.zig");
-const Gzip = @import("../binary/zlib.zig").gzip.Decompressor;
 const StreamReader = @import("stream_reader.zig").StreamReader;
 const IndexedReader = @import("indexed_reader.zig");
 const Writer = @import("writer.zig");
 
 const Diagnostic = @This();
 
-pub const Id = @import("../diagnostic_id.zig").Id;
+pub const Id = diagnostic_id.Id;
 
 pub const Operation = enum {
     read_event,

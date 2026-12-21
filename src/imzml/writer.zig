@@ -51,7 +51,7 @@ pub const Options = struct {
 pub const Error = MzmlWriter.Error || External.Error || std.Io.Writer.Error || std.mem.Allocator.Error ||
     error{ TypeMismatch, ConflictingParameter, RepeatedArray, LengthOverflow };
 
-/// The `cv` entry added to a `cvList` that declares no imaging vocabulary.
+// The `cv` entry added to a `cvList` that declares no imaging vocabulary.
 const VOCABULARY = [_]model.Attribute{
     .{ .name = "id", .value = "IMS" },
     .{ .name = "fullName", .value = "Mass Spectrometry Imaging Ontology" },
@@ -77,12 +77,17 @@ phase: enum { initial, header, spectra, done } = .initial,
 // The failure that stopped the writer, and the last call this writer refused itself.
 failure: ?Diagnostic = null,
 refusal: ?Diagnostic = null,
-/// Set while a public call runs, so that a call made from the caller's code it runs is refused.
+// Set while a public call runs, so that a call made from the caller's code it runs is refused.
 active: bool = false,
 
 /// Takes the document's file writer, at offset zero of an empty file, and the binary file's
 /// writer. Nothing is written until `writeHeader`. Call deinit even after a failure.
-pub fn init(allocator: std.mem.Allocator, document: *std.Io.File.Writer, binary: *std.Io.Writer, options: Options) (std.mem.Allocator.Error || error{InvalidOptions})!Writer {
+pub fn init(
+    allocator: std.mem.Allocator,
+    document: *std.Io.File.Writer,
+    binary: *std.Io.Writer,
+    options: Options,
+) (std.mem.Allocator.Error || error{InvalidOptions})!Writer {
     if (options.checksum == .sha256) return error.InvalidOptions;
     const id = options.uuid orelse random: {
         var bytes: [16]u8 = undefined;
@@ -305,8 +310,8 @@ fn term(accession: cv.Accession, name: []const u8, value: ?[]const u8) cv.Entry 
     return .{ .cv = .{ .cv_ref = "IMS", .accession = accession, .name = name, .value = value } };
 }
 
-// The children of a spectrum with `position` on its first scan, in place of the position given there,
-// or in a scan list of its own when it has none.
+// The children of a spectrum with `position` on its first scan, in place of the position given
+// there, or in a scan list of its own when it has none.
 fn withPosition(arena: std.mem.Allocator, node: model.Node, groups: []const cv.Group, position: parameters.Position) Error![]model.Node {
     const accessions = [_]cv.Accession{ Terms.POSITION_X, Terms.POSITION_Y, Terms.POSITION_Z };
     const names = [_][]const u8{ "position x", "position y", "position z" };
@@ -357,8 +362,8 @@ const Places = struct {
     shared: ?struct { index: usize, place: External } = null,
 };
 
-// Gives one array its place, and tells whether its bytes go to the file: all but a continuous pair's
-// repeated m/z array.
+// Gives one array its place, and tells whether its bytes go to the file: all but a continuous
+// pair's repeated m/z array.
 fn placeArray(
     self: *const Writer,
     arena: std.mem.Allocator,
@@ -424,8 +429,8 @@ fn withPlace(
         added[count] = .{ .cv = .{ .cv_ref = "MS", .accession = .{ .raw = none.accession }, .name = none.name } };
         count += 1;
     }
-    // External data that says true is kept wherever it is; any other value is replaced on the array,
-    // or refused when it comes through a group.
+    // External data that says true is kept wherever it is; any other value is replaced on the
+    // array, or refused when it comes through a group.
     const stated = if (declared.external_data) |param| cv.parseBoolean(param.value) catch false else false;
     if (!stated) {
         added[count] = term(Terms.EXTERNAL_DATA, "external data", "true");
@@ -590,7 +595,10 @@ fn fail(self: *Writer, err: Error, operation: Diagnostic.Operation, file: Diagno
 // A failure of the mzML writer, which stops it whatever the cause, and so stops this writer.
 fn failDocument(self: *Writer, err: MzmlWriter.Error, operation: Diagnostic.Operation) Error!noreturn {
     if (self.failure == null) {
-        self.failure = if (self.inner.diagnostic()) |report| Diagnostic.ofDocument(report, operation) else Diagnostic.init(err, operation, .document, .none);
+        self.failure = if (self.inner.diagnostic()) |report|
+            Diagnostic.ofDocument(report, operation)
+        else
+            Diagnostic.init(err, operation, .document, .none);
         if (operation == .write_record) self.failure.?.record = .of(.spectrum, self.spectra);
     }
     return err;

@@ -11,43 +11,43 @@ const std = @import("std");
 const text_table = @import("text_table.zig");
 const hashOf = text_table.hashOf;
 
-/// IDs per block; a block starts with a whole ID, so a lookup decodes at most this many.
+// IDs per block; a block starts with a whole ID, so a lookup decodes at most this many.
 const BLOCK = 16;
-/// Integers an ID may hold and still be stored as changes.
+// Integers an ID may hold and still be stored as changes.
 const MAX_NUMBERS = 8;
-/// Digits an integer may have: any 18-digit value, and any difference of two, fits an i64.
+// Digits an integer may have: any 18-digit value, and any difference of two, fits an i64.
 const MAX_DIGITS = 18;
 
 const WHOLE: u8 = 0;
 const CHANGES: u8 = 1;
 
 pub const IdIndex = struct {
-    /// Encoded IDs in insertion order.
+    // Encoded IDs in insertion order.
     encoded: std.ArrayList(u8) = .empty,
-    /// Where each block starts in `encoded`.
+    // Where each block starts in `encoded`.
     blocks: std.ArrayList(u64) = .empty,
     table: text_table.PositionTable = .{},
-    /// The last ID added, the template for the next.
+    // The last ID added, the template for the next.
     previous: std.ArrayList(u8) = .empty,
-    /// The last ID's integers, or null when it has none usable (see `numbersOf`).
+    // The last ID's integers, or null when it has none usable (see `numbersOf`).
     previous_numbers: ?Numbers = null,
     longest: usize = 0,
-    /// Decoding space: the decoder's template, then a decoded ID, each `longest` bytes.
+    // Decoding space: the decoder's template, then a decoded ID, each `longest` bytes.
     scratch: std.ArrayList(u8) = .empty,
-    /// The decoder after the last decoded position, whose template is in `scratch`; reused when
-    /// the next decode is later in the same block.
+    // The decoder after the last decoded position, whose template is in `scratch`; reused when
+    // the next decode is later in the same block.
     decoder: Decoder = .{ .offset = 0 },
     decoded: ?usize = null,
-    /// The integers of the ID last prepared, when it can be stored as changes.
+    // The integers of the ID last prepared, when it can be stored as changes.
     prepared_numbers: Numbers = undefined,
 
-    /// How an ID would be stored if it were added next; from `prepare`, valid until the index
-    /// changes or prepares another ID.
+    // How an ID would be stored if it were added next; from `prepare`, valid until the index
+    // changes or prepares another ID.
     pub const Prepared = struct {
         position: usize,
         hash: u32,
         changes: bool,
-        /// Bytes the ID adds to the encoded list.
+        // Bytes the ID adds to the encoded list.
         length: usize,
     };
 
@@ -78,10 +78,10 @@ pub const IdIndex = struct {
         };
     }
 
-    /// Adds an ID prepared at this state at the next position, or returns `DuplicateId` when this
-    /// index already holds it and `LimitExceeded` when its table has no room for it within the
-    /// search bound. Capacity comes first, so any failure but `LimitExceeded`, which ends the
-    /// index's use, leaves it unchanged.
+    // Adds an ID prepared at this state at the next position, or returns `DuplicateId` when this
+    // index already holds it and `LimitExceeded` when its table has no room for it within the
+    // search bound. Capacity comes first, so any failure but `LimitExceeded`, which ends the
+    // index's use, leaves it unchanged.
     pub fn add(self: *IdIndex, allocator: std.mem.Allocator, id: []const u8, prepared: Prepared) AddError!void {
         const position = self.count();
         std.debug.assert(prepared.position == position and position < std.math.maxInt(u32));
@@ -125,28 +125,28 @@ pub const IdIndex = struct {
         self.longest = longest;
     }
 
-    /// The IDs to make room for when an index of `held` is full and about `coming` more follow: at
-    /// least an eighth of those it has, since each growth moves them all, and at most three times as
-    /// many, since a guess that is too high is held for nothing.
+    // The IDs to make room for when an index of `held` is full and about `coming` more follow: at
+    // least an eighth of those it has, since each growth moves them all, and at most three times as
+    // many, since a guess that is too high is held for nothing.
     pub fn roomFor(held: usize, coming: u64) usize {
         return std.math.clamp(coming, held / 8, held * 3) + 8;
     }
 
-    /// Makes room to find `more` IDs, when the caller can tell about how many are coming, so they
-    /// are not moved again and again as the table grows. The failures are as in `add`.
+    // Makes room to find `more` IDs, when the caller can tell about how many are coming, so they
+    // are not moved again and again as the table grows. The failures are as in `add`.
     pub fn expect(self: *IdIndex, allocator: std.mem.Allocator, more: usize) error{ OutOfMemory, LimitExceeded }!void {
         try self.blocks.ensureTotalCapacityPrecise(allocator, (self.count() + more) / BLOCK + 1);
         try self.table.expect(allocator, self.count() + more);
     }
 
-    /// Gives back the room left for more IDs, once all are added. `LimitExceeded` is as in `add`.
+    // Gives back the room left for more IDs, once all are added. `LimitExceeded` is as in `add`.
     pub fn trim(self: *IdIndex, allocator: std.mem.Allocator) error{LimitExceeded}!void {
         self.encoded.shrinkAndFree(allocator, self.encoded.items.len);
         self.blocks.shrinkAndFree(allocator, self.blocks.items.len);
         try self.table.trim(allocator);
     }
 
-    /// Returns the position of an ID, or null when this index does not hold it.
+    // Returns the position of an ID, or null when this index does not hold it.
     pub fn find(self: *IdIndex, id: []const u8) ?u32 {
         return switch (self.table.search(hashOf(id), Query{ .index = self, .id = id })) {
             .position => |position| position,
@@ -154,7 +154,7 @@ pub const IdIndex = struct {
         };
     }
 
-    /// Decodes the ID at a position into `out`, which holds at least `longest` bytes.
+    // Decodes the ID at a position into `out`, which holds at least `longest` bytes.
     pub fn idAt(self: *IdIndex, position: usize, out: []u8) []const u8 {
         std.debug.assert(position < self.count() and out.len >= self.longest);
         const template = self.scratch.allocatedSlice()[0..self.longest];
@@ -169,8 +169,8 @@ pub const IdIndex = struct {
         return self.decoder.render(template, out);
     }
 
-    /// Decodes the ID at a position into this index's scratch; valid until the next call that
-    /// decodes or adds.
+    // Decodes the ID at a position into this index's scratch; valid until the next call that
+    // decodes or adds.
     pub fn get(self: *IdIndex, position: usize) []const u8 {
         return self.idAt(position, self.scratch.allocatedSlice()[self.longest..][0..self.longest]);
     }
@@ -185,7 +185,7 @@ pub const IdIndex = struct {
     };
 };
 
-/// An ID's integers and where their digit runs start and end, in order.
+// An ID's integers and where their digit runs start and end, in order.
 const Numbers = struct { values: [MAX_NUMBERS]u64, starts: [MAX_NUMBERS]u32, ends: [MAX_NUMBERS]u32, len: usize };
 
 // Decodes IDs one after another from a block start; `template` holds the last whole ID.
@@ -193,7 +193,7 @@ const Decoder = struct {
     offset: usize,
     template_len: usize = 0,
     numbers: ?Numbers = null,
-    /// The template's own integers, so an unchanged one is copied instead of formatted.
+    // The template's own integers, so an unchanged one is copied instead of formatted.
     template_values: [MAX_NUMBERS]u64 = undefined,
     whole: bool = true,
 

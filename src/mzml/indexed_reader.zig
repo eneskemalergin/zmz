@@ -19,7 +19,6 @@ const seekable = @import("../input.zig");
 
 const IndexedReader = @This();
 
-/// Immutable bytes or a regular-file handle, borrowed until `deinit`.
 pub const Source = seekable.Source;
 
 pub const Policy = enum { rebuild, open_embedded };
@@ -172,27 +171,6 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     return self;
 }
 
-// Input buffer size for the source file and, at most, for a fragment.
-const BUFFER_BYTES = 64 * 1024;
-// Input buffer size when only the source's header is read.
-const HEADER_BUFFER_BYTES = 32 * 1024;
-
-// A buffer for `len` bytes of input, or for part of them at a time when they are more than
-// BUFFER_BYTES. Its size is a power of two, so records of about one size share one buffer.
-fn fragmentBuffer(self: *IndexedReader, len: usize) Error![]u8 {
-    const wanted = @max(4, @min(BUFFER_BYTES, len));
-    if (self.fragment_buffer.len < wanted) {
-        self.releaseFragmentBuffer();
-        self.fragment_buffer = try self.allocator.alloc(u8, std.math.ceilPowerOfTwoAssert(usize, @max(4096, wanted)));
-    }
-    return self.fragment_buffer[0..wanted];
-}
-
-fn releaseFragmentBuffer(self: *IndexedReader) void {
-    self.allocator.free(self.fragment_buffer);
-    self.fragment_buffer = &.{};
-}
-
 /// Leaves the source and returned records alive.
 pub fn deinit(self: *IndexedReader) void {
     if (self.lookup_reader) |*reader| reader.deinit();
@@ -219,19 +197,6 @@ pub fn entryAt(self: *IndexedReader, position: usize) ?Entry {
     var entry = self.spanAt(position);
     entry.id = self.ids[kindIndex(entry.kind)].idAt(entry.ordinal, self.entry_id.allocatedSlice());
     return entry;
-}
-
-// An entry without its ID.
-fn spanAt(self: *const IndexedReader, position: usize) Entry {
-    const stored = self.entry_list.items[position].span();
-    const chromatogram = position >= self.counts[0];
-    return .{
-        .kind = if (chromatogram) .chromatogram else .spectrum,
-        .id = &.{},
-        .ordinal = if (chromatogram) position - self.counts[0] else position,
-        .start = stored.start,
-        .end = stored.end,
-    };
 }
 
 /// Returns the header, valid until deinit. With `open_embedded`, list observed counts stay zero;
@@ -276,6 +241,40 @@ pub fn atDecoded(
     output: *DecodedArrays,
 ) Error!?owned.Record {
     return self.lookup(allocator, .{ .ordinal = .{ .kind = kind, .ordinal = ordinal } }, output);
+}
+
+// Input buffer size for the source file and, at most, for a fragment.
+const BUFFER_BYTES = 64 * 1024;
+// Input buffer size when only the source's header is read.
+const HEADER_BUFFER_BYTES = 32 * 1024;
+
+// A buffer for `len` bytes of input, or for part of them at a time when they are more than
+// BUFFER_BYTES. Its size is a power of two, so records of about one size share one buffer.
+fn fragmentBuffer(self: *IndexedReader, len: usize) Error![]u8 {
+    const wanted = @max(4, @min(BUFFER_BYTES, len));
+    if (self.fragment_buffer.len < wanted) {
+        self.releaseFragmentBuffer();
+        self.fragment_buffer = try self.allocator.alloc(u8, std.math.ceilPowerOfTwoAssert(usize, @max(4096, wanted)));
+    }
+    return self.fragment_buffer[0..wanted];
+}
+
+fn releaseFragmentBuffer(self: *IndexedReader) void {
+    self.allocator.free(self.fragment_buffer);
+    self.fragment_buffer = &.{};
+}
+
+// An entry without its ID.
+fn spanAt(self: *const IndexedReader, position: usize) Entry {
+    const stored = self.entry_list.items[position].span();
+    const chromatogram = position >= self.counts[0];
+    return .{
+        .kind = if (chromatogram) .chromatogram else .spectrum,
+        .id = &.{},
+        .ordinal = if (chromatogram) position - self.counts[0] else position,
+        .start = stored.start,
+        .end = stored.end,
+    };
 }
 
 // Charges an entry and its ID against the index budget and keeps the ID for addEntry. Each ID
@@ -414,8 +413,8 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
     }
 }
 
-// Reads on from the last spectrum the index lists to the chromatogram list after it, for the index to
-// know where the list opens.
+// Reads on from the last spectrum the index lists to the chromatogram list after it, for the index
+// to know where the list opens.
 fn findChromatogramList(self: *IndexedReader, reader: *Engine) Error!void {
     // Chromatograms listed in the index must follow an open spectrum list.
     if (reader.active_list != .spectrum_list) return error.InvalidIndex;
@@ -512,7 +511,8 @@ fn readEmbeddedEntries(
     var cursor = try xml.Cursor.init(self.allocator, input, limits.attributes, limits.attribute_bytes);
     defer cursor.deinit();
     errdefer |err| {
-        // An index fault keeps the XML rule broken at the stored offset, when one was, as its detail.
+        // An index fault keeps the XML rule broken at the stored offset, when one was, as its
+        // detail.
         self.capture(err, if (cursor.failure != null and err != error.InvalidIndex) .xml else .index, Diagnostic.xmlDetail(&cursor));
         self.failure.?.location = .{ .input_event = cursor.offset };
         self.failure.?.translate(index_start, self.size - index_start, prefix_length);
@@ -955,8 +955,8 @@ fn limitError(self: *IndexedReader, name: Diagnostic.Limit, maximum: usize, need
     return error.LimitExceeded;
 }
 
-// A failure of a kind's ID index, whose one limit is the steps a search takes. Out of line, as every
-// entry passes a call of it.
+// A failure of a kind's ID index, whose one limit is the steps a search takes. Out of line, as
+// every entry passes a call of it.
 noinline fn idError(self: *IndexedReader, err: IdIndex.AddError) Error!noreturn {
     if (err == error.LimitExceeded) return self.limitError(.id_search, text_table.MAX_STEPS, null);
     return err;

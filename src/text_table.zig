@@ -294,7 +294,8 @@ test "[property] - [text table]: every key is found at every length, wherever th
     // An allocator that may move or extend a block, and one that refuses to.
     var refusing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
     for ([_]std.mem.Allocator{ std.testing.allocator, std.heap.page_allocator, refusing.allocator() }) |allocator| {
-        // Anywhere, in the last slots, which wraps keys to the first ones, in the first, and in both.
+        // Anywhere, in the last slots, which wraps keys to the first ones, in the first, and in
+        // both.
         for ([_][2]u32{ .{ 0, std.math.maxInt(u32) }, .{ 0xff00_0000, 0xffff_ffff }, .{ 0, 0x00ff_ffff }, .{ 0xffff_0000, 0xffff_ffff } }, 0..) |range, shape| {
             var table: PositionTable = .{};
             defer table.deinit(allocator);

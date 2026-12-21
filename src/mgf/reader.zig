@@ -30,13 +30,22 @@ pub const Limits = struct {
 
 pub const Options = struct {
     limits: Limits = .{},
-    /// The decompressor whose `startReader` returned the input, kept in place while reading, so that
-    /// the diagnostic of a damaged gzip file, whose reads return `ReadFailed`, names the cause.
-    /// Ignored for other inputs.
+    /// The decompressor whose `startReader` returned the input, kept in place while reading, so
+    /// that the diagnostic of a damaged gzip file, whose reads return `ReadFailed`, names the
+    /// cause. Ignored for other inputs.
     gzip: ?*zlib.gzip.Decompressor = null,
 };
 
-pub const Error = error{ OutOfMemory, ReadFailed, LimitExceeded, InvalidStructure, TruncatedSource, UnsupportedEncoding, FailedState, InvalidState };
+pub const Error = error{
+    OutOfMemory,
+    ReadFailed,
+    LimitExceeded,
+    InvalidStructure,
+    TruncatedSource,
+    UnsupportedEncoding,
+    FailedState,
+    InvalidState,
+};
 
 const Part = struct {
     bytes: std.ArrayList(u8) = .empty,
@@ -75,15 +84,15 @@ stage: Stage = .start,
 head: Part = .{},
 current: Part = .{},
 tail: Part = .{},
-/// The number of the next line, and the input offset of the next unread byte.
+// The number of the next line, and the input offset of the next unread byte.
 line_number: u64 = 1,
 offset: u64 = 0,
-/// A line begun in the part's bytes at `pending` whose end is not read yet; `pending_cr` when its
-/// bytes end with a CR that an LF may still follow.
+// A line begun in the part's bytes at `pending` whose end is not read yet; `pending_cr` when its
+// bytes end with a CR that an LF may still follow.
 pending: ?usize = null,
 pending_cr: bool = false,
 failure: ?Diagnostic = null,
-/// Set while `header` or `next` runs, so that a call made from the caller's code it runs is refused.
+// Set while `header` or `next` runs, so that a call made from the caller's code it runs is refused.
 active: bool = false,
 
 // The largest `line_bytes` accepted: 1 GiB.
@@ -146,7 +155,6 @@ pub fn trailer(self: *Reader) *Block {
     return &self.tail.block;
 }
 
-/// The first failure of reading, if any.
 pub fn diagnostic(self: *const Reader) ?Diagnostic {
     return self.failure;
 }
@@ -267,8 +275,8 @@ fn addPeaks(self: *Reader, available: []const u8, position: usize) usize {
 }
 
 const RawLine = struct {
-    /// The text with a byte-order mark not yet removed, its start and end in the part's bytes,
-    /// the input offset of its first byte, and its line number.
+    // The text with a byte-order mark not yet removed, its start and end in the part's bytes,
+    // the input offset of its first byte, and its line number.
     text: []const u8,
     part_start: usize,
     line_end: usize,
@@ -413,7 +421,7 @@ fn addLine(self: *Reader, part: *Part, raw: RawLine) Error!Block.Kind {
     const line = stripBom(raw);
     if (part.builder.lines == self.options.limits.lines) {
         const limit = self.options.limits.lines;
-        return self.fail(error.LimitExceeded, raw.number, raw.input_offset, .{ .limit = .{ .name = .lines, .maximum = limit, .needed = limit + 1 } });
+        return self.limitError(.lines, limit, limit + 1, raw.number, raw.input_offset);
     }
     const text_start = raw.part_start + (raw.text.len - line.text.len);
     return part.builder.add(self.allocator, &part.params, line.text, @intCast(text_start), @intCast(raw.line_end));
@@ -425,13 +433,15 @@ fn copy(self: *Reader, which: Which, bytes: []const u8) Error!void {
 
 fn checkBudget(self: *Reader, which: Which, needed: usize, line: u64, offset: u64) Error!void {
     const budget = self.budgetOf(which);
-    if (needed > budget.bytes)
-        return self.fail(error.LimitExceeded, line, offset, .{ .limit = .{ .name = budget.name, .maximum = budget.bytes, .needed = needed } });
+    if (needed > budget.bytes) return self.limitError(budget.name, budget.bytes, needed, line, offset);
 }
 
 fn lineLimit(self: *Reader, needed: usize) Error {
-    const limit = self.options.limits.line_bytes;
-    return self.fail(error.LimitExceeded, self.line_number, self.offset, .{ .limit = .{ .name = .line_bytes, .maximum = limit, .needed = needed } });
+    return self.limitError(.line_bytes, self.options.limits.line_bytes, needed, self.line_number, self.offset);
+}
+
+fn limitError(self: *Reader, name: Diagnostic.Limit, maximum: usize, needed: usize, line: u64, offset: u64) Error {
+    return self.fail(error.LimitExceeded, line, offset, .{ .limit = .{ .name = name, .maximum = maximum, .needed = needed } });
 }
 
 fn advance(self: *Reader, bytes: usize) void {
@@ -453,7 +463,14 @@ fn guard(self: *Reader, result: Error!bool) Error!bool {
 }
 
 fn fail(self: *Reader, err: anytype, line: u64, offset: u64, detail: Diagnostic.Detail) @TypeOf(err) {
-    if (self.failure == null) self.failure = .{ .id = Diagnostic.idOf(err), .code = err, .operation = .read, .line = line, .offset = offset, .detail = detail };
+    if (self.failure == null) self.failure = .{
+        .id = Diagnostic.idOf(err),
+        .code = err,
+        .operation = .read,
+        .line = line,
+        .offset = offset,
+        .detail = detail,
+    };
     self.stage = .failed;
     return err;
 }

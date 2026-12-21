@@ -167,11 +167,14 @@ pub const Encoder = struct {
         try checkOptions(T, values.len, options, true);
         const bound = try wireBound(T, values.len, options.pipeline);
         const compressed = options.pipeline.compression() != .none;
-        if (!compressed and !options.pipeline.isNumpress()) return encodeWire(T, values, options, .{ .wire = &.{}, .transformed = &.{} }, null);
+        if (!compressed and !options.pipeline.isNumpress())
+            return encodeWire(T, values, options, .{ .wire = &.{}, .transformed = &.{} }, null);
         const output = try self.nextOutput();
         output.clearRetainingCapacity();
-        // A compressed output grows with what the compressor writes, mostly far less than its bound.
-        try output.ensureTotalCapacity(self.allocator, if (compressed) @min(compressBound(options.pipeline, bound), FIRST_BYTES) else bound);
+        // A compressed output grows with what the compressor writes, mostly far less than its
+        // bound.
+        const first = if (compressed) @min(compressBound(options.pipeline, bound), FIRST_BYTES) else bound;
+        try output.ensureTotalCapacity(self.allocator, first);
         if (!compressed) return encodeWire(T, values, options, .{ .wire = &.{}, .transformed = output.allocatedSlice()[0..bound] }, null);
         var writer: std.Io.Writer.Allocating = .fromArrayList(self.allocator, output);
         defer output.* = writer.toArrayList();

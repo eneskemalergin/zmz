@@ -535,6 +535,40 @@ pub fn findRelease(self: *const Vocabulary, version: []const u8) ?usize {
     return null;
 }
 
+/// A vocabulary `parseObo` built, with storage it owns until `deinit`.
+pub const Owned = struct {
+    allocator: std.mem.Allocator,
+    /// Holds the tables of `core` and `parsed`.
+    storage: obo.Storage,
+    core: Core,
+    parsed: Parsed,
+    vocabulary: Vocabulary,
+
+    pub fn deinit(self: *Owned) void {
+        const allocator = self.allocator;
+        allocator.free(self.storage);
+        allocator.destroy(self);
+    }
+};
+
+pub const ParseError = obo.Error;
+
+/// Parses an OBO 1.2 or 1.4 file of at most 32 MiB into tables that work as the bundled ones do,
+/// and keeps every `[Term]` stanza field as written. `identity` is kept as given, its strings
+/// borrowed: they must outlive the result. A nonempty `source_version` must equal the file's
+/// `data-version`. A cycle in `is_a` is an error.
+///
+/// Memory: the result holds about 1.7 times the file's size, in one block. While it parses, the
+/// call takes about 4 times it, result included and `bytes` not (measured on PSI-MS files).
+pub fn parseObo(allocator: std.mem.Allocator, bytes: []const u8, identity: Identity) ParseError!*Owned {
+    const owned = try allocator.create(Owned);
+    errdefer allocator.destroy(owned);
+    owned.allocator = allocator;
+    owned.storage = try obo.parse(allocator, bytes, identity, &owned.core, &owned.parsed);
+    owned.vocabulary = .{ .identity = identity, .core = &owned.core, .tiers = .{ .parsed = &owned.parsed } };
+    return owned;
+}
+
 fn target(self: *const Vocabulary, value: u32) Target {
     if (value & EXTERNAL != 0) return .{ .id = self.core.externals.get(value & ~EXTERNAL), .term = null };
     const found = self.term(value);
@@ -560,40 +594,6 @@ fn historyTables(self: *const Vocabulary) ?*const History {
         .bundled => |index| if (generated_data.HISTORIES[index]) |*found| found else null,
         .parsed => null,
     };
-}
-
-/// A vocabulary `parseObo` built, with storage it owns until `deinit`.
-pub const Owned = struct {
-    allocator: std.mem.Allocator,
-    /// Holds the tables of `core` and `parsed`.
-    storage: obo.Storage,
-    core: Core,
-    parsed: Parsed,
-    vocabulary: Vocabulary,
-
-    pub fn deinit(self: *Owned) void {
-        const allocator = self.allocator;
-        allocator.free(self.storage);
-        allocator.destroy(self);
-    }
-};
-
-pub const ParseError = obo.Error;
-
-/// Parses an OBO 1.2 or 1.4 file of at most 32 MiB into tables that work as the bundled ones do, and
-/// keeps every `[Term]` stanza field as written. `identity` is kept as given, its strings borrowed:
-/// they must outlive the result. A nonempty `source_version` must equal the file's `data-version`. A
-/// cycle in `is_a` is an error.
-///
-/// Memory: the result holds about 1.7 times the file's size, in one block. While it parses, the
-/// call takes about 4 times it, result included and `bytes` not (measured on PSI-MS files).
-pub fn parseObo(allocator: std.mem.Allocator, bytes: []const u8, identity: Identity) ParseError!*Owned {
-    const owned = try allocator.create(Owned);
-    errdefer allocator.destroy(owned);
-    owned.allocator = allocator;
-    owned.storage = try obo.parse(allocator, bytes, identity, &owned.core, &owned.parsed);
-    owned.vocabulary = .{ .identity = identity, .core = &owned.core, .tiers = .{ .parsed = &owned.parsed } };
-    return owned;
 }
 
 const Walk = struct {

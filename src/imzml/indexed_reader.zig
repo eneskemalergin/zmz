@@ -28,7 +28,6 @@ const Position = parameters.Position;
 
 const IndexedReader = @This();
 
-/// Immutable bytes or a regular-file handle.
 pub const Source = seekable.Source;
 
 pub const Options = struct {
@@ -96,7 +95,7 @@ metadata: ?owned.Header = null,
 // The mzML index of the document, built by the first `record` call.
 records: ?MzmlIndex = null,
 failure: ?Diagnostic = null,
-/// Set while a read or `record` runs, so that one made from the allocator it calls is refused.
+// Set while a read or `record` runs, so that one made from the allocator it calls is refused.
 active: bool = false,
 
 /// Reads the document once and opens the binary file. A spectrum whose position cannot be read,
@@ -176,7 +175,8 @@ pub fn buildWithDiagnostic(
             const declared = if (source_header.spectrum_list) |list| list.declared_count else null;
             const end = spectrum.node.end_offset;
             const more = moreRows(self.rows.len, declared, end - first, seekable.size(document, stamp) -| end);
-            try self.rows.setCapacity(allocator, self.rows.len + @min(more, options.records - self.rows.len, options.index_bytes / ROW_BYTES - self.rows.len));
+            const allowed = @min(options.records, options.index_bytes / ROW_BYTES) - self.rows.len;
+            try self.rows.setCapacity(allocator, self.rows.len + @min(more, allowed));
         }
         self.rows.appendAssumeCapacity(row);
     }
@@ -241,12 +241,12 @@ pub fn position(self: *const IndexedReader, at: usize) ?Position {
 /// binary file or `at` is past the end.
 pub fn place(self: *const IndexedReader, at: usize, role: Role) ?External {
     if (at >= self.rows.len) return null;
-    const flags = self.rows.items(.flags)[at];
-    const kind: Kind, const offset: u64, const values: u32, const encoded: u32 = switch (role) {
-        .mz => .{ self.rows.items(.mz_kind)[at], self.rows.items(.mz_offset)[at], self.rows.items(.mz_count)[at], self.rows.items(.mz_encoded)[at] },
-        .intensity => .{ self.rows.items(.intensity_kind)[at], self.rows.items(.intensity_offset)[at], self.rows.items(.intensity_count)[at], self.rows.items(.intensity_encoded)[at] },
+    const row = self.rows.get(at);
+    const present, const kind, const offset, const values, const encoded = switch (role) {
+        .mz => .{ row.flags.mz, row.mz_kind, row.mz_offset, row.mz_count, row.mz_encoded },
+        .intensity => .{ row.flags.intensity, row.intensity_kind, row.intensity_offset, row.intensity_count, row.intensity_encoded },
     };
-    if (!(if (role == .mz) flags.mz else flags.intensity)) return null;
+    if (!present) return null;
     return .{
         .offset = offset,
         .count = values,
@@ -307,7 +307,10 @@ pub fn record(self: *IndexedReader, allocator: std.mem.Allocator, at: usize) Err
         self.records = records;
     }
     return self.records.?.at(allocator, .spectrum, at) catch |err| {
-        self.failure = if (self.records.?.diagnostic()) |report| Diagnostic.ofDocument(report, .lookup) else Diagnostic.init(err, .lookup, .document, .none);
+        self.failure = if (self.records.?.diagnostic()) |report|
+            Diagnostic.ofDocument(report, .lookup)
+        else
+            Diagnostic.init(err, .lookup, .document, .none);
         return @as(Error!?owned.Record, err);
     };
 }
@@ -362,9 +365,10 @@ fn matches(self: *const IndexedReader, wanted: Position) []const u32 {
     return self.order[range[0]..range[1]];
 }
 
-// Rows to make room for when `held` are full and one more spectrum ends `taken` bytes after the first
-// began, with `left` bytes after it: SAMPLE at first, then for all that are to come. The spectra of
-// an image are much alike, so SAMPLE of them tell, and rows are copied whenever the list grows.
+// Rows to make room for when `held` are full and one more spectrum ends `taken` bytes after the
+// first began, with `left` bytes after it: SAMPLE at first, then for all that are to come. The
+// spectra of an image are much alike, so SAMPLE of them tell, and rows are copied whenever the list
+// grows.
 fn moreRows(held: usize, declared: ?usize, taken: u64, left: u64) usize {
     if (held == 0) return @max(1, @min(declared orelse SAMPLE, SAMPLE));
     return @max(held / 8, seekable.recordsToCome(held + 1, declared, taken, left)) + 1;
@@ -458,7 +462,9 @@ fn rowOf(spectrum: model.Record, groups: []const cv.Group, failure: *?Diagnostic
 }
 
 fn limit(failure: *?Diagnostic, name: Diagnostic.Limit, maximum: usize, needed: ?usize) error{LimitExceeded}!noreturn {
-    failure.* = Diagnostic.init(error.LimitExceeded, .build_index, .document, .{ .limit = .{ .name = name, .maximum = maximum, .needed = needed } });
+    failure.* = Diagnostic.init(error.LimitExceeded, .build_index, .document, .{
+        .limit = .{ .name = name, .maximum = maximum, .needed = needed },
+    });
     return error.LimitExceeded;
 }
 

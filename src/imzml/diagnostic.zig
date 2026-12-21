@@ -2,12 +2,13 @@
 //! gone. IDs are shared with every format (`diagnostic_id.zig`).
 
 const std = @import("std");
+const diagnostic_id = @import("../diagnostic_id.zig");
 const MzmlDiagnostic = @import("../mzml/diagnostic.zig");
 const Uuid = @import("uuid.zig").Uuid;
 
 const Diagnostic = @This();
 
-pub const Id = @import("../diagnostic_id.zig").Id;
+pub const Id = diagnostic_id.Id;
 
 /// What was being done when it failed.
 pub const Operation = enum { open, read_header, read_record, read_array, verify, build_index, lookup, write_header, write_record, finish };

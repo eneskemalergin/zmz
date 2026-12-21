@@ -69,7 +69,8 @@ pub const Image = struct {
     dimension_x: ?model.Number = null,
     dimension_y: ?model.Number = null,
     pixel_size_x: ?model.Number = null,
-    /// A file older than imzML 1.1.1 may hold another quantity under this term (`Terms.PIXEL_SIZE_Y`).
+    /// A file older than imzML 1.1.1 may hold another quantity under this term
+    /// (`Terms.PIXEL_SIZE_Y`).
     pixel_size_y: ?model.Number = null,
 };
 

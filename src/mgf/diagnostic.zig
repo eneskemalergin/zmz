@@ -3,11 +3,12 @@
 //! a byte offset from the start of the input.
 
 const std = @import("std");
+const diagnostic_id = @import("../diagnostic_id.zig");
 const Gzip = @import("../binary/zlib.zig").gzip.Decompressor;
 
 const Diagnostic = @This();
 
-pub const Id = @import("../diagnostic_id.zig").Id;
+pub const Id = diagnostic_id.Id;
 
 /// What was being done when it failed.
 pub const Operation = enum { read, interpret, write, index };

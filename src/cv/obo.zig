@@ -1,13 +1,13 @@
 //! Parses OBO 1.2 and 1.4 files into `Vocabulary` tables. Internal: `Vocabulary.parseObo` and the
 //! vocabulary generator call it.
 //!
-//! Lines may continue with a trailing backslash; `!` starts a comment outside quotes, which ends with
-//! its line even after a backslash, and is refused inside braces and brackets; values keep their
-//! escaped spelling in the source fields and are decoded in the modeled ones. `[Term]` stanzas become
-//! terms, `[Typedef]` stanzas only reserve their IDs, and other stanzas are refused. Terms are
-//! sorted by accession bytes, parents and relation targets become table positions (or external
-//! identifiers when the file has no such term), and the ancestor closure is computed, refusing a
-//! cycle in `is_a`.
+//! Lines may continue with a trailing backslash; `!` starts a comment outside quotes, which ends
+//! with its line even after a backslash, and is refused inside braces and brackets; values keep
+//! their escaped spelling in the source fields and are decoded in the modeled ones. `[Term]`
+//! stanzas become terms, `[Typedef]` stanzas only reserve their IDs, and other stanzas are refused.
+//! Terms are sorted by accession bytes, parents and relation targets become table positions (or
+//! external identifiers when the file has no such term), and the ancestor closure is computed,
+//! refusing a cycle in `is_a`.
 
 const std = @import("std");
 const TextTable = @import("../text_table.zig").TextTable;
@@ -423,12 +423,13 @@ const Tables = struct {
             self.synonyms.close();
             for (record.xrefs) |text| self.xrefs.append(text);
             self.xrefs.close();
-            inline for (.{ .{ record.alternate_ids, &self.alternate_ids }, .{ record.replaced_by, &self.replaced_by }, .{ record.consider, &self.consider } }) |pair| {
-                for (pair[0]) |identifier| {
-                    pair[1].append(@intCast(self.identifiers.count()));
+            inline for (.{ "alternate_ids", "replaced_by", "consider" }) |name| {
+                const list = &@field(self, name);
+                for (@field(record, name)) |identifier| {
+                    list.append(@intCast(self.identifiers.count()));
                     self.identifiers.append(identifier);
                 }
-                pair[1].close();
+                list.close();
             }
             for (record.fields) |field| {
                 self.fields.append(@intCast(self.tags.count()));

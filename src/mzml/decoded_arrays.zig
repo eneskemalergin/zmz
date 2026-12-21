@@ -240,16 +240,16 @@ pub fn complete(self: *DecodedArrays) void {
     self.ready = true;
 }
 
-/// Sets the role of the array being decoded, for a reader that meets the array's type term only
-/// after its binary element.
+// Sets the role of the array being decoded, for a reader that meets the array's type term only
+// after its binary element.
 pub fn setRole(self: *DecodedArrays, role: model.ArrayRole) void {
     self.outputs.items[self.count - 1].role = role;
 }
 
-/// Adds one array of `length` values whose bytes the caller fills, sized under both limits as an
-/// array read from text is, and returns those bytes: little-endian values of `encoding.primitive`,
-/// undefined until filled. `encoding` describes the array as `get` reports it; its text counts
-/// are zero.
+// Adds one array of `length` values whose bytes the caller fills, sized under both limits as an
+// array read from text is, and returns those bytes: little-endian values of `encoding.primitive`,
+// undefined until filled. `encoding` describes the array as `get` reports it; its text counts
+// are zero.
 pub fn beginValues(
     self: *DecodedArrays,
     encoding: model.Encoding,
@@ -267,8 +267,8 @@ pub fn beginValues(
     return std.mem.sliceAsBytes(output.words.items)[0..output.bytes];
 }
 
-/// Scratch of exactly `bytes` bytes for one array's compressed payload, bounded by `array_bytes`
-/// (`LimitExceeded`) and valid until the next decode call or `releaseScratch`.
+// Scratch of exactly `bytes` bytes for one array's compressed payload, bounded by `array_bytes`
+// (`LimitExceeded`) and valid until the next decode call or `releaseScratch`.
 pub fn payloadScratch(self: *DecodedArrays, bytes: usize) Error![]u8 {
     if (bytes > self.options.array_bytes) return self.limitError(.array_bytes, self.options.array_bytes, bytes);
     self.gathered.clearRetainingCapacity();
@@ -277,9 +277,41 @@ pub fn payloadScratch(self: *DecodedArrays, bytes: usize) Error![]u8 {
     return self.gathered.items;
 }
 
-/// Frees payload scratch that grew past what is kept between arrays.
+// Frees payload scratch that grew past what is kept between arrays.
 pub fn releaseScratch(self: *DecodedArrays) void {
     if (self.gathered.capacity > RETAINED_BYTES) self.gathered.clearAndFree(self.allocator);
+}
+
+// Records the owner's buffers before a decode call sizes any array. Text retained by the
+// caller was live when the call started, so it cannot lie in a buffer allocated during the call,
+// and checking it against this list finds every overlap.
+pub fn snapshotRanges(self: *DecodedArrays) std.mem.Allocator.Error!void {
+    self.ranges.clearRetainingCapacity();
+    try self.ranges.ensureTotalCapacity(self.allocator, self.outputs.items.len + 3);
+    for ([_][]u8{ self.window.allocatedSlice(), self.gathered.allocatedSlice(), self.unpacked.allocatedSlice() }) |buffer|
+        self.addRange(buffer);
+    for (self.outputs.items) |output| self.addRange(std.mem.sliceAsBytes(output.words.allocatedSlice()));
+    std.mem.sort(Range, self.ranges.items, {}, struct {
+        fn less(_: void, a: Range, b: Range) bool {
+            return a.start < b.start;
+        }
+    }.less);
+}
+
+pub fn decodeRetained(
+    self: *DecodedArrays,
+    node: model.Node,
+    default_length: ?usize,
+    groups: []const cv.Group,
+    source_position: usize,
+) Error!void {
+    self.position = source_position;
+    const retained = if (node.child(.binary)) |binary| binary.text else null;
+    // Text kept in this owner's storage would be freed or overwritten as arrays are sized.
+    if (retained) |bytes| if (self.ownsBytes(bytes)) return error.OverlappingBuffers;
+    try self.beginArray(node, default_length, groups, source_position);
+    var source = RetainedText{ .text = retained orelse return error.PayloadNotRetained };
+    try self.decodeText(&source);
 }
 
 // The most a Zstandard payload buffer keeps between arrays; one that grew past it for an outlier
@@ -304,22 +336,6 @@ fn decodeNodes(self: *DecodedArrays, nodes: []const model.Node, default_length: 
 }
 
 const Range = struct { start: usize, end: usize };
-
-// Records the owner's buffers before a decode call sizes any array. Text retained by the
-// caller was live when the call started, so it cannot lie in a buffer allocated during the call,
-// and checking it against this list finds every overlap.
-pub fn snapshotRanges(self: *DecodedArrays) std.mem.Allocator.Error!void {
-    self.ranges.clearRetainingCapacity();
-    try self.ranges.ensureTotalCapacity(self.allocator, self.outputs.items.len + 3);
-    for ([_][]u8{ self.window.allocatedSlice(), self.gathered.allocatedSlice(), self.unpacked.allocatedSlice() }) |buffer|
-        self.addRange(buffer);
-    for (self.outputs.items) |output| self.addRange(std.mem.sliceAsBytes(output.words.allocatedSlice()));
-    std.mem.sort(Range, self.ranges.items, {}, struct {
-        fn less(_: void, a: Range, b: Range) bool {
-            return a.start < b.start;
-        }
-    }.less);
-}
 
 fn addRange(self: *DecodedArrays, bytes: []const u8) void {
     if (bytes.len == 0) return;
@@ -350,22 +366,6 @@ fn keepReport(self: *DecodedArrays, err: anyerror) void {
     report.element = .binary_data_array;
     report.array_position = self.position;
     self.report = report;
-}
-
-pub fn decodeRetained(
-    self: *DecodedArrays,
-    node: model.Node,
-    default_length: ?usize,
-    groups: []const cv.Group,
-    source_position: usize,
-) Error!void {
-    self.position = source_position;
-    const retained = if (node.child(.binary)) |binary| binary.text else null;
-    // Text kept in this owner's storage would be freed or overwritten as arrays are sized.
-    if (retained) |bytes| if (self.ownsBytes(bytes)) return error.OverlappingBuffers;
-    try self.beginArray(node, default_length, groups, source_position);
-    var source = RetainedText{ .text = retained orelse return error.PayloadNotRetained };
-    try self.decodeText(&source);
 }
 
 const RetainedText = struct {
@@ -599,7 +599,14 @@ fn gatherText(self: *DecodedArrays, source: anytype) !void {
         self.unpacked.items.len = bound;
     }
     switch (output.encoding.decodedPrimitive()) {
-        inline else => |kind| arrays.decodeWireWith(kind.Type(), output.values(kind.Type()), wire, pipeline, self.unpacked.items, decoder) catch |err| {
+        inline else => |kind| arrays.decodeWireWith(
+            kind.Type(),
+            output.values(kind.Type()),
+            wire,
+            pipeline,
+            self.unpacked.items,
+            decoder,
+        ) catch |err| {
             // Only on this error path: decode again for the length of a payload that ended short.
             const short = if (err == error.DecodedSizeMismatch and pipeline == .zstd)
                 if (decoder.decode(std.mem.sliceAsBytes(output.words.items)[0..output.bytes], wire)) |decoded| decoded.len else |_| null

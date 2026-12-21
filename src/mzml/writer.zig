@@ -6,6 +6,8 @@
 //! sticky: the first sets `diagnostic()` and later calls return `FailedState`, and partial output
 //! is never a complete document. A call made while another runs, as from the sink's drain,
 //! returns `InvalidState` and leaves the running call unharmed.
+//!
+//! `patchMarked` is internal: `zmz.imzml` fills in with it a value it knows only at the end.
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
@@ -339,12 +341,26 @@ pub fn finish(self: *Writer) Error!void {
     self.phase = .done;
 }
 
+// Writes `text` over the marked parameter's value, which must have been written with a placeholder
+// of the same length that needs no XML escaping, as `text` must not; `InvalidState` when no such
+// value was written or the lengths differ. File output only.
+pub fn patchMarked(self: *Writer, text: []const u8) Error!void {
+    try self.enter();
+    defer self.active = false;
+    if (self.failure != null) return error.FailedState;
+    errdefer |err| self.fail(err, .finish);
+    const mark = self.value_mark orelse return error.InvalidState;
+    const offset = mark.offset orelse return error.InvalidState;
+    if (self.file_sink == null or text.len != mark.width) return error.InvalidState;
+    try self.patchBytes(offset, text);
+}
+
 // Zeros as wide as the longest usize: a count or encodedLength written before it is known,
 // then patched with patchDigits.
 const PLACEHOLDER = "0" ** std.fmt.comptimePrint("{d}", .{std.math.maxInt(usize)}).len;
 
-// How one modeled array is written: its retained text, Base64 of wire bytes, or values encoded while
-// they are written, with their known text length or, for a patched placeholder, null and the
+// How one modeled array is written: its retained text, Base64 of wire bytes, or values encoded
+// while they are written, with their known text length or, for a patched placeholder, null and the
 // placeholder's width.
 const Plan = union(enum) {
     keep,
@@ -544,9 +560,9 @@ fn indexRecord(self: *Writer, state: *Index, node: model.Node) Error!void {
     if (state.historical) state.historical_ids.appendAssumeCapacity(.{ .native_id = native_id, .spot_id = spot_id });
 }
 
-// Adds a record's ID to the index, and room for its offset and the next records' when there is none:
-// by half, as a list grows, and never past the caller's count, which alone would reserve room for
-// whatever it says.
+// Adds a record's ID to the index, and room for its offset and the next records' when there is
+// none: by half, as a list grows, and never past the caller's count, which alone would reserve room
+// for whatever it says.
 fn addId(self: *const Writer, state: *Index, ids: *IdIndex, id: []const u8) IdIndex.AddError!void {
     if (state.offsets.items.len == state.offsets.capacity) {
         const room = @min(self.written_count / 2 + 8, self.expected_count - self.written_count);
@@ -748,20 +764,6 @@ fn markValue(self: *Writer, mark: anytype, param: cv.Param) Error!void {
     if (!std.mem.eql(u8, accession.raw, mark.accession)) return;
     mark.offset = (self.engine.byteOffset() orelse return error.LimitExceeded) + " value=\"".len;
     mark.width = value.len;
-}
-
-/// Internal, for `zmz.imzml`: writes `text` over the marked parameter's value, which must have
-/// been written with a placeholder of the same length that needs no XML escaping, as `text` must
-/// not; `InvalidState` when no such value was written or the lengths differ. File output only.
-pub fn patchMarked(self: *Writer, text: []const u8) Error!void {
-    try self.enter();
-    defer self.active = false;
-    if (self.failure != null) return error.FailedState;
-    errdefer |err| self.fail(err, .finish);
-    const mark = self.value_mark orelse return error.InvalidState;
-    const offset = mark.offset orelse return error.InvalidState;
-    if (self.file_sink == null or text.len != mark.width) return error.InvalidState;
-    try self.patchBytes(offset, text);
 }
 
 // Writes bytes over the same number of bytes already written at offset.

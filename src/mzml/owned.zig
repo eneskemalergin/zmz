@@ -5,9 +5,9 @@
 //! for group resolution. Failed copies release their allocated storage.
 
 const std = @import("std");
-const Arena = @import("internal/arena.zig");
 const model = @import("model.zig");
 const schema = @import("schema.zig");
+const Arena = @import("internal/arena.zig");
 const copy = @import("internal/owned_copy.zig");
 
 /// Limits copied storage, excluding arena bookkeeping and alignment padding.

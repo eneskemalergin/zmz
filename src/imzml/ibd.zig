@@ -22,7 +22,6 @@ const Uuid = @import("uuid.zig").Uuid;
 
 const Ibd = @This();
 
-/// Immutable bytes or a regular-file handle.
 pub const Source = seekable.Source;
 
 /// The bytes the UUID takes at the start of the file; no array lies before this offset.
@@ -66,7 +65,6 @@ pub fn open(source: Source) OpenError!Ibd {
     return self;
 }
 
-/// The UUID the file starts with.
 pub fn uuid(self: *const Ibd) Uuid {
     return self.first;
 }
@@ -182,8 +180,8 @@ pub const Hasher = union(ChecksumKind) {
     }
 };
 
-/// Fails with `StaleSource` when a file source is not the file that was opened, whenever it changed.
-/// For the readers of this namespace, which check once after a record's arrays.
+// Fails with `StaleSource` when a file source is not the file that was opened, whenever it changed.
+// For the readers of this namespace, which check once after a record's arrays.
 pub fn check(self: *Ibd, operation: Diagnostic.Operation) (std.Io.File.StatError || error{StaleSource})!void {
     seekable.check(self.source, self.stamp) catch |err| {
         if (self.failure == null) self.failure = Diagnostic.init(err, operation, .binary, .none);
@@ -191,9 +189,9 @@ pub fn check(self: *Ibd, operation: Diagnostic.Operation) (std.Io.File.StatError
     };
 }
 
-/// Adds one array to the results `output` is collecting, at `source_position`. For the readers of
-/// this namespace: the caller has reset `output`, holds it busy, checks the file after the last
-/// array, and completes `output`.
+// Adds one array to the results `output` is collecting, at `source_position`. For the readers of
+// this namespace: the caller has reset `output`, holds it busy, checks the file after the last
+// array, and completes `output`.
 pub fn fill(self: *Ibd, place: External, output: *DecodedArrays, source_position: usize) ReadError!void {
     self.readInto(place, output, source_position) catch |err| {
         // A file that changed is why a read of it fails, whatever the failure looks like.
@@ -247,7 +245,9 @@ fn readInto(self: *Ibd, place: External, output: *DecodedArrays, source_position
             return error.DecodedSizeMismatch;
         };
         if (inflated.len != target.len) {
-            self.failure = Diagnostic.init(error.DecodedSizeMismatch, .read_array, .binary, .{ .size = .{ .expected = target.len, .actual = inflated.len } });
+            self.failure = Diagnostic.init(error.DecodedSizeMismatch, .read_array, .binary, .{
+                .size = .{ .expected = target.len, .actual = inflated.len },
+            });
             return error.DecodedSizeMismatch;
         }
     } else {

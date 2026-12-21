@@ -7,8 +7,8 @@
 //! declares them and calls them on CPUs with those features, and runs its own zipir build
 //! elsewhere. Only C types cross between the two compilations, so no Zig struct layout is shared.
 //!
-//! `gzip.Decompressor.behind`, `presetOf`, and `zstdFast` are internal: the readers find the cause of
-//! a failed read with the first, and `zstd.zig` uses the others.
+//! `gzip.Decompressor.behind`, `presetOf`, and `zstdFast` are internal: the readers find the cause
+//! of a failed read with the first, and `zstd.zig` uses the others.
 
 const std = @import("std");
 const zipir = @import("zipir");
@@ -524,8 +524,8 @@ fn useFast() bool {
     return FAST_LINKED and core.hasX86_64V3();
 }
 
-// Decodes a whole Zstandard payload with the x86-64-v3 object when this CPU runs it; null otherwise.
-// Same results as zstd's own slice decoder.
+// Decodes a whole Zstandard payload with the x86-64-v3 object when this CPU runs it; null
+// otherwise. Same results as zstd's own slice decoder.
 pub fn zstdFast(output: []u8, source: []const u8) ?(DecompressError![]u8) {
     // FAST_LINKED first, at compile time, so builds without the object never reference it.
     if (!FAST_LINKED or !useFast()) return null;

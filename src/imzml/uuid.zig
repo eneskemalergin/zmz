@@ -8,7 +8,7 @@ const std = @import("std");
 pub const Uuid = struct {
     bytes: [16]u8,
 
-    /// Offsets of the four hyphens in the 36-character form.
+    // Offsets of the four hyphens in the 36-character form.
     const HYPHENS = [_]usize{ 8, 13, 18, 23 };
 
     /// Parses 32 hexadecimal digits in either case, with the four hyphens of the usual form or

@@ -1,6 +1,6 @@
 //! One MGF block's lines as written, and the values read from them on request. A `Block` borrows
 //! its bytes and param table from whoever made it (the reader until its next call, or an owned
-//! block from the index); the header and the trailer are blocks without `BEGIN IONS` and `END IONS`.
+//! block from the index); the header and the trailer are blocks without the two marker lines.
 //!
 //! A block keeps its bytes, a table of its params, and the byte range of its peak lines, so memory
 //! is its text and 28 bytes a param; lines are found again when they are walked. Every accessor
@@ -8,9 +8,9 @@
 //! `error.Overflow` for a finite number too large), and the block saves a `Diagnostic` naming the
 //! line; the first one sticks.
 //!
-//! A line ends at LF, at CR LF, or at a CR that no LF follows. `Builder`, `nextLine`, and
-//! `classify` are internal: the reader and the index build blocks with them, so both read a block's
-//! bytes alike.
+//! A line ends at LF, at CR LF, or at a CR that no LF follows. `BOM`, `classify`, `nextLine`,
+//! `findBreak`, `peakRun`, and `Builder` are internal: the reader and the index build blocks with
+//! them, so both read a block's bytes alike.
 
 const std = @import("std");
 const decimal = @import("decimal.zig");
@@ -76,13 +76,13 @@ bytes: []const u8,
 params: []const Param,
 line_count: usize,
 peak_count: usize,
-/// The byte range from the first peak line's start to the last one's end, and the first one's index.
+// The byte range from the first peak line's start to the last one's end, and the first one's index.
 peak_start: u32 = 0,
 peak_end: u32 = 0,
 peak_line: u32 = 0,
-/// Whether a line other than a peak or a blank sits among the peak lines.
+// Whether a line other than a peak or a blank sits among the peak lines.
 peaks_mixed: bool = false,
-/// Whether this is a block (it holds `BEGIN IONS`), not the header or the trailer.
+// Whether this is a block (it holds `BEGIN IONS`), not the header or the trailer.
 ions: bool = false,
 /// The input line number of the first line.
 first_line: u64,
@@ -94,7 +94,6 @@ pub fn lineCount(self: *const Block) usize {
     return self.line_count;
 }
 
-/// The number of `peak` lines.
 pub fn peakCount(self: *const Block) usize {
     return self.peak_count;
 }
@@ -260,11 +259,12 @@ pub fn RangeIterator(comptime T: type) type {
             const start_text = std.mem.trim(u8, if (split) |at| item[0..at] else item, WHITESPACE);
             const start = parse(T, start_text) catch |err| return self.block.fail(self.found, err, self.field);
             var end = start;
-            if (split) |at| end = parse(T, std.mem.trim(u8, item[at + 1 ..], WHITESPACE)) catch |err| return self.block.fail(self.found, err, self.field);
-            // A range runs forward between finite values; a reversed one (`97-95`) or one with NaN or
-            // an infinity has no reading.
-            if (T == f64 and (!std.math.isFinite(start) or !std.math.isFinite(end))) return self.block.fail(self.found, error.InvalidValue, self.field);
-            if (end < start) return self.block.fail(self.found, error.InvalidValue, self.field);
+            if (split) |at| end = parse(T, std.mem.trim(u8, item[at + 1 ..], WHITESPACE)) catch |err|
+                return self.block.fail(self.found, err, self.field);
+            // A range runs forward between finite values; a reversed one (`97-95`) or one with NaN
+            // or an infinity has no reading.
+            const finite = T != f64 or (std.math.isFinite(start) and std.math.isFinite(end));
+            if (!finite or end < start) return self.block.fail(self.found, error.InvalidValue, self.field);
             return .{ .start = start, .end = end };
         }
     };
@@ -276,7 +276,7 @@ pub fn RangeIterator(comptime T: type) type {
 pub fn readPeaks(self: *Block, output: PeakOutput) PeakError!usize {
     const count = self.peak_count;
     if (output.mz.len < count or output.intensity.len < count or (output.charge != null and output.charge.?.len < count)) {
-        self.record(.{ .id = Diagnostic.idOf(error.OutputTooSmall), .code = error.OutputTooSmall, .operation = .interpret, .detail = .{ .field = .peak } });
+        self.record(error.OutputTooSmall, null, null, .peak);
         return error.OutputTooSmall;
     }
     const bytes = self.bytes[0..self.peak_end];
@@ -288,10 +288,16 @@ pub fn readPeaks(self: *Block, output: PeakOutput) PeakError!usize {
         if (scanPeak(bytes, start)) |peak| {
             output.mz[filled] = peak.mz;
             output.intensity[filled] = peak.intensity;
-            const end = if (peak.end < bytes.len and bytes[peak.end] == '\n') LineEnd{ .text_end = peak.end, .next = peak.end + 1 } else nextLine(bytes, peak.end);
+            const end: LineEnd = if (peak.end < bytes.len and bytes[peak.end] == '\n')
+                .{ .text_end = peak.end, .next = peak.end + 1 }
+            else
+                nextLine(bytes, peak.end);
             if (output.charge) |charge| {
                 var cursor: usize = 0;
-                charge[filled] = if (nextToken(bytes[peak.end..end.text_end], &cursor)) |text| parseCharge(text) catch |err| return self.failLine(index, start, err) else 0;
+                charge[filled] = if (nextToken(bytes[peak.end..end.text_end], &cursor)) |text|
+                    parseCharge(text) catch |err| return self.failLine(index, start, err)
+                else
+                    0;
             }
             filled += 1;
             position = end.next;
@@ -308,8 +314,10 @@ pub fn readPeaks(self: *Block, output: PeakOutput) PeakError!usize {
         output.mz[filled] = decimal.parse(mz_text) catch |err| return self.failLine(index, start, err);
         output.intensity[filled] = decimal.parse(intensity_text) catch |err| return self.failLine(index, start, err);
         if (output.charge) |charge| {
-            charge[filled] = 0;
-            if (nextToken(text, &cursor)) |charge_text| charge[filled] = parseCharge(charge_text) catch |err| return self.failLine(index, start, err);
+            charge[filled] = if (nextToken(text, &cursor)) |charge_text|
+                parseCharge(charge_text) catch |err| return self.failLine(index, start, err)
+            else
+                0;
         }
         filled += 1;
     }
@@ -317,8 +325,8 @@ pub fn readPeaks(self: *Block, output: PeakOutput) PeakError!usize {
     return filled;
 }
 
-// The two numbers of the peak line at `start`, read in one pass, and where the second one ends. Null
-// for a blank line, one that is no peak or is faulty, and one with a number that only
+// The two numbers of the peak line at `start`, read in one pass, and where the second one ends.
+// Null for a blank line, one that is no peak or is faulty, and one with a number that only
 // `decimal.parse` reads; such a line is read by its tokens.
 fn scanPeak(bytes: []const u8, start: usize) ?struct { mz: f64, intensity: f64, end: usize } {
     const mz = decimal.scan(bytes, skipGap(bytes, start)) orelse return null;
@@ -337,17 +345,25 @@ fn skipGap(bytes: []const u8, start: usize) usize {
 }
 
 fn failLine(self: *Block, index: usize, start: usize, err: anytype) @TypeOf(err) {
-    self.record(.{ .id = Diagnostic.idOf(err), .code = err, .operation = .interpret, .line = self.first_line + index, .offset = self.offset + start, .detail = .{ .field = .peak } });
+    self.record(err, self.first_line + index, self.offset + start, .peak);
     return err;
 }
 
 fn fail(self: *Block, found: Line, err: anytype, field: Diagnostic.Field) @TypeOf(err) {
-    self.record(.{ .id = Diagnostic.idOf(err), .code = err, .operation = .interpret, .line = found.number, .offset = found.offset, .detail = .{ .field = field } });
+    self.record(err, found.number, found.offset, field);
     return err;
 }
 
-fn record(self: *Block, report: Diagnostic) void {
-    if (self.failure == null) self.failure = report;
+fn record(self: *Block, err: anyerror, line: ?u64, offset: ?u64, field: Diagnostic.Field) void {
+    if (self.failure != null) return;
+    self.failure = .{
+        .id = Diagnostic.idOf(err),
+        .code = err,
+        .operation = .interpret,
+        .line = line,
+        .offset = offset,
+        .detail = .{ .field = field },
+    };
 }
 
 inline fn isSpace(byte: u8) bool {
@@ -375,15 +391,15 @@ fn nextToken(text: []const u8, cursor: *usize) ?[]const u8 {
 
 pub const BOM = "\xEF\xBB\xBF";
 
-/// Classifies one line's text. Inside a block, a line that is not a marker, blank, comment, or
-/// param is a peak, so no line there is passed over; outside one, such a line (a peptide mass
-/// fingerprint or sequence query, or stray text) is `other`, kept and never read as a peak.
+// Classifies one line's text. Inside a block, a line that is not a marker, blank, comment, or
+// param is a peak, so no line there is passed over; outside one, such a line (a peptide mass
+// fingerprint or sequence query, or stray text) is `other`, kept and never read as a peak.
 pub fn classify(text: []const u8, in_block: bool) Kind {
     var equals: usize = undefined;
     return classifyParam(text, in_block, &equals);
 }
 
-/// As `classify`, and for a param gives the position of its `=`.
+// As `classify`, and for a param gives the position of its `=`.
 fn classifyParam(text: []const u8, in_block: bool, equals: *usize) Kind {
     var first: usize = 0;
     while (first < text.len and isSpace(text[first])) first += 1;
@@ -404,15 +420,15 @@ fn classifyParam(text: []const u8, in_block: bool, equals: *usize) Kind {
 
 pub const LineEnd = struct { text_end: usize, next: usize };
 
-/// Where the line starting at `start` ends in complete `bytes`: its text ends before LF, CR LF, or a
-/// lone CR, or at the end of `bytes`.
+// Where the line starting at `start` ends in complete `bytes`: its text ends before LF, CR LF, or a
+// lone CR, or at the end of `bytes`.
 pub fn nextLine(bytes: []const u8, start: usize) LineEnd {
     const at = findBreak(bytes, start) orelse return .{ .text_end = bytes.len, .next = bytes.len };
     if (bytes[at] == '\r' and at + 1 < bytes.len and bytes[at + 1] == '\n') return .{ .text_end = at, .next = at + 2 };
     return .{ .text_end = at, .next = at + 1 };
 }
 
-/// The first LF or CR at or after `start`, 16 bytes a step.
+// The first LF or CR at or after `start`, 16 bytes a step.
 pub fn findBreak(bytes: []const u8, start: usize) ?usize {
     const Bytes = @Vector(16, u8);
     var position = start;
@@ -427,13 +443,13 @@ pub fn findBreak(bytes: []const u8, start: usize) ?usize {
     return null;
 }
 
-/// Whole lines that each begin with a digit, which makes them peaks inside a block: their number, and
-/// where the last one ends.
+// Whole lines that each begin with a digit, which makes them peaks inside a block: their number,
+// and where the last one ends.
 pub const PeakRun = struct { lines: usize, end: usize };
 
-/// The peak lines from `start`, where a line begins, 64 bytes a step. The run stops early, before a
-/// line that might be longer than `line_bytes` or one past `max_lines`, and near the end of
-/// `bytes`; the lines after it are for the caller to read one at a time.
+// The peak lines from `start`, where a line begins, 64 bytes a step. The run stops early, before a
+// line that might be longer than `line_bytes` or one past `max_lines`, and near the end of
+// `bytes`; the lines after it are for the caller to read one at a time.
 pub fn peakRun(bytes: []const u8, start: usize, line_bytes: usize, max_lines: usize) PeakRun {
     const STEP = 64;
     const Bytes = @Vector(STEP, u8);
@@ -462,13 +478,13 @@ pub fn peakRun(bytes: []const u8, start: usize, line_bytes: usize, max_lines: us
     return run;
 }
 
-/// Builds a block's param table and peak range one line at a time; the reader and the index feed it
-/// the same lines, so both make the same block.
+// Builds a block's param table and peak range one line at a time; the reader and the index feed it
+// the same lines, so both make the same block.
 pub const Builder = struct {
     in_block: bool,
     began: bool = false,
     lines: u32 = 0,
-    /// The index of the `BEGIN IONS` line and where its text starts.
+    // The index of the `BEGIN IONS` line and where its text starts.
     begin_line: u32 = 0,
     begin_start: u32 = 0,
     peaks: usize = 0,
@@ -481,9 +497,16 @@ pub const Builder = struct {
         return .{ .in_block = in_block };
     }
 
-    /// Classifies one line whose text starts at `text_start` in the block's bytes and whose bytes
-    /// end at `line_end`, adding a param to `params`.
-    pub fn add(self: *Builder, allocator: std.mem.Allocator, params: *std.ArrayList(Param), text: []const u8, text_start: u32, line_end: u32) error{OutOfMemory}!Kind {
+    // Classifies one line whose text starts at `text_start` in the block's bytes and whose bytes
+    // end at `line_end`, adding a param to `params`.
+    pub fn add(
+        self: *Builder,
+        allocator: std.mem.Allocator,
+        params: *std.ArrayList(Param),
+        text: []const u8,
+        text_start: u32,
+        line_end: u32,
+    ) error{OutOfMemory}!Kind {
         var at: usize = undefined;
         const kind = classifyParam(text, self.in_block, &at);
         if (kind == .peak) {
@@ -522,7 +545,7 @@ pub const Builder = struct {
         return kind;
     }
 
-    /// Adds peak lines that follow one another from `start` to `end` in the block's bytes.
+    // Adds peak lines that follow one another from `start` to `end` in the block's bytes.
     pub fn addPeaks(self: *Builder, count: u32, start: u32, end: u32) void {
         if (count == 0) return;
         if (self.peaks == 0) {
@@ -589,8 +612,8 @@ pub fn parseCharge(text: []const u8) ValueError!i32 {
     return if (negative) -magnitude else magnitude;
 }
 
-/// The first `-` that follows a digit or `.`: a `-` at the start is a sign, one after `e` or `E`
-/// an exponent's.
+// The first `-` that follows a digit or `.`: a `-` at the start is a sign, one after `e` or `E`
+// an exponent's.
 fn rangeSeparator(item: []const u8) ?usize {
     var at: usize = 1;
     while (at < item.len) : (at += 1) {
@@ -646,7 +669,8 @@ test "[property] - [MGF block]: a run of peak lines ends where reading them one 
     const random = prng.random();
     var bytes: [600]u8 = undefined;
     for (0..4000) |_| {
-        // Lines of digits, a few longer than a step, with every line ending, and rarely another line.
+        // Lines of digits, a few longer than a step, with every line ending, and rarely another
+        // line.
         const longest: usize = if (random.uintLessThan(u8, 4) == 0) 150 else 20;
         for (&bytes) |*byte| byte.* = '0' + random.uintLessThan(u8, 10);
         var at: usize = random.uintLessThan(usize, 20);
@@ -668,7 +692,8 @@ test "[property] - [MGF block]: a run of peak lines ends where reading them one 
         }
         try std.testing.expectEqual(run, PeakRun{ .lines = count, .end = position });
         try std.testing.expect(count <= max_lines);
-        // It stops only at another line, at a line or a step that might cross a limit, or near the end.
+        // It stops only at another line, at a line or a step that might cross a limit, or near the
+        // end.
         const next = nextLine(text, position);
         const stopped = position == text.len or !std.ascii.isDigit(text[position]) or text.len - position <= 2 * 64 + (next.next - position) or
             next.next - position + 64 > line_bytes or count + 64 > max_lines;

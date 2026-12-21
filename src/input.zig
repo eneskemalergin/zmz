@@ -37,7 +37,7 @@ pub const Stream = union(enum) {
     }
 };
 
-/// The stat of a file source (null for bytes); a source that is not a regular file is refused.
+// The stat of a file source (null for bytes); a source that is not a regular file is refused.
 pub fn stamp(source: Source) (std.Io.File.StatError || error{UnsupportedSource})!?std.Io.File.Stat {
     const stat = switch (source) {
         .bytes => return null,
@@ -47,8 +47,8 @@ pub fn stamp(source: Source) (std.Io.File.StatError || error{UnsupportedSource})
     return stat;
 }
 
-/// `stamp` for a source whose records are found by offset: one that starts as a gzip file does is
-/// refused, since no offset leads into it.
+// `stamp` for a source whose records are found by offset: one that starts as a gzip file does is
+// refused, since no offset leads into it.
 pub fn documentStamp(
     source: Source,
 ) (std.Io.File.StatError || std.Io.File.ReadPositionalError || error{ UnsupportedSource, TruncatedSource })!?std.Io.File.Stat {
@@ -59,12 +59,12 @@ pub fn documentStamp(
     return if (std.mem.eql(u8, &start, "\x1f\x8b")) error.UnsupportedSource else stat;
 }
 
-/// The source's size: the stat's for a file, the length for bytes.
+// The source's size: the stat's for a file, the length for bytes.
 pub fn size(source: Source, stat: ?std.Io.File.Stat) u64 {
     return if (stat) |value| value.size else source.bytes.len;
 }
 
-/// Fails if a file source's size, inode, or modification time differs from `original`.
+// Fails if a file source's size, inode, or modification time differs from `original`.
 pub fn check(source: Source, original: ?std.Io.File.Stat) (std.Io.File.StatError || error{StaleSource})!void {
     const file = switch (source) {
         .bytes => return,
@@ -76,11 +76,11 @@ pub fn check(source: Source, original: ?std.Io.File.Stat) (std.Io.File.StatError
         return error.StaleSource;
 }
 
-/// About how many records follow the first `count`, which take `read` bytes, in the `left` bytes after
-/// them: as many as fit at the mean length so far and a sixteenth more, since lengths vary. While the
-/// count the document gives, `declared`, leaves some, it is at least half of `count`, since the first
-/// may be long, and no more than those left. That count alone says too little: a program that drops
-/// records may leave the old one.
+// About how many records follow the first `count`, which take `read` bytes, in the `left` bytes
+// after them: as many as fit at the mean length so far and a sixteenth more, since lengths vary.
+// While the count the document gives, `declared`, leaves some, it is at least half of `count`,
+// since the first may be long, and no more than those left. That count alone says too little: a
+// program that drops records may leave the old one.
 pub fn recordsToCome(count: usize, declared: ?usize, read: u64, left: u64) u64 {
     const fitting = left / @max(1, read / count);
     const guess = fitting + fitting / 16;
@@ -88,7 +88,7 @@ pub fn recordsToCome(count: usize, declared: ?usize, read: u64, left: u64) u64 {
     return if (total > count) @min(@max(guess, count / 2), total - count) else guess;
 }
 
-/// Fills `output` from `offset`; a span past `total`, or a file that ends early, is TruncatedSource.
+// Fills `output` from `offset`; a span past `total`, or a file that ends early, is TruncatedSource.
 pub fn readAt(source: Source, total: u64, output: []u8, offset: u64) (std.Io.File.ReadPositionalError || error{TruncatedSource})!void {
     if (offset > total or output.len > total - offset) return error.TruncatedSource;
     switch (source) {

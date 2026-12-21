@@ -1,10 +1,10 @@
 //! Internal shared copier for owned values and the builder.
 
 const std = @import("std");
-const Arena = @import("arena.zig");
 const cv = @import("../../cv/source.zig");
 const model = @import("../model.zig");
 const schema = @import("../schema.zig");
+const Arena = @import("arena.zig");
 
 pub const Error = std.mem.Allocator.Error || error{LimitExceeded};
 // A header copy also reads each group's ID.

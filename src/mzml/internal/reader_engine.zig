@@ -4,7 +4,6 @@
 //! `StreamReader`; everything else here serves the readers only.
 
 const std = @import("std");
-const Arena = @import("arena.zig");
 const text_table = @import("../../text_table.zig");
 const TextTable = text_table.TextTable;
 const cv = @import("../../cv/source.zig");
@@ -16,6 +15,7 @@ const schema = @import("../schema.zig");
 const owned = @import("../owned.zig");
 const DecodedArrays = @import("../decoded_arrays.zig");
 const Diagnostic = @import("../diagnostic.zig");
+const Arena = @import("arena.zig");
 
 const Engine = @This();
 
@@ -844,8 +844,8 @@ const TextSource = struct {
     }
 };
 
-// Reads the content of an element that holds text, keeping it in `node` or only counting it. Inline:
-// it has one caller, once for each such element.
+// Reads the content of an element that holds text, keeping it in `node` or only counting it.
+// Inline: it has one caller, once for each such element.
 inline fn parseText(self: *Engine, node: *model.Node, storage: *Storage, kind_value: model.Kind, retain: bool) Error!void {
     // Text that is only counted may come in pieces.
     self.cursor.text_pieces = !retain and !self.decode_binary;
@@ -1009,8 +1009,8 @@ fn selectRecord(self: *Engine, record: model.Node) Error!Payload {
     return select(selector.user_data, .{ .node = record, .groups = self.header.groups });
 }
 
-// What becomes of the text of the array whose leading parameters are read, by the caller's choice. A
-// decoded read keeps no text; there `decode_binary` says that the array was chosen.
+// What becomes of the text of the array whose leading parameters are read, by the caller's choice.
+// A decoded read keeps no text; there `decode_binary` says that the array was chosen.
 fn selectArray(self: *Engine, array: *const model.Node, position: usize) Error!Payload {
     var chosen: Payload = .retain;
     if (self.options.array_selector) |selector|
@@ -1023,8 +1023,8 @@ fn selectArray(self: *Engine, array: *const model.Node, position: usize) Error!P
 }
 
 // Parameters after the binary element of a decoded array, from `run_start` on: they must agree with
-// the bytes already decoded, and the array's role is read from all of its parameters, as it is for a
-// record read first and decoded after. `known` is what an earlier such call returned.
+// the bytes already decoded, and the array's role is read from all of its parameters, as it is for
+// a record read first and decoded after. `known` is what an earlier such call returned.
 noinline fn checkLateParams(self: *Engine, array: *const model.Node, run_start: usize, known: ?encoding.Terms) Error!encoding.Terms {
     const groups = self.header.groups;
     var terms = known orelse before: {
@@ -1049,7 +1049,11 @@ const PARAM_ATTRIBUTES = [_]struct { []const u8, ParamField }{
     .{ "unitName", .unit_name }, .{ "type", .value_type },       .{ "ref", .ref },
 };
 // The most common first, for the same reason.
-const PARAM_ELEMENTS = [_]struct { []const u8, ParamKind }{ .{ "cvParam", .cv }, .{ "userParam", .user }, .{ "referenceableParamGroupRef", .group_ref } };
+const PARAM_ELEMENTS = [_]struct { []const u8, ParamKind }{
+    .{ "cvParam", .cv },
+    .{ "userParam", .user },
+    .{ "referenceableParamGroupRef", .group_ref },
+};
 
 // Whether a kind of parameter has a field. Any other attribute is kept as the parameter's XML.
 fn hasField(kind_value: ParamKind, field: ParamField) bool {
@@ -1067,7 +1071,8 @@ const PLAIN_PARAMS = blk: {
     for (PARAM_ELEMENTS, &elements) |param, *element| {
         var attributes: []const xml.PlainElement.Attribute = &.{};
         for (PARAM_ATTRIBUTES) |entry| {
-            if (hasField(param[1], entry[1])) attributes = attributes ++ .{xml.PlainElement.Attribute{ .name = entry[0], .slot = @intFromEnum(entry[1]) }};
+            if (!hasField(param[1], entry[1])) continue;
+            attributes = attributes ++ .{xml.PlainElement.Attribute{ .name = entry[0], .slot = @intFromEnum(entry[1]) }};
         }
         element.* = .{ .name = param[0], .attributes = attributes };
     }

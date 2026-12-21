@@ -52,14 +52,14 @@ size: u64,
 stamp: ?std.Io.File.Stat,
 entries: std.ArrayList(Entry) = .empty,
 titles: IdIndex = .{},
-/// The block position of each title in `titles`, by the title's position. Empty while each block
-/// so far has had a title of its own, since the two positions are then the same.
+// The block position of each title in `titles`, by the title's position. Empty while each block
+// so far has had a title of its own, since the two positions are then the same.
 title_blocks: std.ArrayList(u32) = .empty,
 repeated: text_table.TextTable = .{},
 repeated_bytes: std.heap.ArenaAllocator,
 remaining: usize,
 failure: ?Diagnostic = null,
-/// Set while a lookup runs, so that one made from the allocator it calls is refused.
+// Set while a lookup runs, so that one made from the allocator it calls is refused.
 active: bool = false,
 
 pub fn build(allocator: std.mem.Allocator, source: Source, options: Options) Error!IndexedReader {
@@ -160,7 +160,11 @@ fn add(self: *IndexedReader, block: *const Block) Error!void {
     const position: u32 = @intCast(self.entries.items.len);
     try self.charge(@sizeOf(Entry));
     if (position == self.entries.capacity) try self.makeRoom(block);
-    self.entries.appendAssumeCapacity(.{ .offset = @intCast(block.offset), .first_line = @intCast(block.first_line), .len = @intCast(block.bytes.len) });
+    self.entries.appendAssumeCapacity(.{
+        .offset = @intCast(block.offset),
+        .first_line = @intCast(block.first_line),
+        .len = @intCast(block.bytes.len),
+    });
     const title = block.title() orelse return;
     if (self.repeated.find(title) != null) return;
     const prepared = self.titles.prepare(title);
@@ -190,8 +194,8 @@ fn add(self: *IndexedReader, block: *const Block) Error!void {
     try self.title_blocks.append(self.allocator, position);
 }
 
-// Makes room for `block` and more once the list is full. Titles get theirs too while every block has
-// had its own.
+// Makes room for `block` and more once the list is full. Titles get theirs too while every block
+// has had its own.
 fn makeRoom(self: *IndexedReader, block: *const Block) Error!void {
     const count = self.entries.items.len;
     const first = if (count == 0) block.offset else self.entries.items[0].offset;
@@ -242,7 +246,8 @@ fn load(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry) Error!
 fn charge(self: *IndexedReader, bytes: usize) Error!void {
     if (bytes > self.remaining) {
         const limit = self.options.index_bytes;
-        return self.fail(error.LimitExceeded, .{ .limit = .{ .name = .index_bytes, .maximum = limit, .needed = limit - self.remaining +| bytes } });
+        const needed = limit - self.remaining +| bytes;
+        return self.fail(error.LimitExceeded, .{ .limit = .{ .name = .index_bytes, .maximum = limit, .needed = needed } });
     }
     self.remaining -= bytes;
 }

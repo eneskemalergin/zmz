@@ -144,8 +144,8 @@ pub const Ancestors = struct {
     pending_empty: bool,
 };
 
-/// An empty element `Cursor.takePlainElement` reads: its name, and the attributes it may have, each
-/// with the place of its value.
+// An empty element `Cursor.takePlainElement` reads: its name, and the attributes it may have, each
+// with the place of its value.
 pub const PlainElement = struct {
     name: []const u8,
     attributes: []const PlainElement.Attribute,
@@ -179,13 +179,14 @@ pub const Cursor = struct {
     attribute_ranges: std.ArrayList(AttributeRange) = .empty,
     namespace_declarations: std.ArrayList(NamespaceDeclaration) = .empty,
     attributes: std.ArrayList(Attribute) = .empty,
-    // How the attribute at each place of a tag opened when one was last read there. Each starts as a
-    // valid opening too, so a match always means that the name and the quote are valid.
+    // How the attribute at each place of a tag opened when one was last read there. Each starts as
+    // a valid opening too, so a match always means that the name and the quote are valid.
     openings: [8]Opening = @splat(.of("id=\"            ".*, 4)),
     open_names: std.ArrayList(u8) = .empty,
     namespace_bytes: std.ArrayList(u8) = .empty,
     namespace_bindings: std.ArrayList(NamespaceBinding) = .empty,
-    // The namespace of an unprefixed element, borrowed from namespace_bytes, and whether it is mzML's.
+    // The namespace of an unprefixed element, borrowed from namespace_bytes, and whether it is
+    // mzML's.
     default_namespace: ?[]const u8 = null,
     mzml_is_default: bool = false,
     additional_namespaces: ?bool = null,
@@ -387,11 +388,11 @@ pub const Cursor = struct {
         self.popFrame(&self.frames[self.depth - 1]);
     }
 
-    // Reads the next element in place, with no event, when it is plain: one of `shapes`, whole in the
-    // buffer, empty, in the mzML namespace without a prefix, and with no attribute but the shape's,
-    // each once, after one space, in double quotes, and without a reference in its value. The
-    // values are borrowed until the cursor moves on; the slot of an absent attribute is null. Null
-    // leaves the input where it was, for `advance` to read what is there or to find its fault.
+    // Reads the next element in place, with no event, when it is plain: one of `shapes`, whole in
+    // the buffer, empty, in the mzML namespace without a prefix, and with no attribute but the
+    // shape's, each once, after one space, in double quotes, and without a reference in its value.
+    // The values are borrowed until the cursor moves on; the slot of an absent attribute is null.
+    // Null leaves the input where it was, for `advance` to read what is there or to find its fault.
     pub fn takePlainElement(self: *Cursor, comptime shapes: []const PlainElement, values: []?[]const u8) ?usize {
         if (self.pending_empty or self.in_cdata or self.chunk_used != 0 or self.source.borrowed_len != 0) return null;
         if (self.depth == 0 or self.depth == MAX_DEPTH or !self.source.bytesAreCharacters()) return null;
@@ -958,7 +959,15 @@ pub const Cursor = struct {
         reader.toss(position);
         self.source.position = end;
         try self.checkOpening(start_offset);
-        try self.openElement(element, 0, self.default_namespace, start_offset, empty, self.namespace_bindings.items.len, self.namespace_bytes.items.len);
+        try self.openElement(
+            element,
+            0,
+            self.default_namespace,
+            start_offset,
+            empty,
+            self.namespace_bindings.items.len,
+            self.namespace_bytes.items.len,
+        );
         return true;
     }
 
@@ -1502,7 +1511,8 @@ pub const Cursor = struct {
         var version_at: usize = 0;
         var encoding: ?[]const u8 = null;
         var encoding_at: usize = 0;
-        // How many of `version`, `encoding`, and `standalone`, which come in that order, are passed.
+        // How many of `version`, `encoding`, and `standalone`, which come in that order, are
+        // passed.
         var passed: u2 = 0;
         position += whitespaceRun(bytes);
         while (true) {
@@ -1878,8 +1888,8 @@ fn needsNoEscape(value: []const u8) bool {
     return exceptionalBytes(16, @bitCast(@as(@Vector(2, u64), words)), stops) == 0;
 }
 
-// The bytes that end an ordinary run, one bit each: control bytes, bytes from 0x80, and the stops. The
-// trailing zeros of the mask count the bytes before the first one.
+// The bytes that end an ordinary run, one bit each: control bytes, bytes from 0x80, and the stops.
+// The trailing zeros of the mask count the bytes before the first one.
 inline fn exceptionalBytes(comptime width: usize, run: @Vector(width, u8), stops: [3]u8) @Int(.unsigned, width) {
     const Vector = @Vector(width, u8);
     var exceptional = (run < @as(Vector, @splat(0x20))) | (run >= @as(Vector, @splat(0x80)));
@@ -1931,7 +1941,8 @@ const Source = struct {
         self.* = .{ .reader = null };
     }
 
-    // Reads the first bytes, which tell the encoding: a byte-order mark, or a `<` of one or two bytes.
+    // Reads the first bytes, which tell the encoding: a byte-order mark, or a `<` of one or two
+    // bytes.
     fn ensureDetected(self: *Source) ParserError!void {
         if (self.detected) return;
         const reader = self.reader orelse return error.EndOfStream;
@@ -2396,10 +2407,10 @@ pub const Writer = struct {
         try self.writeAttribute(name, value, true);
     }
 
-    // Writes an empty element from the mzML writer's own tables in one step, as `startElementTrusted`,
-    // `attributeTrusted` for each value that is present, and `endElement` would. False when a value
-    // needs escaping, the sink has too little room, or one of those calls would fail; the element is
-    // then for the caller to write with them.
+    // Writes an empty element from the mzML writer's own tables in one step, as
+    // `startElementTrusted`, `attributeTrusted` for each value that is present, and `endElement`
+    // would. False when a value needs escaping, the sink has too little room, or one of those calls
+    // would fail; the element is then for the caller to write with them.
     pub fn emptyElementTrusted(
         self: *Writer,
         comptime name: []const u8,
@@ -2632,7 +2643,10 @@ pub const Writer = struct {
         const next = std.math.add(u64, self.logical_offset, total) catch return self.fail(error.LimitExceeded);
         var position: usize = 0;
         inline for (parts) |part| {
-            if (@TypeOf(part) == []const u8) copyShort(available[position..].ptr, part) else @memcpy(available[position..][0..part.len], part);
+            if (@TypeOf(part) == []const u8)
+                copyShort(available[position..].ptr, part)
+            else
+                @memcpy(available[position..][0..part.len], part);
             position += part.len;
         }
         self.sink.advance(total);
@@ -3138,7 +3152,8 @@ test "[property] - [mzML XML cursor]: buffered opening tags match incremental pa
                     try reference.readStartElement(0);
                     const actual = cursor.current.?;
                     try std.testing.expectEqualDeep(reference.current.?, actual);
-                    // A tag with entities is decoded into the event's bytes; others borrow the input.
+                    // A tag with entities is decoded into the event's bytes; others borrow the
+                    // input.
                     if (std.mem.indexOfScalar(u8, case[0], '&') != null) continue;
                     try std.testing.expectEqual(@as(usize, 0), cursor.event_bytes.items.len);
                     const base = @intFromPtr(case[0].ptr);
@@ -3261,8 +3276,9 @@ test "[property] - [mzML XML cursor]: an element taken in place equals its event
 }
 
 test "[property] - [mzML XML cursor]: an attribute reads the same after any other at its place" {
-    // Each tag is read after every other one, whose attributes may open alike, longer, or not at all.
-    // The other comes twice: storage for its attributes grows the first time, outside the buffer.
+    // Each tag is read after every other one, whose attributes may open alike, longer, or not at
+    // all. The other comes twice: storage for its attributes grows the first time, outside the
+    // buffer.
     const tags = [_][]const u8{
         "<a id='1' name=\"2\"/>",    "<a id=\"1\" name='2'/>",                                         "<a id = '1'  name\t=\n\"2\"/>",
         "<a idx='1' names='2'/>",    "<a i='1' defaultArrayLength='2'/>",                              "<a defaultArrayLen='1' id='2'/>",

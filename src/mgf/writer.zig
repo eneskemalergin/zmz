@@ -24,21 +24,20 @@ const State = enum { header, between, params, peaks, finished, failed };
 
 sink: *std.Io.Writer,
 state: State = .header,
-/// Whether the last bytes written end without a line break, as a copied part may.
+// Whether the last bytes written end without a line break, as a copied part may.
 open_line: bool = false,
-/// Whether anything has been written: a byte-order mark is text anywhere but at the start.
+// Whether anything has been written: a byte-order mark is text anywhere but at the start.
 written: bool = false,
-/// Whether the last byte written is a CR, which an LF written next would join.
+// Whether the last byte written is a CR, which an LF written next would join.
 after_cr: bool = false,
 failure: ?Diagnostic = null,
-/// Set while a call runs, so that a call made from the sink it writes to is refused.
+// Set while a call runs, so that a call made from the sink it writes to is refused.
 active: bool = false,
 
 pub fn init(sink: *std.Io.Writer) Writer {
     return .{ .sink = sink };
 }
 
-/// The first failure, if any.
 pub fn diagnostic(self: *const Writer) ?Diagnostic {
     return self.failure;
 }
@@ -262,7 +261,7 @@ fn number(self: *Writer, line: *LineBuffer, item: f64) Error!void {
     line.number(item);
 }
 
-/// One line built on the stack and written with one call.
+// One line built on the stack and written with one call.
 const LineBuffer = struct {
     // Two numbers and a charge with the longest key.
     bytes: [3 * decimal.MAX_BYTES]u8 = undefined,
@@ -279,8 +278,9 @@ const LineBuffer = struct {
 
     fn charge(self: *LineBuffer, item: i32) void {
         var buffer: [16]u8 = undefined;
-        const text = if (item == 0) "0" else std.fmt.bufPrint(&buffer, "{d}{c}", .{ @abs(item), @as(u8, if (item < 0) '-' else '+') }) catch unreachable;
-        self.append(text);
+        if (item == 0) return self.append("0");
+        const sign: u8 = if (item < 0) '-' else '+';
+        self.append(std.fmt.bufPrint(&buffer, "{d}{c}", .{ @abs(item), sign }) catch unreachable);
     }
 
     fn slice(self: *const LineBuffer) []const u8 {

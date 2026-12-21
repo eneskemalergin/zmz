@@ -1,4 +1,5 @@
-//! Numbers in MGF text: one-pass parsing and shortest round-trip formatting of `f64`.
+//! Numbers in MGF text: one-pass parsing and shortest round-trip formatting of `f64`. The module is
+//! internal.
 //!
 //! Parsing accepts the shared decimal grammar (`number.zig`: digits with an optional point and
 //! exponent, a leading sign, `INF`, `-INF`, `NaN`) and also `nan`, `inf`, and `infinity` in any
@@ -16,7 +17,7 @@ const std = @import("std");
 
 pub const Error = error{ InvalidValue, Overflow };
 
-/// Bytes `format` may write, some of them past the text it returns.
+// Bytes `format` may write, some of them past the text it returns.
 pub const MAX_BYTES = std.fmt.float.min_buffer_size;
 
 const POW10 = blk: {
@@ -29,12 +30,12 @@ const POW10 = blk: {
     break :blk table;
 };
 const MAX_EXACT: u64 = 1 << 53;
-/// Digits a `u64` always holds.
+// Digits a `u64` always holds.
 const MAX_DIGITS = 19;
 
-/// The number at `start`, read in one pass: its value, as `parse` gives it, and where it ends. Null
-/// when there is none, or one that only `parse` reads: a word, more than 19 digits, or a power of
-/// ten too large for the exact conversions.
+// The number at `start`, read in one pass: its value, as `parse` gives it, and where it ends. Null
+// when there is none, or one that only `parse` reads: a word, more than 19 digits, or a power of
+// ten too large for the exact conversions.
 pub fn scan(bytes: []const u8, start: usize) ?struct { value: f64, end: usize } {
     var at = start;
     // Both signs, and little else, come before the point and the digits.
@@ -65,7 +66,7 @@ pub fn scan(bytes: []const u8, start: usize) ?struct { value: f64, end: usize } 
     return .{ .value = if (signed and bytes[start] == '-') -value else value, .end = at };
 }
 
-/// `number` times 10^`power`, correctly rounded, where one exact conversion gives it.
+// `number` times 10^`power`, correctly rounded, where one exact conversion gives it.
 fn timesPowerOfTen(number: u64, power: i32) ?f64 {
     if (power <= 0 and power >= -MAX_DIGITS) return quotient(number, @intCast(-power));
     if (number > MAX_EXACT or @abs(power) >= POW10.len) return null;
@@ -73,8 +74,8 @@ fn timesPowerOfTen(number: u64, power: i32) ?f64 {
     return if (power < 0) value / POW10[@intCast(-power)] else value * POW10[@intCast(power)];
 }
 
-/// Adds the digits at `start` to `number`, up to eight a step, and returns where they end. A number
-/// of more than 19 digits wraps.
+// Adds the digits at `start` to `number`, up to eight a step, and returns where they end. A number
+// of more than 19 digits wraps.
 fn takeDigits(bytes: []const u8, start: usize, number: *u64) usize {
     const powers = comptime powers: {
         var table: [9]u64 = undefined;
@@ -102,7 +103,7 @@ fn takeDigits(bytes: []const u8, start: usize, number: *u64) usize {
     return at;
 }
 
-/// `number` over 10^`fraction`, correctly rounded; `fraction` is at most 19.
+// `number` over 10^`fraction`, correctly rounded; `fraction` is at most 19.
 fn quotient(number: u64, fraction: usize) f64 {
     if (number <= MAX_EXACT) return @as(f64, @floatFromInt(number)) / POW10[fraction];
     // The number, its highest bit moved to bit 63, times the first 64 bits of the power's
@@ -122,8 +123,8 @@ fn quotient(number: u64, fraction: usize) f64 {
     // 54 bits: the result's and the one that rounds it.
     const drop = top + 9;
     var bits = high >> drop;
-    // A value halfway between two doubles, which only a fraction of at most four digits can be, goes
-    // to the even one.
+    // A value halfway between two doubles, which only a fraction of at most four digits can be,
+    // goes to the even one.
     if (low <= 1 and fraction <= 4 and bits & 3 == 1 and bits << drop == high) bits -= 1;
     bits = (bits + (bits & 1)) >> 1;
     const exponent = @as(u64, 1023 + 63) + top - shift - (fraction * 217706 + 0xffff) / 0x10000;
@@ -131,7 +132,7 @@ fn quotient(number: u64, fraction: usize) f64 {
     return @bitCast(((exponent - 1) << 52) + bits);
 }
 
-/// The first 128 bits of 1 / 5^n, rounded up, the highest one set.
+// The first 128 bits of 1 / 5^n, rounded up, the highest one set.
 const RECIPROCALS = blk: {
     @setEvalBranchQuota(10_000);
     var table: [MAX_DIGITS + 1]u128 = undefined;
@@ -143,7 +144,7 @@ const RECIPROCALS = blk: {
     break :blk table;
 };
 
-/// Parses one whole token; white space is not trimmed.
+// Parses one whole token; white space is not trimmed.
 pub fn parse(token: []const u8) Error!f64 {
     if (scan(token, 0)) |number| if (number.end == token.len) return number.value;
     if (!isDecimal(token)) return special(token);
@@ -152,7 +153,7 @@ pub fn parse(token: []const u8) Error!f64 {
     return value;
 }
 
-/// Whether a token is digits with an optional sign, point, and exponent, of any length.
+// Whether a token is digits with an optional sign, point, and exponent, of any length.
 fn isDecimal(token: []const u8) bool {
     var ignored: u64 = 0;
     const first = @intFromBool(token.len != 0 and (token[0] == '+' or token[0] == '-'));
@@ -184,7 +185,8 @@ inline fn isDigit(byte: u8) bool {
     return byte -% '0' < 10;
 }
 
-/// Writes at the buffer's start the shortest decimal that reads back to `value`, which must be finite.
+// Writes at the buffer's start the shortest decimal that reads back to `value`, which must be
+// finite.
 pub fn format(buffer: *[MAX_BYTES]u8, value: f64) []const u8 {
     std.debug.assert(std.math.isFinite(value));
     const magnitude = @abs(value);
@@ -197,15 +199,15 @@ pub fn format(buffer: *[MAX_BYTES]u8, value: f64) []const u8 {
     return std.fmt.float.render(buffer, value, .{ .mode = .scientific }) catch unreachable;
 }
 
-/// `digits` times 10^`exponent`.
+// `digits` times 10^`exponent`.
 const Decimal = struct { digits: u64, exponent: i32 };
 
-/// The shortest decimal that reads back to `magnitude`, from 1e-5 to below 1e16, and the closest to
-/// it of that length: Giulietti's Schubfach algorithm. It may end in zeros.
-///
-/// Two of its rules change nothing in this range and are left out: a point halfway between two
-/// doubles, which may round to either, never has fewer digits than they do; and the double below a
-/// power of two is half as far away, but no shorter decimal lies in that gap below any of them.
+// The shortest decimal that reads back to `magnitude`, from 1e-5 to below 1e16, and the closest to
+// it of that length: Giulietti's Schubfach algorithm. It may end in zeros.
+//
+// Two of its rules change nothing in this range and are left out: a point halfway between two
+// doubles, which may round to either, never has fewer digits than they do; and the double below a
+// power of two is half as far away, but no shorter decimal lies in that gap below any of them.
 fn shortest(magnitude: f64) Decimal {
     const bits: u64 = @bitCast(magnitude);
     const significand = bits & (1 << 52) - 1 | 1 << 52;
@@ -233,13 +235,13 @@ fn shortest(magnitude: f64) Decimal {
     return .{ .digits = digits + @intFromBool(middle > half or (middle == half and digits & 1 == 1)), .exponent = power };
 }
 
-/// The high 64 bits of a product, the lowest one set when any bit below them is.
+// The high 64 bits of a product, the lowest one set when any bit below them is.
 fn scaled(power: u64, number: u64) u64 {
     const product = @as(u128, power) * number;
     return @as(u64, @truncate(product >> 64)) | @intFromBool(@as(u64, @truncate(product)) != 0);
 }
 
-/// 10^n with its highest bit moved to bit 63, which is 5^n moved there; exact, as 5^21 has 49 bits.
+// 10^n with its highest bit moved to bit 63, which is 5^n moved there; exact, as 5^21 has 49 bits.
 const POWERS_OF_TEN = blk: {
     var table: [22]u64 = undefined;
     for (&table, 0..) |*entry, n| {
@@ -281,7 +283,7 @@ fn render(buffer: *[MAX_BYTES]u8, negative: bool, decimal: Decimal) []const u8 {
 
 const ZEROS: u64 = 0x3030303030303030;
 
-/// The eight digits of a number, one a byte, the first in the lowest one.
+// The eight digits of a number, one a byte, the first in the lowest one.
 fn eightDigits(number: u32) u64 {
     // Split into fours, pairs, and digits, all of a step at once: each product is the quotient by
     // 100 or 10 of every lane.

@@ -1,5 +1,5 @@
-//! A single-threaded bump arena for records and headers: the reader's storage, owned copies, and the
-//! builder's. Zig 0.16's `std.heap.ArenaAllocator` is safe across threads and pays an atomic
+//! A single-threaded bump arena for records and headers: the reader's storage, owned copies, and
+//! the builder's. Zig 0.16's `std.heap.ArenaAllocator` is safe across threads and pays an atomic
 //! read-modify-write on every allocation; each of these allocates every node, parameter, and
 //! attribute from one arena on one thread, so they use this one instead.
 //!
@@ -54,8 +54,8 @@ pub fn deinit(self: *Arena) void {
     self.* = undefined;
 }
 
-/// Invalidates every allocation. Keeps the newest chunk when it is at most `limit` bytes, so
-/// records of similar size reuse it, and frees the rest.
+// Invalidates every allocation. Keeps the newest chunk when it is at most `limit` bytes, so
+// records of similar size reuse it, and frees the rest.
 pub fn reset(self: *Arena, limit: usize) void {
     const newest = self.chunks orelse return;
     var chunk = newest.next;
@@ -76,8 +76,8 @@ pub fn allocator(self: *Arena) std.mem.Allocator {
     return .{ .ptr = self, .vtable = &vtable };
 }
 
-/// What `allocator().alloc` gives, without the calls through that interface: the reader takes
-/// every node, parameter, and attribute of a record this way.
+// What `allocator().alloc` gives, without the calls through that interface: the reader takes
+// every node, parameter, and attribute of a record this way.
 pub fn take(self: *Arena, comptime T: type, count: usize) error{OutOfMemory}![]T {
     comptime std.debug.assert(@alignOf(T) <= 16);
     if (count == 0) return &.{};
