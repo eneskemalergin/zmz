@@ -580,10 +580,10 @@ pub const Owned = struct {
 
 pub const ParseError = obo.Error;
 
-/// Parses an OBO 1.2 or 1.4 file of at most `obo.MAX_BYTES` into tables that work as the bundled
-/// ones do, and keeps every `[Term]` stanza field as written. `identity` is kept as given, its
-/// strings borrowed: they must outlive the result. A nonempty
-/// `source_version` must equal the file's `data-version`. A cycle in `is_a` is an error.
+/// Parses an OBO 1.2 or 1.4 file of at most 32 MiB into tables that work as the bundled ones do, and
+/// keeps every `[Term]` stanza field as written. `identity` is kept as given, its strings borrowed:
+/// they must outlive the result. A nonempty `source_version` must equal the file's `data-version`. A
+/// cycle in `is_a` is an error.
 ///
 /// Memory: the result holds about 1.7 times the file's size, in one block. While it parses, the
 /// call takes about 4 times it, result included and `bytes` not (measured on PSI-MS files).

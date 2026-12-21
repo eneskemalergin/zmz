@@ -1,9 +1,9 @@
 //! Parses OBO 1.2 and 1.4 files into `Vocabulary` tables. Internal: `Vocabulary.parseObo` and the
 //! vocabulary generator call it.
 //!
-//! Lines may continue with a trailing backslash; `!` starts a comment outside quotes, braces, and
-//! brackets, and the comment ends with its line even after a backslash; values keep their escaped
-//! spelling in the source fields and are decoded in the modeled ones. `[Term]` stanzas become
+//! Lines may continue with a trailing backslash; `!` starts a comment outside quotes, which ends with
+//! its line even after a backslash, and is refused inside braces and brackets; values keep their
+//! escaped spelling in the source fields and are decoded in the modeled ones. `[Term]` stanzas become
 //! terms, `[Typedef]` stanzas only reserve their IDs, and other stanzas are refused. Terms are
 //! sorted by accession bytes, parents and relation targets become table positions (or external
 //! identifiers when the file has no such term), and the ancestor closure is computed, refusing a
@@ -13,8 +13,8 @@ const std = @import("std");
 const TextTable = @import("../text_table.zig").TextTable;
 const Vocabulary = @import("vocabulary.zig");
 
-/// The largest file `parse` accepts.
-pub const MAX_BYTES = 32 * 1024 * 1024;
+// The largest file `parse` accepts.
+const MAX_BYTES = 32 * 1024 * 1024;
 // The ancestor closure stores every term's ancestors, so it grows with the square of an is_a
 // chain's depth; past these it is `TooLarge`. The full psi-ms.obo has 24,277 entries.
 const MAX_CLOSURE_ENTRIES = 1 << 24;
@@ -572,15 +572,13 @@ fn content(line: []const u8) Error![]const u8 {
                     return trimUnescapedEnd(line[0..i]);
                 },
                 '{' => braces += 1,
-                '}' => if (braces == 0) {
-                    return error.InvalidObo;
-                } else {
+                '}' => {
+                    if (braces == 0) return error.InvalidObo;
                     braces -= 1;
                 },
                 '[' => brackets += 1,
-                ']' => if (brackets == 0) {
-                    return error.InvalidObo;
-                } else {
+                ']' => {
+                    if (brackets == 0) return error.InvalidObo;
                     brackets -= 1;
                 },
                 else => {},
@@ -673,6 +671,15 @@ fn nameText(raw: []const u8) []const u8 {
     return raw;
 }
 
+// The tags that each name one identifier, and the list it goes to.
+const IDENTIFIER_LISTS = .{
+    .{ "is_a", "parents" },
+    .{ "alt_id", "alternate_ids" },
+    .{ "replaced_by", "replaced_by" },
+    .{ "consider", "consider" },
+    .{ "subset", "subsets" },
+};
+
 // The lists of the stanza being read, used again for each one: a record gets copies of them at
 // their exact length.
 const Lists = struct {
@@ -740,7 +747,9 @@ fn finishStanza(
             const text = token(raw);
             try lists.xrefs.append(allocator, .{ .value = try decode(allocator, text.value), .suffix = text.suffix });
         } else {
-            const list = if (std.mem.eql(u8, tag, "is_a")) &lists.parents else if (std.mem.eql(u8, tag, "alt_id")) &lists.alternate_ids else if (std.mem.eql(u8, tag, "replaced_by")) &lists.replaced_by else if (std.mem.eql(u8, tag, "consider")) &lists.consider else if (std.mem.eql(u8, tag, "subset")) &lists.subsets else continue;
+            const list = inline for (IDENTIFIER_LISTS) |entry| {
+                if (std.mem.eql(u8, tag, entry[0])) break &@field(lists, entry[1]);
+            } else continue;
             const target = try targetToken(raw);
             try list.append(allocator, try decode(allocator, target.value));
         }

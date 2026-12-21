@@ -132,7 +132,7 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
         self.failure = reader.diagnostic();
     };
     const source_header = try reader.readHeader();
-    if (options.policy != .rebuild and !source_header.indexed) return error.MissingIndex;
+    if (options.policy == .open_embedded and !source_header.indexed) return error.MissingIndex;
     // Where the first record of the current list starts.
     var first: u64 = 0;
     if (options.policy == .open_embedded) {

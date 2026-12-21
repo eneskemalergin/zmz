@@ -6,10 +6,10 @@
 //! writer only.
 
 const std = @import("std");
-const base64 = @import("../binary/base64.zig");
 const builtin = @import("builtin");
-const core = @import("../binary/core.zig");
 const kernel = @import("kernel_options");
+const base64 = @import("../binary/base64.zig");
+const core = @import("../binary/core.zig");
 const overlaps = core.overlaps;
 
 pub const NAMESPACE = "http://psi.hupo.org/ms/mzml";
@@ -179,8 +179,8 @@ pub const Cursor = struct {
     attribute_ranges: std.ArrayList(AttributeRange) = .empty,
     namespace_declarations: std.ArrayList(NamespaceDeclaration) = .empty,
     attributes: std.ArrayList(Attribute) = .empty,
-    // How the attribute at each place of a tag opened when its name was last read; at first one that
-    // is valid like the rest, so that whatever equals one of them is.
+    // How the attribute at each place of a tag opened when one was last read there. Each starts as a
+    // valid opening too, so a match always means that the name and the quote are valid.
     openings: [8]Opening = @splat(.of("id=\"            ".*, 4)),
     open_names: std.ArrayList(u8) = .empty,
     namespace_bytes: std.ArrayList(u8) = .empty,
@@ -285,7 +285,6 @@ pub const Cursor = struct {
         self.depth = saved.depth;
         self.open_names.items = self.open_names.allocatedSlice()[0..saved.names];
         self.namespace_bytes.items = self.namespace_bytes.allocatedSlice()[0..saved.namespace_bytes];
-        if (self.namespace_bindings.items.len > saved.bindings) self.truncateBindings(saved.bindings);
         self.namespace_bindings.items = self.namespace_bindings.allocatedSlice()[0..saved.bindings];
         // Closing the ancestors showed again the bindings they hid; restore what each one hides.
         for (self.namespace_bindings.items) |*binding| binding.shadowed = false;
@@ -772,11 +771,10 @@ pub const Cursor = struct {
 
     fn parseQName(self: *Cursor) ParserError!NameRange {
         const start = self.event_bytes.items.len;
-        var have_character = false;
         var prefix_len: usize = 0;
         var segment_start = true;
         while (true) {
-            if (have_character and !segment_start) {
+            if (!segment_start) {
                 if (try self.source.peekSingleByte()) |bytes| {
                     const bound = @min(bytes.len, self.max_attribute_bytes -| self.event_bytes.items.len);
                     var length: usize = 0;
@@ -794,13 +792,6 @@ pub const Cursor = struct {
             const value = try self.requiredCodepoint();
             if (value.value > 0x7F) return self.malformed(.invalid_name);
             const byte: u8 = @intCast(value.value);
-            if (!have_character) {
-                if (!isAsciiNameStart(byte)) return self.malformed(.invalid_name);
-                have_character = true;
-                segment_start = false;
-                try self.appendEventByte(byte);
-                continue;
-            }
             if (byte == ':') {
                 if (prefix_len != 0 or segment_start) return self.malformed(.invalid_name);
                 prefix_len = self.event_bytes.items.len - start;
@@ -1046,22 +1037,20 @@ pub const Cursor = struct {
                 if (std.mem.eql(u8, self.event_bytes.items[previous.name.start..][0..previous.name.len], raw_name))
                     return self.malformedAt(.duplicate_attribute, attribute_offset);
             }
-            const namespace_declaration = std.mem.eql(u8, raw_name, "xmlns") or
-                (std.mem.startsWith(u8, raw_name, "xmlns:") and raw_name.len > 6);
-            if (namespace_declaration) {
-                const prefix = if (std.mem.eql(u8, raw_name, "xmlns"))
-                    Range{ .start = attribute_name.start, .len = 0 }
-                else
-                    Range{ .start = attribute_name.start + 6, .len = attribute_name.len - 6 };
-                try self.namespace_declarations.append(
-                    self.allocator,
-                    .{ .prefix = prefix, .uri = attribute_value, .offset = attribute_offset },
-                );
-            }
+            const declared: ?Range = if (std.mem.eql(u8, raw_name, "xmlns"))
+                .{ .start = attribute_name.start, .len = 0 }
+            else if (std.mem.startsWith(u8, raw_name, "xmlns:"))
+                .{ .start = attribute_name.start + 6, .len = attribute_name.len - 6 }
+            else
+                null;
+            if (declared) |prefix| try self.namespace_declarations.append(
+                self.allocator,
+                .{ .prefix = prefix, .uri = attribute_value, .offset = attribute_offset },
+            );
             try self.attribute_ranges.append(self.allocator, .{
                 .name = attribute_name,
                 .value = attribute_value,
-                .namespace_declaration = namespace_declaration,
+                .namespace_declaration = declared != null,
                 .offset = attribute_offset,
             });
         }
@@ -1419,20 +1408,19 @@ pub const Cursor = struct {
     }
 
     fn readComment(self: *Cursor) AdvanceError!void {
-        var dashes: u2 = 0;
+        var after_dash = false;
         while (true) {
             const value = try self.requiredCodepoint();
-            if (value.value == '-') {
-                if (dashes == 1) {
-                    const close = try self.requiredCodepoint();
-                    if (close.value != '>') return self.malformed(.malformed_markup);
-                    return;
-                }
-                dashes = 1;
-            } else {
-                dashes = 0;
+            if (value.value != '-') {
                 if (!isXmlChar(value.value)) return self.malformed(.invalid_character);
+                after_dash = false;
+                continue;
             }
+            if (after_dash) {
+                const close = try self.requiredCodepoint();
+                return if (close.value != '>') self.malformed(.malformed_markup);
+            }
+            after_dash = true;
         }
     }
 
@@ -1483,7 +1471,6 @@ pub const Cursor = struct {
     fn malformedAt(self: *Cursor, rule: Rule, offset: u64) AdvanceError {
         self.xml_rule = rule;
         self.failure_offset = offset;
-        self.offset = offset;
         return error.InvalidXml;
     }
 
@@ -1492,7 +1479,6 @@ pub const Cursor = struct {
         const offset = self.declaration_start + position * self.source.unitWidth();
         if (err == error.InvalidXml) return self.malformedAt(.malformed_declaration, offset);
         self.failure_offset = offset;
-        self.offset = offset;
         return err;
     }
 
@@ -1516,8 +1502,9 @@ pub const Cursor = struct {
         var version_at: usize = 0;
         var encoding: ?[]const u8 = null;
         var encoding_at: usize = 0;
-        var order: u2 = 0;
-        while (position < bytes.len and isXmlWhitespace(bytes[position])) position += 1;
+        // How many of `version`, `encoding`, and `standalone`, which come in that order, are passed.
+        var passed: u2 = 0;
+        position += whitespaceRun(bytes);
         while (true) {
             if (position == bytes.len) break;
             const name_start = position;
@@ -1525,10 +1512,10 @@ pub const Cursor = struct {
             position += 1;
             while (position < bytes.len and isAsciiNameChar(bytes[position])) position += 1;
             const name = bytes[name_start..position];
-            while (position < bytes.len and isXmlWhitespace(bytes[position])) position += 1;
+            position += whitespaceRun(bytes[position..]);
             if (position == bytes.len or bytes[position] != '=') return self.declarationError(position, error.InvalidXml);
             position += 1;
-            while (position < bytes.len and isXmlWhitespace(bytes[position])) position += 1;
+            position += whitespaceRun(bytes[position..]);
             if (position == bytes.len) return self.declarationError(position, error.InvalidXml);
             const quote = bytes[position];
             if (quote != '\'' and quote != '"') return self.declarationError(position, error.InvalidXml);
@@ -1539,25 +1526,26 @@ pub const Cursor = struct {
             const value = bytes[value_start..position];
             position += 1;
             if (std.mem.eql(u8, name, "version")) {
-                if (version != null or order != 0) return self.declarationError(name_start, error.InvalidXml);
+                if (passed != 0) return self.declarationError(name_start, error.InvalidXml);
                 version = value;
                 version_at = value_start;
+                passed = 1;
             } else if (std.mem.eql(u8, name, "encoding")) {
-                if (version == null or encoding != null or order > 0) return self.declarationError(name_start, error.InvalidXml);
+                if (passed != 1) return self.declarationError(name_start, error.InvalidXml);
                 encoding = value;
                 encoding_at = value_start;
-                order = 1;
+                passed = 2;
             } else if (std.mem.eql(u8, name, "standalone")) {
-                if (version == null or order > 1) return self.declarationError(name_start, error.InvalidXml);
+                if (passed == 0 or passed == 3) return self.declarationError(name_start, error.InvalidXml);
                 if (!std.mem.eql(u8, value, "yes") and !std.mem.eql(u8, value, "no"))
                     return self.declarationError(value_start, error.InvalidXml);
-                order = 2;
+                passed = 3;
             } else {
                 return self.declarationError(name_start, error.InvalidXml);
             }
             if (position == bytes.len) break;
             if (!isXmlWhitespace(bytes[position])) return self.declarationError(position, error.InvalidXml);
-            while (position < bytes.len and isXmlWhitespace(bytes[position])) position += 1;
+            position += whitespaceRun(bytes[position..]);
         }
         const version_value = version orelse return self.declarationError(0, error.InvalidXml);
         if (!std.mem.eql(u8, version_value, "1.0")) return self.declarationError(version_at, error.UnsupportedVersion);
@@ -1704,12 +1692,11 @@ fn ordinaryTextRun(bytes: []const u8, limit: usize) usize {
         // common text events, never pay for the kernel's call and setup.
         if (bounded.len >= 96) {
             const first = ordinaryRun(32, bounded[0..32], .{ '<', '&', ']' });
-            if (first < 32 or !core.hasAvx2()) {
-                if (first < 32) return first;
-                return 32 + ordinaryRun(32, bounded[32..], .{ '<', '&', ']' });
-            }
+            if (first < 32) return first;
+            if (!core.hasAvx2()) return 32 + ordinaryRun(32, bounded[32..], .{ '<', '&', ']' });
             const scanned = 32 + textRunAvx2(bounded[32..]);
-            if (scanned != bounded.len - (bounded.len - 32) % 32) return scanned;
+            const whole_blocks = bounded.len - (bounded.len - 32) % 32;
+            if (scanned != whole_blocks) return scanned;
             return scanned + ordinaryRun(32, bounded[scanned..], .{ '<', '&', ']' });
         }
     }
@@ -1891,9 +1878,9 @@ fn needsNoEscape(value: []const u8) bool {
     return exceptionalBytes(16, @bitCast(@as(@Vector(2, u64), words)), stops) == 0;
 }
 
-// The bytes that end an ordinary run, one bit each: control bytes, bytes from 0x80, and the stops. A
-// lane mask finds the first with one bit count, where std.simd.firstTrue takes a horizontal minimum.
-inline fn exceptionalBytes(comptime width: usize, run: @Vector(width, u8), stops: [3]u8) std.meta.Int(.unsigned, width) {
+// The bytes that end an ordinary run, one bit each: control bytes, bytes from 0x80, and the stops. The
+// trailing zeros of the mask count the bytes before the first one.
+inline fn exceptionalBytes(comptime width: usize, run: @Vector(width, u8), stops: [3]u8) @Int(.unsigned, width) {
     const Vector = @Vector(width, u8);
     var exceptional = (run < @as(Vector, @splat(0x20))) | (run >= @as(Vector, @splat(0x80)));
     inline for (stops) |stop| exceptional |= run == @as(Vector, @splat(stop));
@@ -1921,7 +1908,6 @@ fn ordinaryRun(comptime max_width: usize, bytes: []const u8, stops: [3]u8) usize
 const Source = struct {
     reader: ?*std.Io.Reader,
     detected: bool = false,
-    detection_failure: ?AdvanceError = null,
     probe: [4]u8 = undefined,
     probe_len: usize = 0,
     probe_pos: usize = 0,
@@ -1945,43 +1931,31 @@ const Source = struct {
         self.* = .{ .reader = null };
     }
 
+    // Reads the first bytes, which tell the encoding: a byte-order mark, or a `<` of one or two bytes.
     fn ensureDetected(self: *Source) ParserError!void {
         if (self.detected) return;
-        if (self.detection_failure) |failure| return failure;
         const reader = self.reader orelse return error.EndOfStream;
-
         while (self.probe_len < self.probe.len) {
-            const byte = reader.takeByte() catch |err| switch (err) {
+            self.probe[self.probe_len] = reader.takeByte() catch |err| switch (err) {
                 error.EndOfStream => break,
-                error.ReadFailed => {
-                    self.detection_failure = error.ReadFailed;
-                    return error.ReadFailed;
-                },
+                error.ReadFailed => return error.ReadFailed,
             };
-            self.probe[self.probe_len] = byte;
             self.probe_len += 1;
         }
-
-        if (self.probe_len >= 3 and
-            self.probe[0] == 0xEF and self.probe[1] == 0xBB and self.probe[2] == 0xBF)
-        {
-            self.encoding = .utf8;
-            self.probe_pos = 3;
-            self.position = 3;
-        } else if (self.probe_len >= 2 and self.probe[0] == 0xFF and self.probe[1] == 0xFE) {
-            self.encoding = .utf16_le;
-            self.probe_pos = 2;
-            self.position = 2;
-        } else if (self.probe_len >= 2 and self.probe[0] == 0xFE and self.probe[1] == 0xFF) {
-            self.encoding = .utf16_be;
-            self.probe_pos = 2;
-            self.position = 2;
-        } else if (self.probe_len >= 2 and self.probe[0] == '<' and self.probe[1] == 0) {
-            self.encoding = .utf16_le;
-        } else if (self.probe_len >= 2 and self.probe[0] == 0 and self.probe[1] == '<') {
-            self.encoding = .utf16_be;
-        } else {
-            self.encoding = .utf8;
+        const starts = [_]struct { []const u8, Encoding, usize }{
+            .{ "\xef\xbb\xbf", .utf8, 3 },
+            .{ "\xff\xfe", .utf16_le, 2 },
+            .{ "\xfe\xff", .utf16_be, 2 },
+            .{ "<\x00", .utf16_le, 0 },
+            .{ "\x00<", .utf16_be, 0 },
+        };
+        for (starts) |start| {
+            if (!std.mem.startsWith(u8, self.probe[0..self.probe_len], start[0])) continue;
+            self.encoding = start[1];
+            // A mark is no part of the document's text.
+            self.probe_pos = start[2];
+            self.position = start[2];
+            break;
         }
         self.detected = true;
     }
@@ -1999,10 +1973,7 @@ const Source = struct {
             return byte;
         }
         const reader = self.reader orelse return error.EndOfStream;
-        const byte = reader.takeByte() catch |err| switch (err) {
-            error.EndOfStream => return error.EndOfStream,
-            error.ReadFailed => return error.ReadFailed,
-        };
+        const byte = try reader.takeByte();
         try self.addPosition(1);
         return byte;
     }
@@ -2669,8 +2640,7 @@ pub const Writer = struct {
     }
 
     fn writeByte(self: *Writer, byte: u8) WriterError!void {
-        var bytes = [1]u8{byte};
-        try self.writeBytes(&bytes);
+        try self.writeBytes(&.{byte});
     }
 
     fn writeEscapedAttribute(self: *Writer, value: []const u8) WriterError!void {
@@ -2717,27 +2687,18 @@ pub const Writer = struct {
             const start = index;
             const codepoint = decodeValue(value, &index) catch |err| return self.fail(err);
             if (!isXmlChar(codepoint)) return self.fail(error.InvalidCharacter);
-            var replacement: ?[]const u8 = null;
-            if (codepoint == '&') {
-                replacement = "&amp;";
-                brackets = 0;
-            } else if (codepoint == '<') {
-                replacement = "&lt;";
-                brackets = 0;
-            } else if (codepoint == '\r') {
-                replacement = "&#xD;";
-                brackets = 0;
-            } else if (codepoint == ']') {
-                if (brackets < 2) brackets += 1;
-            } else {
-                if (codepoint == '>' and brackets == 2) replacement = "&gt;";
-                brackets = 0;
-            }
-            if (replacement) |escaped| {
-                if (plain_start != start) try self.writeBytes(value[plain_start..start]);
-                try self.writeBytes(escaped);
-                plain_start = index;
-            }
+            const closes_cdata = codepoint == '>' and brackets == 2;
+            brackets = if (codepoint == ']') @min(brackets + 1, 2) else 0;
+            const replacement: []const u8 = switch (codepoint) {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '\r' => "&#xD;",
+                '>' => if (closes_cdata) "&gt;" else continue,
+                else => continue,
+            };
+            if (plain_start != start) try self.writeBytes(value[plain_start..start]);
+            try self.writeBytes(replacement);
+            plain_start = index;
         }
         if (plain_start != value.len) try self.writeBytes(value[plain_start..]);
         self.text_brackets = brackets;

@@ -1179,7 +1179,7 @@ fn addParam(self: *Engine, storage: *Storage, selected: ParamKind, values: *cons
     };
 }
 
-// A parameter's values as they are moved into storage, one after the other.
+// Texts as they are moved into storage, one after the other.
 const KeptBytes = struct {
     rest: [*]u8,
 
@@ -1265,41 +1265,24 @@ fn copyAttributes(
     comptime retain: bool,
 ) Error![]const model.Attribute {
     if (requires_id and start.attribute(null, "id") == null) return try self.attributeError(error.MissingAttribute, .id);
-    if (retain and self.cursor.hasAdditionalNamespaces()) return self.copyForeignAttributes(storage, start.*, null);
-    var byte_count: usize = 0;
-    var attribute_count: usize = 0;
+    if (!retain) return &.{};
+    if (self.cursor.hasAdditionalNamespaces()) return self.copyForeignAttributes(storage, start.*, null);
+    var length: usize = 0;
     for (start.attributes) |attribute| {
         const name = attribute.name.expanded;
         if (name.namespace_uri) |uri| {
             if (!std.mem.eql(u8, uri, xml.XSI) or !std.mem.eql(u8, name.local, "schemaLocation"))
-                return if (retain) self.copyForeignAttributes(storage, start.*, null) else &.{};
+                return self.copyForeignAttributes(storage, start.*, null);
         }
-        if (retain) {
-            attribute_count += 1;
-            byte_count = std.math.add(usize, byte_count, name.local.len) catch return error.LimitExceeded;
-            byte_count = std.math.add(usize, byte_count, attribute.value.len) catch return error.LimitExceeded;
-        }
+        length += name.local.len + attribute.value.len;
     }
-    if (!retain) return &.{};
-    const result = try storage.alloc(model.Attribute, attribute_count);
-    const bytes = try storage.alloc(u8, byte_count);
-    var offset: usize = 0;
-    var position: usize = 0;
-    for (start.attributes) |attribute| {
-        const name = attribute.name.expanded;
-        const copied_name = bytes[offset..][0..name.local.len];
-        @memcpy(copied_name, name.local);
-        offset += name.local.len;
-        const value = bytes[offset..][0..attribute.value.len];
-        @memcpy(value, attribute.value);
-        offset += attribute.value.len;
-        result[position] = .{
-            .name = copied_name,
-            .namespace_uri = if (name.namespace_uri != null) xml.XSI else null,
-            .value = value,
-        };
-        position += 1;
-    }
+    const result = try storage.alloc(model.Attribute, start.attributes.len);
+    var kept: KeptBytes = .{ .rest = (try storage.alloc(u8, length)).ptr };
+    for (start.attributes, result) |attribute, *copied| copied.* = .{
+        .name = kept.add(attribute.name.expanded.local).?,
+        .namespace_uri = if (attribute.name.expanded.namespace_uri != null) xml.XSI else null,
+        .value = kept.add(attribute.value).?,
+    };
     return result;
 }
 

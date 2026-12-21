@@ -202,10 +202,10 @@ fn find(
     result.issues.unrecognized_declaration_name = declaration.full_name != null and
         !knownName(declaration.full_name, resource.identity);
     result.version = try self.version(resource.*, declaration.version, remaining);
-    if (accession) |identity| {
-        if (identity.curie()) |curie|
+    if (accession) |given| {
+        if (given.curie()) |curie|
             result.issues.namespace_mismatch = !std.mem.eql(u8, curie.prefix, resource.identity.namespace);
-        result.match = resource.lookup(identity.raw);
+        result.match = resource.lookup(given.raw);
         result.issues.unknown_accession = result.match == null;
         if (result.match) |match| {
             result.issues.obsolete = match.term.obsolete();

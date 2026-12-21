@@ -233,8 +233,8 @@ pub const TextTable = struct {
             .position => |position| return .{ .position = position, .added = false },
             .crowded => return error.LimitExceeded,
             .room => |room| {
-                const position = std.math.cast(u32, self.texts.items.len) orelse return error.LimitExceeded;
-                if (position == std.math.maxInt(u32)) return error.LimitExceeded;
+                if (self.texts.items.len >= std.math.maxInt(u32)) return error.LimitExceeded;
+                const position: u32 = @intCast(self.texts.items.len);
                 self.table.take(room, hash, position);
                 self.texts.appendAssumeCapacity(text);
                 return .{ .position = position, .added = true };
