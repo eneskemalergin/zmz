@@ -5,14 +5,16 @@ const zmz = @import("zmz");
 const imzml = zmz.imzml;
 const mzml = zmz.mzml;
 const support = @import("support.zig");
+const CallingWriter = @import("../mzml/support.zig").CallingWriter;
+const Refusals = @import("../mzml/support.zig").Refusals;
 
 const Node = mzml.model.Node;
 const Entry = mzml.cv.Entry;
 const Values = mzml.arrays.Values;
 const io = std.testing.io;
 
-/// A header that already carries pair terms of another pair, a term of its own in `fileContent`,
-/// and the type, compression, and role of each array in a group, as the example pairs have them.
+// A header that already carries pair terms of another pair, a term of its own in `fileContent`,
+// and the type, compression, and role of each array in a group, as the example pairs have them.
 const HEADER =
     "<mzML xmlns='http://psi.hupo.org/ms/mzml' version='1.1' id='image'>" ++
     "<cvList count='1'><cv id='MS' fullName='PSI-MS' URI='urn:test' version='4.1.0'/></cvList>" ++
@@ -38,6 +40,10 @@ const MZ = [_]f64{ 100.5, 200.25, 300.125 };
 const FIRST = [_]f32{ 1, 2.5, 3 };
 const SECOND = [_]f32{ 40, 50, 60 };
 
+// The values of a spectrum's two arrays.
+const FIRST_VALUES = [_]Values{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } };
+const SECOND_VALUES = [_]Values{ .{ .float64 = &MZ }, .{ .float32 = &SECOND } };
+
 fn refTo(comptime id: []const u8) Entry {
     return .{ .group_ref = .{ .ref = id } };
 }
@@ -47,7 +53,7 @@ fn array(comptime params: []const Entry) Node {
     return .{ .kind = .binary_data_array, .params = params, .children = &.{.{ .kind = .binary, .text = "" }} };
 }
 
-/// A spectrum with an m/z array and an intensity array described through the header's groups.
+// A spectrum with an m/z array and an intensity array described through the header's groups.
 fn spectrum(comptime id: []const u8) Node {
     return comptime .{
         .kind = .spectrum,
@@ -59,7 +65,7 @@ fn spectrum(comptime id: []const u8) Node {
     };
 }
 
-/// A spectrum with one array of the given parameters.
+// A spectrum with one array of the given parameters.
 fn lone(comptime id: []const u8, comptime params: []const Entry) Node {
     return comptime .{
         .kind = .spectrum,
@@ -68,7 +74,7 @@ fn lone(comptime id: []const u8, comptime params: []const Entry) Node {
     };
 }
 
-/// The two outputs of a writer: the document in a file, and the binary file in memory.
+// The two outputs of a writer: the document in a file, and the binary file in memory.
 const Out = struct {
     dir: std.testing.TmpDir,
     file: std.Io.File,
@@ -96,7 +102,7 @@ const Out = struct {
         self.dir.cleanup();
     }
 
-    /// The document as written so far; the caller frees it.
+    // The document as written so far; the caller frees it.
     fn document(self: *Out) ![]u8 {
         try self.sink.interface.flush();
         return self.dir.dir.readFileAlloc(io, "out.imzML", std.testing.allocator, .limited(1 << 20));
@@ -115,8 +121,8 @@ test "[integration] - [imzML writing]: writes a pair that reads back, with the p
     defer writer.deinit();
     try writer.writeHeader(header.*);
     try writer.beginSpectra(2, "dp");
-    try writer.writeSpectrum(spectrum("Scan=1"), header.groups, .{ .x = 1, .y = 1 }, &.{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } });
-    try writer.writeSpectrum(spectrum("Scan=2"), header.groups, .{ .x = 2, .y = 1, .z = 3 }, &.{ .{ .float64 = &MZ }, .{ .float32 = &SECOND } });
+    try writer.writeSpectrum(spectrum("Scan=1"), header.groups, .{ .x = 1, .y = 1 }, &FIRST_VALUES);
+    try writer.writeSpectrum(spectrum("Scan=2"), header.groups, .{ .x = 2, .y = 1, .z = 3 }, &SECOND_VALUES);
     try writer.finish();
     try std.testing.expectEqual(null, writer.diagnostic());
     const document = try out.document();
@@ -165,7 +171,10 @@ test "[integration] - [imzML writing]: writes a pair that reads back, with the p
     try std.testing.expectEqualSlices(f64, &MZ, decoded.get(0).?.values.float64);
     try std.testing.expectEqualSlices(f32, &FIRST, decoded.get(1).?.values.float32);
     const place = (try imzml.External.read(first.binaryArrays()[1], read.groups)).?;
-    try std.testing.expectEqual(imzml.External{ .offset = 40, .count = 3, .encoded_length = 12, .storage = .float32, .compression = .none, .role = .intensity }, place);
+    try std.testing.expectEqual(
+        imzml.External{ .offset = 40, .count = 3, .encoded_length = 12, .storage = .float32, .compression = .none, .role = .intensity },
+        place,
+    );
     const second = (try reader.next(&decoded)).?;
     try std.testing.expectEqual(imzml.Position{ .x = 2, .y = 1, .z = 3 }, (try imzml.position(second, read.groups)).?);
     try std.testing.expectEqualSlices(f32, &SECOND, decoded.get(1).?.values.float32);
@@ -177,13 +186,18 @@ test "[integration] - [imzML writing]: writes a continuous pair's m/z array once
     const header = try out.init();
     defer out.deinit();
     const id = try imzml.Uuid.parse(support.UUID_TEXT);
-    var writer = try imzml.Writer.init(std.testing.allocator, &out.sink, &out.binary.writer, .{ .mode = .continuous, .checksum = .md5, .uuid = id });
+    var writer = try imzml.Writer.init(
+        std.testing.allocator,
+        &out.sink,
+        &out.binary.writer,
+        .{ .mode = .continuous, .checksum = .md5, .uuid = id },
+    );
     defer writer.deinit();
     try std.testing.expect(writer.uuid().eql(id));
     try writer.writeHeader(header.*);
     // The count is not known yet; finish fills it in.
     try writer.beginSpectra(null, "dp");
-    try writer.writeSpectrum(spectrum("a"), header.groups, .{ .x = 1, .y = 1 }, &.{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } });
+    try writer.writeSpectrum(spectrum("a"), header.groups, .{ .x = 1, .y = 1 }, &FIRST_VALUES);
     try std.testing.expectEqual(@as(usize, 16 + 24 + 12), out.binary.written().len);
 
     // Other m/z values, or the same in another type, break the mode's promise: nothing is written.
@@ -191,19 +205,25 @@ test "[integration] - [imzML writing]: writes a continuous pair's m/z array once
     const narrow = [_]f32{ 100.5, 200.25, 300.125 };
     const before = try out.document();
     defer std.testing.allocator.free(before);
-    try std.testing.expectError(error.InvalidOptions, writer.writeSpectrum(spectrum("b"), header.groups, .{ .x = 2, .y = 1 }, &.{ .{ .float64 = &other }, .{ .float32 = &SECOND } }));
+    try std.testing.expectError(
+        error.InvalidOptions,
+        writer.writeSpectrum(spectrum("b"), header.groups, .{ .x = 2, .y = 1 }, &.{ .{ .float64 = &other }, .{ .float32 = &SECOND } }),
+    );
     const report = writer.diagnostic().?;
     try std.testing.expectEqual(imzml.Diagnostic.Operation.write_record, report.operation);
     try std.testing.expectEqual(@as(usize, 1), report.record.?.ordinal);
     try std.testing.expectEqual(@as(usize, 0), report.array_position.?);
-    try std.testing.expectError(error.TypeMismatch, writer.writeSpectrum(spectrum("b"), header.groups, null, &.{ .{ .float32 = &narrow }, .{ .float32 = &SECOND } }));
+    try std.testing.expectError(
+        error.TypeMismatch,
+        writer.writeSpectrum(spectrum("b"), header.groups, null, &.{ .{ .float32 = &narrow }, .{ .float32 = &SECOND } }),
+    );
     try std.testing.expectEqual(@as(usize, 16 + 24 + 12), out.binary.written().len);
     const after = try out.document();
     defer std.testing.allocator.free(after);
     try std.testing.expectEqualStrings(before, after);
 
     // The writer goes on, and the refusal is forgotten.
-    try writer.writeSpectrum(spectrum("b"), header.groups, .{ .x = 2, .y = 1 }, &.{ .{ .float64 = &MZ }, .{ .float32 = &SECOND } });
+    try writer.writeSpectrum(spectrum("b"), header.groups, .{ .x = 2, .y = 1 }, &SECOND_VALUES);
     try std.testing.expectEqual(null, writer.diagnostic());
     try writer.finish();
     const ibd = out.binary.written();
@@ -246,9 +266,20 @@ test "[edge] - [imzML writing]: writes each type, empty arrays, and positions on
         .kind = .binary_data_array_list,
         .children = comptime &.{ array(&.{}), array(&.{}), array(&.{}), array(&.{}), array(&.{}) },
     }} };
-    try writer.writeSpectrum(bare, header.groups, null, &.{ .{ .float64 = &f64s }, .{ .float32 = &f32s }, .{ .int32 = &i32s }, .{ .int64 = &i64s }, .{ .float32 = &.{} } });
+    try writer.writeSpectrum(bare, header.groups, null, &.{
+        .{ .float64 = &f64s },
+        .{ .float32 = &f32s },
+        .{ .int32 = &i32s },
+        .{ .int64 = &i64s },
+        .{ .float32 = &.{} },
+    });
     // No arrays at all.
-    try writer.writeSpectrum(.{ .kind = .spectrum, .attributes = &.{.{ .name = "id", .value = "none" }} }, header.groups, .{ .x = 0, .y = 9 }, &.{});
+    try writer.writeSpectrum(
+        .{ .kind = .spectrum, .attributes = &.{.{ .name = "id", .value = "none" }} },
+        header.groups,
+        .{ .x = 0, .y = 9 },
+        &.{},
+    );
     // A scan that has a position, one of its terms through a group the writer cannot change.
     const placed: Node = .{ .kind = .spectrum, .attributes = &.{.{ .name = "id", .value = "moved" }}, .children = &.{
         .{ .kind = .scan_list, .attributes = &.{.{ .name = "count", .value = "1" }}, .children = &.{.{ .kind = .scan, .params = &.{
@@ -299,10 +330,13 @@ test "[failure] - [imzML writing]: refuses what would not read back, writes noth
     var out: Out = undefined;
     const header = try out.init();
     defer out.deinit();
-    try std.testing.expectError(error.InvalidOptions, imzml.Writer.init(std.testing.allocator, &out.sink, &out.binary.writer, .{ .checksum = .sha256 }));
+    try std.testing.expectError(
+        error.InvalidOptions,
+        imzml.Writer.init(std.testing.allocator, &out.sink, &out.binary.writer, .{ .checksum = .sha256 }),
+    );
     var writer = try imzml.Writer.init(std.testing.allocator, &out.sink, &out.binary.writer, .{});
     defer writer.deinit();
-    const values = [_]Values{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } };
+    const values = FIRST_VALUES;
 
     // Calls out of order.
     try std.testing.expectError(error.InvalidState, writer.beginSpectra(1, "dp"));
@@ -314,7 +348,10 @@ test "[failure] - [imzML writing]: refuses what would not read back, writes noth
     var bare = header.*;
     bare.document.children = &.{};
     try std.testing.expectError(error.InvalidStructure, writer.writeHeader(bare));
-    const grouped_content: Node = .{ .kind = .file_description, .children = &.{.{ .kind = .file_content, .params = &.{.{ .group_ref = .{ .ref = "pair" } }} }} };
+    const grouped_content: Node = .{
+        .kind = .file_description,
+        .children = &.{.{ .kind = .file_content, .params = &.{.{ .group_ref = .{ .ref = "pair" } }} }},
+    };
     var grouped = header.*;
     grouped.document.children = &.{ header.document.child(.cv_list).?, grouped_content };
     grouped.groups = &.{.{ .id = "pair", .entries = &.{.{ .cv = .{ .accession = imzml.Terms.UUID, .value = support.UUID_TEXT } }} }};
@@ -384,14 +421,24 @@ test "[edge] - [imzML writing]: says every array it stores is external data, wha
     // The array's own term says the opposite of where the writer puts the values, or says nothing
     // a reader can parse: both are replaced.
     inline for (.{ "false", "yes" }, .{ "a", "b" }) |value, id| {
-        const node = comptime lone(id, &.{ float64, none, .{ .cv = .{ .cv_ref = "IMS", .accession = imzml.Terms.EXTERNAL_DATA, .name = "external data", .value = value } } });
+        const node = comptime lone(id, &.{
+            float64,
+            none,
+            .{ .cv = .{ .cv_ref = "IMS", .accession = imzml.Terms.EXTERNAL_DATA, .name = "external data", .value = value } },
+        });
         try writer.writeSpectrum(node, header.groups, null, &.{.{ .float64 = &MZ }});
     }
     // A false through a group cannot be changed from here: the spectrum is refused, and nothing
     // is written.
-    const groups = [_]mzml.cv.Group{.{ .id = "local", .entries = &.{.{ .cv = .{ .accession = imzml.Terms.EXTERNAL_DATA, .value = "false" } }} }};
+    const groups = [_]mzml.cv.Group{.{
+        .id = "local",
+        .entries = &.{.{ .cv = .{ .accession = imzml.Terms.EXTERNAL_DATA, .value = "false" } }},
+    }};
     const before = out.binary.written().len;
-    try std.testing.expectError(error.ConflictingParameter, writer.writeSpectrum(comptime lone("c", &.{ float64, none, refTo("local") }), &groups, null, &.{.{ .float64 = &MZ }}));
+    try std.testing.expectError(
+        error.ConflictingParameter,
+        writer.writeSpectrum(comptime lone("c", &.{ float64, none, refTo("local") }), &groups, null, &.{.{ .float64 = &MZ }}),
+    );
     try std.testing.expectEqual(@as(usize, 0), writer.diagnostic().?.array_position.?);
     try std.testing.expectEqual(before, out.binary.written().len);
     try writer.finish();
@@ -404,7 +451,7 @@ test "[edge] - [imzML writing]: says every array it stores is external data, wha
     try std.testing.expectEqual(@as(usize, 0), count(document, "value=\"yes\""));
 }
 
-/// A spectrum with two arrays described by one group.
+// A spectrum with two arrays described by one group.
 fn twin(comptime id: []const u8, comptime group: []const u8) Node {
     return comptime .{
         .kind = .spectrum,
@@ -422,15 +469,25 @@ test "[failure] - [imzML writing]: refuses a second m/z or intensity array in a 
         defer writer.deinit();
         try writer.writeHeader(header.*);
         try writer.beginSpectra(null, "dp");
-        try writer.writeSpectrum(spectrum("first"), header.groups, null, &.{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } });
+        try writer.writeSpectrum(spectrum("first"), header.groups, null, &FIRST_VALUES);
         const written = out.binary.written().len;
         // A pixel is read by one array of each role; the index refuses a spectrum with two.
-        try std.testing.expectError(error.RepeatedArray, writer.writeSpectrum(twin("mz", "mz"), header.groups, null, &.{ .{ .float64 = &MZ }, .{ .float64 = &MZ } }));
+        try std.testing.expectError(
+            error.RepeatedArray,
+            writer.writeSpectrum(twin("mz", "mz"), header.groups, null, &.{ .{ .float64 = &MZ }, .{ .float64 = &MZ } }),
+        );
         try std.testing.expectEqual(@as(usize, 1), writer.diagnostic().?.array_position.?);
-        try std.testing.expectError(error.RepeatedArray, writer.writeSpectrum(twin("intensity", "intensity"), header.groups, null, &.{ .{ .float32 = &FIRST }, .{ .float32 = &SECOND } }));
+        try std.testing.expectError(
+            error.RepeatedArray,
+            writer.writeSpectrum(twin("intensity", "intensity"), header.groups, null, &.{ .{ .float32 = &FIRST }, .{ .float32 = &SECOND } }),
+        );
         try std.testing.expectEqual(written, out.binary.written().len);
         // Arrays of other roles may repeat.
-        const plain = comptime Node{ .kind = .spectrum, .attributes = &.{.{ .name = "id", .value = "plain" }}, .children = &.{.{ .kind = .binary_data_array_list, .children = &.{ array(&.{}), array(&.{}) } }} };
+        const plain = comptime Node{
+            .kind = .spectrum,
+            .attributes = &.{.{ .name = "id", .value = "plain" }},
+            .children = &.{.{ .kind = .binary_data_array_list, .children = &.{ array(&.{}), array(&.{}) } }},
+        };
         try writer.writeSpectrum(plain, header.groups, null, &.{ .{ .int32 = &.{ 1, 2 } }, .{ .int32 = &.{3} } });
         try writer.finish();
         const document = try out.document();
@@ -452,7 +509,7 @@ test "[failure] - [imzML writing]: stops for good when an output fails" {
     defer writer.deinit();
     try writer.writeHeader(header.*);
     try writer.beginSpectra(null, "dp");
-    try std.testing.expectError(error.WriteFailed, writer.writeSpectrum(spectrum("s"), header.groups, null, &.{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } }));
+    try std.testing.expectError(error.WriteFailed, writer.writeSpectrum(spectrum("s"), header.groups, null, &FIRST_VALUES));
     const report = writer.diagnostic().?;
     try std.testing.expectEqual(imzml.Diagnostic.File.binary, report.file);
     try std.testing.expectEqual(imzml.Diagnostic.Id.write_failed, report.id);
@@ -469,9 +526,9 @@ test "[failure] - [imzML writing]: stops for good when an output fails" {
     defer other.deinit();
     try other.writeHeader(again.*);
     try other.beginSpectra(1, "dp");
-    try other.writeSpectrum(spectrum("s"), again.groups, null, &.{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } });
+    try other.writeSpectrum(spectrum("s"), again.groups, null, &FIRST_VALUES);
     // One more than the count the list was opened with.
-    try std.testing.expectError(error.CountMismatch, other.writeSpectrum(spectrum("t"), again.groups, null, &.{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } }));
+    try std.testing.expectError(error.CountMismatch, other.writeSpectrum(spectrum("t"), again.groups, null, &FIRST_VALUES));
     try std.testing.expectEqual(imzml.Diagnostic.File.document, other.diagnostic().?.file);
     try std.testing.expectEqual(mzml.Diagnostic.Operation.write_record, other.diagnostic().?.detail.document.operation);
     // The refused spectrum's arrays did not reach the binary file.
@@ -494,70 +551,44 @@ test "[failure] - [imzML writing]: refuses a document file that already holds by
 }
 
 test "[failure] - [imzML writing]: a binary sink cannot call back into the writer that drains into it" {
-    const Reentrant = struct {
-        interface: std.Io.Writer,
-        out: *std.Io.Writer,
-        target: ?*imzml.Writer = null,
-        groups: []const mzml.cv.Group = &.{},
-        refused: usize = 0,
-        accepted: usize = 0,
+    const Hook = struct {
+        target: *imzml.Writer,
+        groups: []const mzml.cv.Group,
+        calls: Refusals = .{},
 
-        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-            const self: *@This() = @alignCast(@fieldParentPtr("interface", w));
-            if (self.target) |target| {
-                const values = [_]Values{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } };
-                if (target.writeSpectrum(spectrum("inner"), self.groups, null, &values)) |_| {
-                    self.accepted += 1;
-                } else |err| if (err == error.InvalidState) {
-                    self.refused += 1;
-                } else return error.WriteFailed;
-                if (target.finish()) |_| {
-                    self.accepted += 1;
-                } else |err| if (err == error.InvalidState) {
-                    self.refused += 1;
-                } else return error.WriteFailed;
-            }
-            try self.out.writeAll(w.buffered());
-            w.end = 0;
-            var written: usize = 0;
-            for (data[0 .. data.len - 1]) |bytes| {
-                try self.out.writeAll(bytes);
-                written += bytes.len;
-            }
-            for (0..splat) |_| try self.out.writeAll(data[data.len - 1]);
-            return written + data[data.len - 1].len * splat;
+        fn call(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls.tally(self.target.writeSpectrum(spectrum("inner"), self.groups, null, &FIRST_VALUES));
+            self.calls.tally(self.target.finish());
         }
     };
-    const id: imzml.Uuid = .{ .bytes = .{ 0x52, 0x33, 0xf9, 0xe6, 0x09, 0xb9, 0x4a, 0x00, 0xab, 0x01, 0xaf, 0x5d, 0xf4, 0xbe, 0x38, 0x15 } };
     var outputs: [2]Out = undefined;
     var documents: [2][]u8 = undefined;
-    var refused: usize = 0;
-    for (&outputs, &documents, [_]bool{ false, true }) |*out, *document, reenter| {
+    for (&outputs, &documents, [_]bool{ false, true }) |*out, *document, calls_back| {
         const header = try out.init();
         var buffer: [8]u8 = undefined;
-        var sink: Reentrant = .{ .interface = .{ .vtable = &.{ .drain = Reentrant.drain }, .buffer = &buffer }, .out = &out.binary.writer, .groups = header.groups };
-        var writer = try imzml.Writer.init(std.testing.allocator, &out.sink, &sink.interface, .{ .uuid = id });
+        var sink: CallingWriter = .init(&buffer, &out.binary.writer, Hook.call);
+        var writer = try imzml.Writer.init(std.testing.allocator, &out.sink, &sink.interface, .{ .uuid = support.UUID });
         defer writer.deinit();
-        if (reenter) sink.target = &writer;
+        var hook: Hook = .{ .target = &writer, .groups = header.groups };
+        if (calls_back) sink.context = &hook;
         try writer.writeHeader(header.*);
         try writer.beginSpectra(2, "dp");
-        try writer.writeSpectrum(spectrum("Scan=1"), header.groups, .{ .x = 1, .y = 1 }, &.{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } });
-        try writer.writeSpectrum(spectrum("Scan=2"), header.groups, .{ .x = 2, .y = 1 }, &.{ .{ .float64 = &MZ }, .{ .float32 = &SECOND } });
+        try writer.writeSpectrum(spectrum("Scan=1"), header.groups, .{ .x = 1, .y = 1 }, &FIRST_VALUES);
+        try writer.writeSpectrum(spectrum("Scan=2"), header.groups, .{ .x = 2, .y = 1 }, &SECOND_VALUES);
         try writer.finish();
-        sink.target = null;
+        sink.context = null;
         try sink.interface.flush();
         // Each call from the sink is refused without a report, and the pair is the one written
         // without them.
-        try std.testing.expectEqual(@as(usize, 0), sink.accepted);
+        if (calls_back) try hook.calls.expectAll();
         try std.testing.expectEqual(null, writer.diagnostic());
-        refused += sink.refused;
         document.* = try out.document();
     }
     defer for (&outputs, documents) |*out, document| {
         std.testing.allocator.free(document);
         out.deinit();
     };
-    try std.testing.expect(refused != 0);
     try std.testing.expectEqualStrings(documents[0], documents[1]);
     try std.testing.expectEqualSlices(u8, outputs[0].binary.written(), outputs[1].binary.written());
 }
@@ -635,8 +666,13 @@ test "[failure] - [imzML writing]: frees everything when an allocation fails" {
             defer writer.deinit();
             try writer.writeHeader(header.*);
             try writer.beginSpectra(null, "dp");
-            try writer.writeSpectrum(spectrum("a"), header.groups, .{ .x = 1, .y = 1 }, &.{ .{ .float64 = &MZ }, .{ .float32 = &FIRST } });
-            try writer.writeSpectrum(.{ .kind = .spectrum, .attributes = &.{.{ .name = "id", .value = "b" }} }, header.groups, .{ .x = 2, .y = 1 }, &.{});
+            try writer.writeSpectrum(spectrum("a"), header.groups, .{ .x = 1, .y = 1 }, &FIRST_VALUES);
+            try writer.writeSpectrum(
+                .{ .kind = .spectrum, .attributes = &.{.{ .name = "id", .value = "b" }} },
+                header.groups,
+                .{ .x = 2, .y = 1 },
+                &.{},
+            );
             try writer.finish();
         }
     }.run, .{});

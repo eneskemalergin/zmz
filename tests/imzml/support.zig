@@ -16,13 +16,13 @@ pub const ZLIB = "MS:1000574";
 pub const MZ = "MS:1000514";
 pub const INTENSITY = "MS:1000515";
 
-/// The UUID the definition gives as its example, and the bytes it says a binary file starts with.
+// The UUID the definition gives as its example, and the bytes it says a binary file starts with.
 pub const UUID_TEXT = "5233f9e6-09b9-4a00-ab01-af5df4be3815";
 pub const UUID: imzml.Uuid = .{ .bytes = .{ 0x52, 0x33, 0xf9, 0xe6, 0x09, 0xb9, 0x4a, 0x00, 0xab, 0x01, 0xaf, 0x5d, 0xf4, 0xbe, 0x38, 0x15 } };
 
-/// One array of a record: the bytes that go into the binary file and the terms that describe
-/// them. A null field leaves its term out; `offset` overrides where the terms say it lies, and
-/// `stored = false` keeps the bytes out of the file.
+// One array of a record: the bytes that go into the binary file and the terms that describe
+// them. A null field leaves its term out; `offset` overrides where the terms say it lies, and
+// `stored = false` keeps the bytes out of the file.
 pub const Array = struct {
     bytes: []const u8 = &.{},
     count: ?u64 = null,
@@ -32,10 +32,10 @@ pub const Array = struct {
     encoded_length: ?u64 = null,
     offset: ?u64 = null,
     stored: bool = true,
-    /// Base64 text for the `binary` element; with `external = false` the array has no offset.
+    // Base64 text for the `binary` element; with `external = false` the array has no offset.
     text: []const u8 = "",
     external: bool = true,
-    /// For an array kept in the document: its `arrayLength`.
+    // For an array kept in the document: its `arrayLength`.
     array_length: ?usize = null,
 
     pub fn of(comptime T: type, values: []const T, role: ?[]const u8) Array {
@@ -69,13 +69,11 @@ pub const Pair = struct {
     in_chromatograms: bool = false,
 
     pub const Options = struct {
-        /// The text of the UUID term; null leaves the term out.
+        // The text of the UUID term; null leaves the term out.
         uuid_text: ?[]const u8 = UUID_TEXT,
-        /// The first 16 bytes of the binary file.
+        // The first 16 bytes of the binary file.
         uuid_bytes: [16]u8 = UUID.bytes,
         mode: ?[]const u8 = "IMS:1000031",
-        /// Extra `cvParam` elements for `fileContent`, as XML.
-        file_content: []const u8 = "",
     };
 
     pub fn init(allocator: std.mem.Allocator, options: Options) !Pair {
@@ -87,7 +85,6 @@ pub const Pair = struct {
             "<cvList count='3'><cv id='MS'/><cv id='UO'/><cv id='IMS'/></cvList><fileDescription><fileContent>");
         if (options.uuid_text) |text| try out.print("<cvParam cvRef='IMS' accession='IMS:1000080' name='universally unique identifier' value='{s}'/>", .{text});
         if (options.mode) |mode| try out.print("<cvParam cvRef='IMS' accession='{s}' name='mode'/>", .{mode});
-        try out.writeAll(options.file_content);
         try out.writeAll("</fileContent></fileDescription><run id='r'>");
         return self;
     }
@@ -122,7 +119,7 @@ pub const Pair = struct {
         self.chromatograms += 1;
     }
 
-    /// Closes the document; `self.document.items` and `self.ibd.items` are then the pair.
+    // Closes the document; `self.document.items` and `self.ibd.items` are then the pair.
     pub fn finish(self: *Pair) !void {
         const body = self.body.written();
         // Spectra come first in the body, then chromatograms.
@@ -167,7 +164,7 @@ pub const Pair = struct {
     }
 };
 
-/// A reader over a finished pair held in memory.
+// A reader over a finished pair held in memory.
 pub const Opened = struct {
     input: std.Io.Reader,
     reader: imzml.Reader,
@@ -178,39 +175,4 @@ pub const Opened = struct {
     }
 };
 
-/// An `std.Io` that counts the stats and positional reads of the files read through it, and
-/// makes one chosen stat report a larger file, as if the file had changed just then.
-pub const CountingIo = struct {
-    calls: usize = 0,
-    reads: usize = 0,
-    fail_at: ?usize = null,
-    vtable: std.Io.VTable = undefined,
-
-    pub fn io(self: *CountingIo) std.Io {
-        self.vtable = std.Io.failing.vtable.*;
-        self.vtable.fileStat = stat;
-        self.vtable.fileReadPositional = read;
-        return .{ .userdata = self, .vtable = &self.vtable };
-    }
-
-    /// Starts counting again; the stat numbered `fail_at`, from 1, reports the change.
-    pub fn restart(self: *CountingIo, fail_at: ?usize) void {
-        self.calls = 0;
-        self.reads = 0;
-        self.fail_at = fail_at;
-    }
-
-    fn stat(data: ?*anyopaque, file: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
-        const self: *CountingIo = @ptrCast(@alignCast(data.?));
-        self.calls += 1;
-        var result = try file.stat(std.testing.io);
-        if (self.fail_at == self.calls) result.size += 1;
-        return result;
-    }
-
-    fn read(data: ?*anyopaque, file: std.Io.File, slices: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
-        const self: *CountingIo = @ptrCast(@alignCast(data.?));
-        self.reads += 1;
-        return std.testing.io.vtable.fileReadPositional(std.testing.io.userdata, file, slices, offset);
-    }
-};
+pub const CountingIo = @import("../mzml/support.zig").CountingIo;

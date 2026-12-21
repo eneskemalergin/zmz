@@ -197,7 +197,10 @@ test "[edge] - [imzML reading]: reads each stored type, zlib arrays, and arrays 
 test "[failure] - [imzML reading]: refuses an array outside the binary file before it sizes any storage" {
     // The limit would refuse this array too; the file's size is what stops it, so nothing was
     // sized for it.
-    var past = try onePair(&.{ .of(f32, &INTENSITY_A, support.INTENSITY), .{ .count = 1 << 40, .type_term = support.FLOAT64, .stored = false } });
+    var past = try onePair(&.{
+        .of(f32, &INTENSITY_A, support.INTENSITY),
+        .{ .count = 1 << 40, .type_term = support.FLOAT64, .stored = false },
+    });
     defer past.deinit();
     const size = past.ibd.items.len;
     var report = try expectFirstFails(error.TruncatedSource, &past, .{});
@@ -256,7 +259,7 @@ test "[failure] - [imzML reading]: applies the array limits and names the one th
     report = try expectFirstFails(error.LimitExceeded, &pair, .{ .record_array_bytes = 39 });
     try std.testing.expectEqual(mzml.Diagnostic.Limit.record_array_bytes, report.detail.limit.name);
     try std.testing.expectEqual(@as(usize, 1), report.array_position.?);
-    try std.testing.expectEqual(@as(usize, 2), try readAll(std.testing.allocator, &pair, .{}) + 1);
+    try std.testing.expectEqual(1, try readAll(std.testing.allocator, &pair, .{}));
 
     // A zlib array's compressed bytes are bounded as its values are.
     var compressor = try zmz.zlib.Compressor.init(std.testing.allocator, .fast);
@@ -267,7 +270,13 @@ test "[failure] - [imzML reading]: applies the array limits and names the one th
     var packed_bytes: [128]u8 = undefined;
     const stream = try compressor.compress(&packed_bytes, &random_bytes);
     try std.testing.expect(stream.len > 64);
-    var packed_pair = try onePair(&.{.{ .bytes = stream, .count = 16, .type_term = support.FLOAT32, .compression = support.ZLIB, .encoded_length = stream.len }});
+    var packed_pair = try onePair(&.{.{
+        .bytes = stream,
+        .count = 16,
+        .type_term = support.FLOAT32,
+        .compression = support.ZLIB,
+        .encoded_length = stream.len,
+    }});
     defer packed_pair.deinit();
     report = try expectFirstFails(error.LimitExceeded, &packed_pair, .{ .array_bytes = 64 });
     try std.testing.expectEqual(@as(u64, stream.len), report.detail.limit.needed.?);
@@ -312,7 +321,13 @@ test "[failure] - [imzML reading]: refuses a zlib array that does not hold exact
     var small: [4096]u8 = undefined;
     const shrunk = try dense.compress(&small, zeros);
     try std.testing.expect(zeros.len > 800 * shrunk.len);
-    var pair = try onePair(&.{.{ .bytes = shrunk, .count = zeros.len / 8, .type_term = support.FLOAT64, .compression = support.ZLIB, .encoded_length = shrunk.len }});
+    var pair = try onePair(&.{.{
+        .bytes = shrunk,
+        .count = zeros.len / 8,
+        .type_term = support.FLOAT64,
+        .compression = support.ZLIB,
+        .encoded_length = shrunk.len,
+    }});
     defer pair.deinit();
     try std.testing.expectEqual(@as(usize, 1), try readAll(std.testing.allocator, &pair, .{}));
 }
@@ -430,7 +445,8 @@ test "[integration] - [imzML reading]: reads arrays kept in the document, chroma
     const times = [_]f64{ 0.5, 1.5 };
     var pair = try Pair.init(std.testing.allocator, .{});
     defer pair.deinit();
-    // An array without an offset keeps its values as Base64 text, as in mzML: 1.0 as a 64-bit float.
+    // An array without an offset keeps its values as Base64 text, as in mzML: 1.0 as a 64-bit
+    // float.
     try pair.spectrum(.{ .x = 1, .y = 1 }, &.{
         .of(f32, &INTENSITY_A, support.INTENSITY),
         .{ .external = false, .text = "AAAAAAAA8D8=", .array_length = 1, .type_term = support.FLOAT64, .role = support.MZ },
@@ -463,7 +479,11 @@ test "[integration] - [imzML reading]: reads arrays kept in the document, chroma
             try std.testing.expectEqualSlices(f64, &tic, decoded.get(1).?.values.float64);
         }
     }
-    try std.testing.expectEqualSlices(std.meta.Tag(mzml.model.Item), &.{ .list_start, .record, .list_end, .list_start, .record, .list_end, .run_end }, kinds[0..count]);
+    try std.testing.expectEqualSlices(
+        std.meta.Tag(mzml.model.Item),
+        &.{ .list_start, .record, .list_end, .list_start, .record, .list_end, .run_end },
+        kinds[0..count],
+    );
 
     // Without an output nothing is read from the binary file: here it holds only its UUID.
     var input = std.Io.Reader.fixed(pair.document.items);
@@ -492,7 +512,7 @@ const Selection = struct {
         const self: *Selection = @ptrCast(@alignCast(data.?));
         self.records += 1;
         // The whole record is there, its array list included.
-        if (view.node.child(.binary_data_array_list) == null) return error.RepeatedArray;
+        if (view.node.child(.binary_data_array_list) == null) return error.UnexpectedElement;
         const skip = self.skip_record orelse return .retain;
         return if (std.mem.eql(u8, view.node.attribute("id").?, skip)) .skip else .retain;
     }
@@ -570,7 +590,11 @@ test "[failure] - [imzML reading]: refuses a call from a selection callback and 
     defer pair.deinit();
     var state: Reentering = .{};
     var opened: support.Opened = undefined;
-    try opened.init(std.testing.allocator, &pair, .{ .reader = .{ .array_selector = .{ .user_data = &state, .select = Reentering.select } } });
+    try opened.init(
+        std.testing.allocator,
+        &pair,
+        .{ .reader = .{ .array_selector = .{ .user_data = &state, .select = Reentering.select } } },
+    );
     defer opened.reader.deinit();
     state.reader = &opened.reader;
     var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
@@ -627,7 +651,14 @@ test "[unit] - [imzML binary file]: reads one array by its place and verifies ea
 
     var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
     defer decoded.deinit();
-    const place: imzml.External = .{ .offset = 16, .count = 3, .encoded_length = null, .storage = .int8, .compression = .none, .role = .other };
+    const place: imzml.External = .{
+        .offset = 16,
+        .count = 3,
+        .encoded_length = null,
+        .storage = .int8,
+        .compression = .none,
+        .role = .other,
+    };
     const values = try ibd.read(place, &decoded);
     try std.testing.expectEqualSlices(i32, &.{ 'a', 'b', 'c' }, values.int32);
     try std.testing.expectEqual(@as(usize, 1), decoded.len());
@@ -653,7 +684,10 @@ test "[unit] - [imzML binary file]: reads one array by its place and verifies ea
     try ibd.verify(std.testing.allocator, .sha256, sha256);
     // The text compares without regard to case, and XML white space around it is not text.
     try ibd.verify(std.testing.allocator, .sha1, " 551075E0AB1D62D867CC2AF46EBEAF47D5470158\n");
-    try std.testing.expectError(error.ChecksumMismatch, ibd.verify(std.testing.allocator, .sha1, "551075e0ab1d62d867cc2af46ebeaf47d5470159"));
+    try std.testing.expectError(
+        error.ChecksumMismatch,
+        ibd.verify(std.testing.allocator, .sha1, "551075e0ab1d62d867cc2af46ebeaf47d5470159"),
+    );
     const report = ibd.diagnostic().?;
     try std.testing.expectEqual(imzml.Diagnostic.Id.checksum_mismatch, report.id);
     try std.testing.expectEqual(imzml.Diagnostic.Operation.verify, report.operation);
@@ -700,11 +734,19 @@ test "[failure] - [imzML binary file]: refuses a file that changed since it was 
     try std.testing.expectEqual(imzml.Diagnostic.File.binary, report.file);
     try std.testing.expectEqual(@as(usize, 1), report.record.?.ordinal);
     try std.testing.expectError(error.StaleSource, ibd.verify(std.testing.allocator, .sha1, "551075e0ab1d62d867cc2af46ebeaf47d5470158"));
-    const place: imzml.External = .{ .offset = 16, .count = 1, .encoded_length = null, .storage = .float64, .compression = .none, .role = .mz };
+    const place: imzml.External = .{
+        .offset = 16,
+        .count = 1,
+        .encoded_length = null,
+        .storage = .float64,
+        .compression = .none,
+        .role = .mz,
+    };
     try std.testing.expectError(error.StaleSource, ibd.read(place, &decoded));
 
     // A directory is no binary file.
-    const not_a_file: imzml.Ibd.Source = .{ .file = .{ .handle = .{ .handle = directory.dir.handle, .flags = .{ .nonblocking = false } }, .io = std.testing.io } };
+    const handle: std.Io.File = .{ .handle = directory.dir.handle, .flags = .{ .nonblocking = false } };
+    const not_a_file: imzml.Ibd.Source = .{ .file = .{ .handle = handle, .io = std.testing.io } };
     try std.testing.expectError(error.UnsupportedSource, imzml.Ibd.open(not_a_file));
 }
 

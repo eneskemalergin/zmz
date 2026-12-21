@@ -2824,7 +2824,7 @@ test "[property] - [mzML XML writer]: generated Base64 preserves text state, off
 }
 
 test "[unit] - [mzML XML cursor]: skips declarations, comments, processing instructions, and decodes text" {
-    const source = "<?xml version='1.0' encoding='UTF-8'?><?p?><p:mzML xmlns:p='" ++ NAMESPACE ++
+    const source = "<?xml version='1.0' encoding='UTF-8'?><?p?><!-- - --><p:mzML xmlns:p='" ++ NAMESPACE ++
         "'><p:child xmlns:q='" ++ XSI ++ "' q:schemaLocation='a&amp;b'>A&amp;B<![CDATA[<x>]]></p:child></p:mzML>";
     var input = std.Io.Reader.fixed(source);
     var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
@@ -3068,7 +3068,7 @@ test "[property] - [mzML XML cursor]: stops at the same byte as the scalar scan 
     for (0..buffer.len + 1) |length| try std.testing.expectEqual(length, ordinaryTextRun(buffer[0..length], length));
 }
 
-test "[edge] - [mzML XML cursor]: scans tails under 32 bytes like the scalar loop" {
+test "[edge] - [mzML XML cursor]: ends a text run at a stop byte anywhere in its last 32 bytes" {
     var buffer: [128]u8 = undefined;
     for (64..128) |length| for (length - 32..length) |position| for ([_]u8{ '<', '&', ']', 0x1f, 0x80, 0xff }) |stop| {
         @memset(&buffer, 'z');
@@ -3709,7 +3709,7 @@ test "[property] - [mzML XML writer]: escapes attribute values of lengths 0 to 4
     };
 }
 
-test "[unit] - [mzML XML writer]: emits escaped values and flushes empty text" {
+test "[unit] - [mzML XML writer]: escapes attribute values and text" {
     var output: [1024]u8 = undefined;
     var sink = std.Io.Writer.fixed(&output);
     var writer = Writer.init(std.testing.allocator, &sink, .{});

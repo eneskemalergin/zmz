@@ -2,6 +2,8 @@
 
 const std = @import("std");
 const options = @import("check_test_options");
+const support = @import("support.zig");
+const run = support.run;
 
 const UUID = [16]u8{ 0x52, 0x33, 0xf9, 0xe6, 0x09, 0xb9, 0x4a, 0x00, 0xab, 0x01, 0xaf, 0x5d, 0xf4, 0xbe, 0x38, 0x15 };
 const HEAD = "<mzML xmlns='http://psi.hupo.org/ms/mzml' version='1.1'><cvList count='2'><cv id='MS'/><cv id='IMS'/></cvList><fileDescription><fileContent>";
@@ -60,14 +62,6 @@ fn term(comptime accession: []const u8, comptime value: ?[]const u8) []const u8 
     return "<cvParam cvRef='IMS' accession='" ++ accession ++ "' name='term'" ++ (if (value) |text| " value='" ++ text ++ "'" else "") ++ "/>";
 }
 
-fn run(dir: std.Io.Dir, argv: []const []const u8) !std.process.RunResult {
-    return std.process.run(std.testing.allocator, std.testing.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
-}
-
-fn executablePath() ![:0]u8 {
-    return std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, options.executable, std.testing.allocator);
-}
-
 // The binary file: the UUID, then bytes that count up, so every array has values of its own.
 fn binary(comptime size: usize) [size]u8 {
     var bytes: [size]u8 = undefined;
@@ -88,7 +82,7 @@ test "[cli] - [check-imzml]: reads a pair, compares lookups, and verifies each d
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "good.imzML", .data = document });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "good.ibd", .data = &ibd });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "elsewhere.IBD", .data = &ibd });
-    const executable = try executablePath();
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     const expected = "good.imzML: spectra=2 chromatograms=0 arrays=4 values=12 lookups=3 uuid=matches mode=continuous mz_places=1 sha1=matches\n" ++
         "oddities: no_position=0 outside_declared_counts=0 repeated_positions=0 inline_arrays=0 no_external_data=0" ++
@@ -118,7 +112,7 @@ test "[cli] - [check-imzml]: counts what a reader gets past and still checks the
             GROUPS ++ ODD_SPECTRA,
     });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "odd.ibd", .data = &binary(60) });
-    const executable = try executablePath();
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     const result = try run(dir.dir, &.{ executable, "odd.imzML" });
     defer std.testing.allocator.free(result.stdout);
@@ -141,7 +135,7 @@ test "[cli] - [check-imzml]: reads a pair that fails its own checks to the end, 
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "first.imzML", .data = comptime HEAD ++ term("IMS:1000080", "5233f9e609b94a00ab01af5df4be3815") ++ term("IMS:1000090", "0" ** 32) ++ GROUPS ++ GOOD_SPECTRA });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "second.imzML", .data = comptime HEAD ++ term("IMS:1000080", "00000000-0000-4000-8000-000000000001") ++ GROUPS ++ GOOD_SPECTRA });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "third.imzML", .data = comptime HEAD ++ term("IMS:1000080", "5233f9e609b94a00ab01af5df4be3815") ++ term("IMS:1000092", "not a digest") ++ GROUPS ++ GOOD_SPECTRA });
-    const executable = try executablePath();
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     const Case = struct { name: []const u8, fields: []const u8, failed: []const u8 };
     for ([_]Case{
@@ -185,7 +179,7 @@ test "[cli] - [check-imzml]: stops at a pair the library refuses, with the repor
     });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "short.ibd", .data = &binary(52) });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "alone.imzML", .data = HEAD ++ GROUPS ++ "</run></mzML>" });
-    const executable = try executablePath();
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
 
     const refused = try run(dir.dir, &.{ executable, "short.imzML" });

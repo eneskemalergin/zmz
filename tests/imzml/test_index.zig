@@ -7,6 +7,7 @@ const mzml = zmz.mzml;
 const support = @import("support.zig");
 const CallingAllocator = @import("../mzml/support.zig").CallingAllocator;
 const PeakAllocator = @import("../mzml/support.zig").PeakAllocator;
+const Refusals = @import("../mzml/support.zig").Refusals;
 
 const Array = support.Array;
 const Pair = support.Pair;
@@ -23,7 +24,11 @@ fn imagePair(allocator: std.mem.Allocator) !Pair {
     errdefer pair.deinit();
     try pair.spectrum(.{ .x = 2, .y = 1 }, &.{ .of(f32, &FIRST, support.INTENSITY), .of(f64, &MZ, support.MZ) });
     try pair.spectrum(.{}, &.{.of(f32, &SECOND, support.INTENSITY)});
-    try pair.spectrum(.{ .x = 1, .y = 2 }, &.{ .of(f32, &SECOND, support.INTENSITY), .of(f64, &MZ, support.MZ), .of(i32, &.{ 1, 2 }, null) });
+    try pair.spectrum(.{ .x = 1, .y = 2 }, &.{
+        .of(f32, &SECOND, support.INTENSITY),
+        .of(f64, &MZ, support.MZ),
+        .of(i32, &.{ 1, 2 }, null),
+    });
     try pair.spectrum(.{ .x = 1, .y = 1 }, &.{ .of(f32, &THIRD, support.INTENSITY), .of(f64, &MZ, support.MZ) });
     try pair.chromatogram(&.{.of(f64, &MZ, support.INTENSITY)});
     try pair.finish();
@@ -112,7 +117,10 @@ test "[property] - [imzML index]: a wrong spectrum count changes what is reserve
     var pair = try Pair.init(allocator, .{});
     defer pair.deinit();
     const count = 90;
-    for (0..count) |i| try pair.spectrum(.{ .x = @intCast(i % 10 + 1), .y = @intCast(i / 10 + 1) }, &.{ .of(f32, &FIRST, support.INTENSITY), .of(f64, &MZ, support.MZ) });
+    for (0..count) |i| try pair.spectrum(
+        .{ .x = @intCast(i % 10 + 1), .y = @intCast(i / 10 + 1) },
+        &.{ .of(f32, &FIRST, support.INTENSITY), .of(f64, &MZ, support.MZ) },
+    );
     try pair.finish();
     const document = pair.document.items;
     const list = std.mem.indexOf(u8, document, "<spectrumList ").?;
@@ -185,7 +193,12 @@ test "[edge] - [imzML index]: prefers the lowest plane and the first spectrum am
 
 test "[failure] - [imzML index]: refuses to build over a spectrum it cannot place, and names it" {
     const good: Array = .of(f32, &FIRST, support.INTENSITY);
-    const Case = struct { position: support.Position = .{ .x = 1, .y = 1 }, arrays: []const Array, expected: anyerror, array: ?usize = null };
+    const Case = struct {
+        position: support.Position = .{ .x = 1, .y = 1 },
+        arrays: []const Array,
+        expected: anyerror,
+        array: ?usize = null,
+    };
     for ([_]Case{
         // Half a position would leave the pixel out of the index without a word.
         .{ .position = .{ .x = 1 }, .arrays = &.{good}, .expected = error.InvalidValue },
@@ -359,7 +372,8 @@ test "[integration] - [imzML index]: returns a spectrum's metadata and notices e
     try std.testing.expectEqual(imzml.Position{ .x = 1, .y = 2 }, (try imzml.position(record.value, index.header().groups)).?);
     const other = (try imzml.External.read(record.value.binaryArrays()[2], index.header().groups)).?;
     try std.testing.expectEqualSlices(i32, &.{ 1, 2 }, (try index.ibd().read(other, &decoded)).int32);
-    // Ordinals count spectra, so the chromatogram shifts nothing, and the last spectrum is the last.
+    // Ordinals count spectra, so the chromatogram shifts nothing, and the last spectrum is the
+    // last.
     var last = (try index.record(std.testing.allocator, 3)).?;
     defer last.deinit();
     try std.testing.expectEqualStrings("Scan=4", last.value.id);
@@ -380,30 +394,17 @@ test "[failure] - [imzML index]: an allocator cannot call back into the index it
     var index = try buildIndex(std.testing.allocator, &pair, .{});
     defer index.deinit();
     const Hook = struct {
-        index: *imzml.IndexedReader,
+        target: *imzml.IndexedReader,
         other: mzml.DecodedArrays,
-        refused: usize = 0,
-        accepted: usize = 0,
+        calls: Refusals = .{},
 
         fn call(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
-            if (self.index.read(0, &self.other)) |_| {
-                self.accepted += 1;
-            } else |err| if (err == error.InvalidState) {
-                self.refused += 1;
-            } else self.accepted += 1;
-            if (self.index.record(std.testing.allocator, 0)) |found| {
-                self.accepted += 1;
-                if (found) |value| {
-                    var copy = value;
-                    copy.deinit();
-                }
-            } else |err| if (err == error.InvalidState) {
-                self.refused += 1;
-            } else self.accepted += 1;
+            self.calls.tally(self.target.read(0, &self.other));
+            self.calls.tally(self.target.record(std.testing.allocator, 0));
         }
     };
-    var hook: Hook = .{ .index = &index, .other = mzml.DecodedArrays.init(std.testing.allocator, .{}) };
+    var hook: Hook = .{ .target = &index, .other = mzml.DecodedArrays.init(std.testing.allocator, .{}) };
     defer hook.other.deinit();
     var calling: CallingAllocator = .{ .child = std.testing.allocator, .context = &hook, .hook = Hook.call };
     var decoded = mzml.DecodedArrays.init(calling.allocator(), .{});
@@ -415,8 +416,7 @@ test "[failure] - [imzML index]: an allocator cannot call back into the index it
     defer record.deinit();
     try std.testing.expectEqualStrings("Scan=3", record.value.id);
     // Each call from the allocator is refused, and leaves the report alone.
-    try std.testing.expectEqual(@as(usize, 0), hook.accepted);
-    try std.testing.expect(hook.refused != 0);
+    try hook.calls.expectAll();
     try std.testing.expectEqual(null, index.diagnostic());
 }
 
@@ -429,7 +429,12 @@ test "[failure] - [imzML index]: checks the binary file once after a pixel's arr
     defer binary.close(std.testing.io);
     try binary.writeStreamingAll(std.testing.io, pair.ibd.items);
     var source: support.CountingIo = .{};
-    var index = try imzml.IndexedReader.build(std.testing.allocator, .{ .bytes = pair.document.items }, .{ .file = .{ .handle = binary, .io = source.io() } }, .{});
+    var index = try imzml.IndexedReader.build(
+        std.testing.allocator,
+        .{ .bytes = pair.document.items },
+        .{ .file = .{ .handle = binary, .io = source.io() } },
+        .{},
+    );
     defer index.deinit();
     var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
     defer decoded.deinit();

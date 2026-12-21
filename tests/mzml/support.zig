@@ -1,4 +1,5 @@
-//! Shared fixtures and helpers for the mzML integration suites.
+//! Fixtures and helpers for the mzML suites, and what the other suites share with them: allocators,
+//! readers, sinks, and an `std.Io` that count or call back, and the choices of the fuzz targets.
 
 const std = @import("std");
 const mzml = @import("zmz").mzml;
@@ -50,11 +51,17 @@ pub const REFERENCED_DOCUMENT = HEADER ++ "<spectrumList count='2' defaultDataPr
     "<precursor spectrumRef='scan=1'><activation/></precursor>" ++ ARRAYS ++
     "</chromatogram></chromatogramList></run></mzML>";
 
-/// Passes allocations to another allocator and tracks the bytes held and the most held at once,
-/// for footprint bounds. It never resizes or remaps in place, so every growth is a new allocation
-/// and a copy, with both buffers held: the worst case on every platform. Whether the child could
-/// grow a buffer in place depends on the operating system and its page size, and would make the
-/// peak differ between them.
+// An array of m/z values, as a builder takes it.
+pub const MZ_OPTIONS: mzml.Builder.ArrayOptions = .{
+    .cv_ref = "MS",
+    .role = .{ .cv_ref = "MS", .accession = mzml.model.Terms.MZ_ARRAY, .name = "m/z array" },
+};
+
+// Passes allocations to another allocator and tracks the bytes held and the most held at once,
+// for footprint bounds. It never resizes or remaps in place, so every growth is a new allocation
+// and a copy, with both buffers held: the worst case on every platform. Whether the child could
+// grow a buffer in place depends on the operating system and its page size, and would make the
+// peak differ between them.
 pub const PeakAllocator = struct {
     child: std.mem.Allocator,
     held: usize = 0,
@@ -86,8 +93,8 @@ pub const PeakAllocator = struct {
     }
 };
 
-/// An allocator that runs a hook before each allocation, as an allocator that calls back into
-/// the code it allocates for would. It never grows a block in place, so every growth allocates.
+// An allocator that runs a hook before each allocation, as an allocator that calls back into
+// the code it allocates for would. It never grows a block in place, so every growth allocates.
 pub const CallingAllocator = struct {
     child: std.mem.Allocator,
     context: *anyopaque,
@@ -114,15 +121,144 @@ pub const CallingAllocator = struct {
     }
 };
 
+// Counts the calls made back into something while one of its own calls runs: all must be refused.
+pub const Refusals = struct {
+    refused: usize = 0,
+    accepted: usize = 0,
+
+    pub fn tally(self: *Refusals, result: anytype) void {
+        if (result) |_| {
+            self.accepted += 1;
+        } else |err| if (err == error.InvalidState) {
+            self.refused += 1;
+        } else {
+            self.accepted += 1;
+        }
+    }
+
+    pub fn expectAll(self: Refusals) !void {
+        try std.testing.expectEqual(0, self.accepted);
+        try std.testing.expect(self.refused != 0);
+    }
+};
+
+// Hands out bytes a few at a time and runs a hook before each piece, once it has a context, as an
+// input that calls back into its reader would.
+pub const CallingReader = struct {
+    interface: std.Io.Reader,
+    rest: []const u8,
+    hook: *const fn (context: *anyopaque) void,
+    context: ?*anyopaque = null,
+    inside: bool = false,
+
+    pub fn init(buffer: []u8, bytes: []const u8, hook: *const fn (context: *anyopaque) void) CallingReader {
+        return .{
+            .interface = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 },
+            .rest = bytes,
+            .hook = hook,
+        };
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *CallingReader = @alignCast(@fieldParentPtr("interface", r));
+        if (self.context) |context| if (!self.inside) {
+            self.inside = true;
+            defer self.inside = false;
+            self.hook(context);
+        };
+        if (self.rest.len == 0) return error.EndOfStream;
+        const length = limit.minInt(@min(self.rest.len, 7));
+        try w.writeAll(self.rest[0..length]);
+        self.rest = self.rest[length..];
+        return length;
+    }
+};
+
+// Passes everything on to `out` and runs a hook at each drain, once it has a context, as a sink
+// that calls back into its writer would.
+pub const CallingWriter = struct {
+    interface: std.Io.Writer,
+    out: *std.Io.Writer,
+    hook: *const fn (context: *anyopaque) void,
+    context: ?*anyopaque = null,
+    inside: bool = false,
+
+    pub fn init(buffer: []u8, out: *std.Io.Writer, hook: *const fn (context: *anyopaque) void) CallingWriter {
+        return .{ .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer }, .out = out, .hook = hook };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *CallingWriter = @alignCast(@fieldParentPtr("interface", w));
+        if (self.context) |context| if (!self.inside) {
+            self.inside = true;
+            defer self.inside = false;
+            self.hook(context);
+        };
+        try self.out.writeAll(w.buffered());
+        w.end = 0;
+        var written: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| {
+            try self.out.writeAll(bytes);
+            written += bytes.len;
+        }
+        for (0..splat) |_| try self.out.writeAll(data[data.len - 1]);
+        return written + data[data.len - 1].len * splat;
+    }
+};
+
+// An `std.Io` that counts the stats and positional reads of the files read through it, and
+// makes one chosen stat report a larger file, as if the file had changed just then.
+pub const CountingIo = struct {
+    calls: usize = 0,
+    reads: usize = 0,
+    fail_at: ?usize = null,
+    vtable: std.Io.VTable = undefined,
+
+    pub fn io(self: *CountingIo) std.Io {
+        self.vtable = std.Io.failing.vtable.*;
+        self.vtable.fileStat = stat;
+        self.vtable.fileReadPositional = read;
+        return .{ .userdata = self, .vtable = &self.vtable };
+    }
+
+    // Starts counting again; the stat numbered `fail_at`, from 1, reports the change.
+    pub fn restart(self: *CountingIo, fail_at: ?usize) void {
+        self.calls = 0;
+        self.reads = 0;
+        self.fail_at = fail_at;
+    }
+
+    fn stat(data: ?*anyopaque, file: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+        const self: *CountingIo = @ptrCast(@alignCast(data.?));
+        self.calls += 1;
+        var result = try file.stat(std.testing.io);
+        if (self.fail_at == self.calls) result.size += 1;
+        return result;
+    }
+
+    fn read(data: ?*anyopaque, file: std.Io.File, slices: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
+        const self: *CountingIo = @ptrCast(@alignCast(data.?));
+        self.reads += 1;
+        return std.testing.io.vtable.fileReadPositional(std.testing.io.userdata, file, slices, offset);
+    }
+};
+
+// A copy of `source` with each `old` replaced by `new`. `old` must be there: without it, a test
+// would check the source as it is.
+pub fn replaced(source: []const u8, old: []const u8, new: []const u8) ![]u8 {
+    try std.testing.expect(std.mem.indexOf(u8, source, old) != null);
+    return std.mem.replaceOwned(u8, std.testing.allocator, source, old, new);
+}
+
 // A fuzz corpus entry for a document read with sliceWeightedBytes: its length, then its bytes.
 pub fn corpusDocument(comptime document: []const u8) []const u8 {
     return comptime std.mem.toBytes(@as(u32, document.len)) ++ document;
 }
 
-/// The choices a fuzz target makes. Under the fuzzer they come from its Smith. In an ordinary
-/// test run they come from a seeded generator, because a Smith that reads plain bytes varies
-/// nothing: it answers a draw with the lowest value of its range unless eight input bytes spell
-/// a value inside it, and it ends a loop at the first non-zero byte.
+// The choices a fuzz target makes. Under the fuzzer they come from its Smith. In an ordinary
+// test run they come from a seeded generator, because a Smith that reads plain bytes varies
+// nothing: it answers a draw with the lowest value of its range unless eight input bytes spell
+// a value inside it, and it ends a loop at the first non-zero byte.
 pub const Draws = union(enum) {
     smith: *std.testing.Smith,
     seeded: *Seeded,
@@ -131,11 +267,11 @@ pub const Draws = union(enum) {
 
     pub const Seeded = struct {
         random: std.Random,
-        /// What the first `sliceWeightedBytes` gives, for a target that reads a document.
+        // What the first `sliceWeightedBytes` gives, for a target that reads a document.
         document: ?[]const u8 = null,
     };
 
-    /// Whether a loop goes on: `go` times in `go + stop`.
+    // Whether a loop goes on: `go` times in `go + stop`.
     pub fn more(self: Draws, go: u64, stop: u64) bool {
         return switch (self) {
             .smith => |smith| !smith.eosWeightedSimple(go, stop),
@@ -143,7 +279,7 @@ pub const Draws = union(enum) {
         };
     }
 
-    /// True `yes` times in `yes + no`.
+    // True `yes` times in `yes + no`.
     pub fn chance(self: Draws, yes: u64, no: u64) bool {
         return switch (self) {
             .smith => |smith| smith.boolWeighted(no, yes),
@@ -165,7 +301,7 @@ pub const Draws = union(enum) {
         };
     }
 
-    /// Any value of an unsigned integer or an enum.
+    // Any value of an unsigned integer or an enum.
     pub fn value(self: Draws, comptime T: type) T {
         return switch (self) {
             .smith => |smith| smith.value(T),
@@ -173,7 +309,7 @@ pub const Draws = union(enum) {
         };
     }
 
-    /// A byte, each value as likely as the weights of the ranges that hold it.
+    // A byte, each value as likely as the weights of the ranges that hold it.
     pub fn valueWeighted(self: Draws, weights: []const Weight) u8 {
         const seeded = switch (self) {
             .smith => |smith| return smith.valueWeighted(u8, weights),
@@ -190,8 +326,8 @@ pub const Draws = union(enum) {
         unreachable;
     }
 
-    /// Fills the start of `buffer` and returns how much: the seeded document when there is one,
-    /// else weighted bytes of any length.
+    // Fills the start of `buffer` and returns how much: the seeded document when there is one,
+    // else weighted bytes of any length.
     pub fn sliceWeightedBytes(self: Draws, buffer: []u8, weights: []const Weight) usize {
         const seeded = switch (self) {
             .smith => |smith| return smith.sliceWeightedBytes(buffer, weights),
@@ -209,7 +345,7 @@ pub const Draws = union(enum) {
     }
 };
 
-/// A target that takes `Draws`, as the function `std.testing.fuzz` runs.
+// A target that takes `Draws`, as the function `std.testing.fuzz` runs.
 pub fn underSmith(
     comptime Context: type,
     comptime testOne: fn (Context, Draws) anyerror!void,
@@ -221,9 +357,9 @@ pub fn underSmith(
     }.run;
 }
 
-/// Runs a fuzz target `count` times on choices drawn from the test seed. With a corpus, each run
-/// reads one of its documents with a few bytes changed, or cut short. Zig 0.16.0 does not build
-/// tests in fuzz mode, so these are the inputs each ordinary test run gives the target.
+// Runs a fuzz target `count` times on choices drawn from the test seed. With a corpus, each run
+// reads one of its documents with a few bytes changed, or cut short. Zig 0.16.0 does not build
+// tests in fuzz mode, so these are the inputs each ordinary test run gives the target.
 pub fn fuzzSeeded(
     context: anytype,
     comptime testOne: fn (@TypeOf(context), Draws) anyerror!void,
@@ -292,12 +428,17 @@ pub fn expectNode(expected: mzml.model.Node, actual: mzml.model.Node) !void {
     for (expected.children, actual.children) |a, b| try expectNode(a, b);
 }
 
+// A writer of a plain or of an indexed document, with the default options.
+pub fn startWriter(allocator: std.mem.Allocator, sink: *std.Io.Writer, indexed: bool) !mzml.Writer {
+    return if (indexed) mzml.Writer.initIndexed(allocator, sink, .{}, .{}) else mzml.Writer.init(allocator, sink, .{});
+}
+
 pub fn rewriteDocument(allocator: std.mem.Allocator, source: []const u8, sink: *std.Io.Writer, indexed: bool) !void {
     var input = std.Io.Reader.fixed(source);
     var reader = try mzml.StreamReader.init(allocator, &input, .{});
     defer reader.deinit();
     const header = try reader.readHeader();
-    var writer = if (indexed) try mzml.Writer.initIndexed(allocator, sink, .{}, .{}) else try mzml.Writer.init(allocator, sink, .{});
+    var writer = try startWriter(allocator, sink, indexed);
     defer writer.deinit();
     try writer.writeHeader(header.*);
     while (try reader.nextItem()) |item| try writer.writeItem(item);
@@ -319,7 +460,11 @@ pub fn constructFixture(allocator: std.mem.Allocator, sink: *std.Io.Writer, inde
     var source_header = (try reader.readHeader()).*;
     var metadata_nodes: [8]mzml.model.Node = undefined;
     @memcpy(metadata_nodes[0..source_header.document.children.len], source_header.document.children);
-    const group: mzml.model.Node = .{ .kind = .referenceable_param_group, .attributes = &.{.{ .name = "id", .value = "record-type" }}, .params = &.{.{ .cv = .{ .cv_ref = "MS", .accession = mzml.model.Terms.MS_LEVEL, .name = "ms level", .value = "1" } }} };
+    const group: mzml.model.Node = .{
+        .kind = .referenceable_param_group,
+        .attributes = &.{.{ .name = "id", .value = "record-type" }},
+        .params = &.{.{ .cv = .{ .cv_ref = "MS", .accession = mzml.model.Terms.MS_LEVEL, .name = "ms level", .value = "1" } }},
+    };
     for (metadata_nodes[0..source_header.document.children.len]) |*node| {
         if (node.kind == .referenceable_param_group_list)
             node.* = try metadata.list(.referenceable_param_group_list, &.{ node.children[0], group });
@@ -328,10 +473,11 @@ pub fn constructFixture(allocator: std.mem.Allocator, sink: *std.Io.Writer, inde
     const header = try metadata.header(source_header);
     var builder = mzml.Builder.init(allocator, .{});
     defer builder.deinit();
-    var writer = if (indexed) try mzml.Writer.initIndexed(allocator, sink, .{}, .{}) else try mzml.Writer.init(allocator, sink, .{});
+    var writer = try startWriter(allocator, sink, indexed);
     defer writer.deinit();
     try writer.writeHeader(header);
     inline for (.{ mzml.model.Kind.spectrum_list, mzml.model.Kind.chromatogram_list }) |list_kind| {
+        const spectra = list_kind == .spectrum_list;
         try writer.beginList(list_kind, pipelines.len, "dp");
         for (pipelines, 0..) |pipeline, index| {
             builder.reset();
@@ -343,22 +489,22 @@ pub fn constructFixture(allocator: std.mem.Allocator, sink: *std.Io.Writer, inde
             } };
             var nodes: [2]mzml.Builder.Array = undefined;
             var payloads: [2]mzml.Writer.ArrayPayload = undefined;
-            inline for (0..2) |i| {
-                const array_options: mzml.Builder.ArrayOptions = .{
+            for ([_]struct { mzml.cv.Accession, []const u8 }{
+                if (spectra) .{ mzml.model.Terms.MZ_ARRAY, "m/z array" } else .{ mzml.model.Terms.TIME_ARRAY, "time array" },
+                .{ mzml.model.Terms.INTENSITY_ARRAY, "intensity array" },
+            }, &nodes, &payloads) |role, *node, *payload| {
+                const built = try builder.prepareArray(f64, &.{ 1, 2, 3 }, .{
                     .cv_ref = "MS",
                     .encoding = options,
-                    .role = .{
-                        .cv_ref = "MS",
-                        .accession = if (i == 1) mzml.model.Terms.INTENSITY_ARRAY else if (list_kind == .spectrum_list) mzml.model.Terms.MZ_ARRAY else mzml.model.Terms.TIME_ARRAY,
-                        .name = if (i == 1) "intensity array" else if (list_kind == .spectrum_list) "m/z array" else "time array",
-                    },
-                };
-                const built = try builder.prepareArray(f64, &.{ 1, 2, 3 }, array_options, &encoder);
-                nodes[i] = built.array;
-                payloads[i] = built.payload;
+                    .role = .{ .cv_ref = "MS", .accession = role[0], .name = role[1] },
+                }, &encoder);
+                node.* = built.array;
+                payload.* = built.payload;
             }
-            var id: [64]u8 = undefined;
-            const record = try builder.record(if (list_kind == .spectrum_list) .spectrum else .chromatogram, try std.fmt.bufPrint(&id, "{s}={s}", .{ if (list_kind == .spectrum_list) "scan" else "chromatogram", @tagName(pipeline) }), index, 3, if (list_kind == .spectrum_list) &.{.{ .group_ref = .{ .ref = "record-type" } }} else &.{}, &.{}, &nodes);
+            var buffer: [64]u8 = undefined;
+            const id = try std.fmt.bufPrint(&buffer, "{s}={s}", .{ if (spectra) "scan" else "chromatogram", @tagName(pipeline) });
+            const params: []const mzml.cv.Entry = if (spectra) &.{.{ .group_ref = .{ .ref = "record-type" } }} else &.{};
+            const record = try builder.record(if (spectra) .spectrum else .chromatogram, id, index, 3, params, &.{}, &nodes);
             try writer.writeRecordWithArrays(record.node, &payloads);
         }
         try writer.endList();
@@ -378,10 +524,7 @@ pub fn expectWritten(expected: []const u8, actual: []const u8) !void {
     try std.testing.expectEqualStrings(expected_view, actual_view);
     if (std.mem.indexOf(u8, actual, "<fileChecksum>") == null) return;
     try expectCompleteIndexed(actual);
-    const hashed = try checksumStart(actual);
-    var digest: [20]u8 = undefined;
-    std.crypto.hash.Sha1.hash(actual[0..hashed], &digest, .{});
-    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), actual[hashed..][0..40]);
+    try expectChecksum(actual);
     var embedded = try mzml.IndexedReader.build(allocator, .{ .bytes = actual }, .{});
     defer embedded.deinit();
     var rebuilt = try mzml.IndexedReader.build(allocator, .{ .bytes = actual }, .{ .policy = .rebuild });
@@ -402,21 +545,34 @@ pub fn kindCounts(index: *mzml.IndexedReader) [2]usize {
     return counts;
 }
 
+// The offset just past the first `text` at `from` or after it.
+fn past(document: []const u8, from: usize, text: []const u8) !usize {
+    const start = std.mem.indexOfPos(u8, document, from, text) orelse return error.TestUnexpectedResult;
+    return start + text.len;
+}
+
 pub fn checksumStart(bytes: []const u8) !usize {
-    const tag = "<fileChecksum>";
-    const start = (std.mem.indexOf(u8, bytes, tag) orelse return error.TestUnexpectedResult) + tag.len;
+    const start = try past(bytes, 0, "<fileChecksum>");
     if (bytes.len - start < 40 + "</fileChecksum>".len or
         !std.mem.startsWith(u8, bytes[start + 40 ..], "</fileChecksum>")) return error.TestUnexpectedResult;
     return start;
+}
+
+// An indexed document's checksum must be the SHA-1 of every byte up to it.
+pub fn expectChecksum(document: []const u8) !void {
+    const start = try checksumStart(document);
+    var digest: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(document[0..start], &digest, .{});
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), document[start..][0..40]);
 }
 
 pub fn expectEncodedLengths(document: []const u8) !void {
     var at: usize = 0;
     var arrays: usize = 0;
     while (std.mem.indexOfPos(u8, document, at, "<binaryDataArray ")) |tag| {
-        const length = (std.mem.indexOfPos(u8, document, tag, "encodedLength=\"") orelse return error.TestUnexpectedResult) + "encodedLength=\"".len;
+        const length = try past(document, tag, "encodedLength=\"");
         const length_end = std.mem.indexOfScalarPos(u8, document, length, '"') orelse return error.TestUnexpectedResult;
-        const text = (std.mem.indexOfPos(u8, document, tag, "<binary>") orelse return error.TestUnexpectedResult) + "<binary>".len;
+        const text = try past(document, tag, "<binary>");
         const text_end = std.mem.indexOfPos(u8, document, text, "</binary>") orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(text_end - text, try std.fmt.parseInt(usize, document[length..length_end], 10));
         arrays += 1;
@@ -430,8 +586,15 @@ pub fn expectCompleteIndexed(bytes: []const u8) !void {
     try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, bytes, "\n"), "</fileChecksum></indexedmzML>"));
 }
 
-pub fn writeSingleRecord(allocator: std.mem.Allocator, sink: *std.Io.Writer, header: mzml.model.Header, record: mzml.model.Node, indexed: bool, arrays: ?[]const mzml.Writer.ArrayPayload) !void {
-    var writer = if (indexed) try mzml.Writer.initIndexed(allocator, sink, .{}, .{}) else try mzml.Writer.init(allocator, sink, .{});
+pub fn writeSingleRecord(
+    allocator: std.mem.Allocator,
+    sink: *std.Io.Writer,
+    header: mzml.model.Header,
+    record: mzml.model.Node,
+    indexed: bool,
+    arrays: ?[]const mzml.Writer.ArrayPayload,
+) !void {
+    var writer = try startWriter(allocator, sink, indexed);
     defer writer.deinit();
     try writer.writeHeader(header);
     try writer.beginList(.spectrum_list, 1, "dp");
@@ -453,7 +616,7 @@ fn encoderIndependent(allocator: std.mem.Allocator, document: []const u8) ![]u8 
     while (std.mem.indexOfScalarPos(u8, document, at, '<')) |tag| {
         const rest = document[tag..];
         if (std.mem.startsWith(u8, rest, "<binaryDataArray ")) {
-            const text = (std.mem.indexOfPos(u8, document, tag, "<binary>") orelse return error.TestUnexpectedResult) + "<binary>".len;
+            const text = try past(document, tag, "<binary>");
             const text_end = std.mem.indexOfPos(u8, document, text, "</binary>") orelse return error.TestUnexpectedResult;
             const declaration = document[tag..text];
             for (ZLIB_PIPELINES) |accession| {
@@ -463,7 +626,7 @@ fn encoderIndependent(allocator: std.mem.Allocator, document: []const u8) ![]u8 
                 at = text_end;
                 continue;
             }
-            const length = (std.mem.indexOf(u8, declaration, "encodedLength=\"") orelse return error.TestUnexpectedResult) + "encodedLength=\"".len;
+            const length = try past(declaration, 0, "encodedLength=\"");
             const length_end = std.mem.indexOfScalarPos(u8, declaration, length, '"') orelse return error.TestUnexpectedResult;
             try std.testing.expectEqual(text_end - text, try std.fmt.parseInt(usize, declaration[length..length_end], 10));
             try out.appendSlice(allocator, document[at .. tag + length]);
@@ -497,7 +660,7 @@ fn sizeDependentValue(tag: []const u8) !?usize {
     inline for (.{ "<indexListOffset>", "<fileChecksum>" }) |open| {
         if (std.mem.startsWith(u8, tag, open)) return open.len;
     }
-    if (std.mem.startsWith(u8, tag, "<offset ")) return (std.mem.indexOfScalar(u8, tag, '>') orelse return error.TestUnexpectedResult) + 1;
+    if (std.mem.startsWith(u8, tag, "<offset ")) return try past(tag, 0, ">");
     return null;
 }
 
@@ -514,7 +677,23 @@ pub fn expectDecodedNode(expected: mzml.model.Node, actual: mzml.model.Node) !vo
     for (expected.children, actual.children) |left, right| try expectDecodedNode(left, right);
 }
 
-pub fn expectDecodedRecord(record: mzml.model.Record, groups: []const mzml.cv.Group, actual: mzml.model.Record, output: *const mzml.DecodedArrays) !void {
+// The same primitive, and the same bits in every value.
+pub fn expectSameValues(expected: mzml.DecodedArrays.Values, actual: mzml.DecodedArrays.Values) !void {
+    try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
+    switch (expected) {
+        inline else => |values, tag| {
+            const other = @field(actual, @tagName(tag));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(values), std.mem.sliceAsBytes(other));
+        },
+    }
+}
+
+pub fn expectDecodedRecord(
+    record: mzml.model.Record,
+    groups: []const mzml.cv.Group,
+    actual: mzml.model.Record,
+    output: *const mzml.DecodedArrays,
+) !void {
     try expectDecodedNode(record.node, actual.node);
     try std.testing.expectEqualStrings(record.id, actual.id);
     try std.testing.expectEqual(record.index, actual.index);
@@ -533,7 +712,8 @@ pub fn expectDecodedRecord(record: mzml.model.Record, groups: []const mzml.cv.Gr
                 defer std.testing.allocator.free(expected);
                 const wire_buffer = try std.testing.allocator.alloc(u8, array.node.child(.binary).?.text.?.len);
                 defer std.testing.allocator.free(wire_buffer);
-                const transformed = try std.testing.allocator.alloc(u8, try mzml.arrays.wireBound(T, array.length, array.encoding.pipeline));
+                const bound = try mzml.arrays.wireBound(T, array.length, array.encoding.pipeline);
+                const transformed = try std.testing.allocator.alloc(u8, bound);
                 defer std.testing.allocator.free(transformed);
                 _ = try array.decode(T, expected, .{ .wire = wire_buffer, .transformed = transformed });
                 try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(values));
@@ -542,15 +722,22 @@ pub fn expectDecodedRecord(record: mzml.model.Record, groups: []const mzml.cv.Gr
     }
 }
 
-// Builds an index that must fail on the named limit.
-pub fn expectBuildLimit(source: mzml.IndexedReader.Source, options: mzml.IndexedReader.Options, name: mzml.Diagnostic.Limit) !void {
+// Builds an index that must fail with `expected`, and returns its report.
+pub fn refusedBuild(expected: anyerror, source: mzml.IndexedReader.Source, options: mzml.IndexedReader.Options) !mzml.Diagnostic {
     var report: ?mzml.Diagnostic = null;
-    try std.testing.expectError(error.LimitExceeded, mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, source, options, &report));
-    try std.testing.expectEqual(name, report.?.detail.limit.name);
+    const result = mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, source, options, &report);
+    try std.testing.expectError(expected, result);
+    return report.?;
 }
 
-/// Numbers whose IDs, `scan=N`, all hash to the first slots of an ID table, more of them than one
-/// search passes.
+// Builds an index that must fail on the named limit.
+pub fn expectBuildLimit(source: mzml.IndexedReader.Source, options: mzml.IndexedReader.Options, name: mzml.Diagnostic.Limit) !void {
+    const report = try refusedBuild(error.LimitExceeded, source, options);
+    try std.testing.expectEqual(name, report.detail.limit.name);
+}
+
+// Numbers whose IDs, `scan=N`, all hash to the first slots of an ID table, more of them than one
+// search passes.
 pub fn crowdedIds() [2100]u32 {
     var ids: [2100]u32 = undefined;
     var number: u32 = 0;
@@ -593,7 +780,7 @@ pub fn indentedDocument(allocator: std.mem.Allocator, endian: ?std.builtin.Endia
     const bytes = try allocator.alloc(u8, bom + width * source.written().len);
     errdefer allocator.free(bytes);
     if (endian) |order| utf16(bytes, source.written(), order) else @memcpy(bytes, source.written());
-    const checksum_start = bom + width * ((std.mem.indexOf(u8, source.written(), "<p:fileChecksum>") orelse return error.TestUnexpectedResult) + "<p:fileChecksum>".len);
+    const checksum_start = bom + width * try past(source.written(), 0, "<p:fileChecksum>");
     var digest: [20]u8 = undefined;
     std.crypto.hash.Sha1.hash(bytes[0..checksum_start], &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);

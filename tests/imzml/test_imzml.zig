@@ -4,6 +4,7 @@ const std = @import("std");
 const zmz = @import("zmz");
 const imzml = zmz.imzml;
 const mzml = zmz.mzml;
+const support = @import("support.zig");
 
 const Terms = imzml.Terms;
 const Node = mzml.model.Node;
@@ -19,11 +20,7 @@ const ZLIB: mzml.cv.Accession = .{ .raw = "MS:1000574" };
 const NUMPRESS_LINEAR: mzml.cv.Accession = .{ .raw = "MS:1002312" };
 const ZSTD: mzml.cv.Accession = .{ .raw = "MS:1003780" };
 
-/// The UUID the definition gives as its example, and the bytes it says a binary file starts with.
-const UUID_TEXT = "5233f9e6-09b9-4a00-ab01-af5df4be3815";
-const UUID_BYTES = [16]u8{ 0x52, 0x33, 0xf9, 0xe6, 0x09, 0xb9, 0x4a, 0x00, 0xab, 0x01, 0xaf, 0x5d, 0xf4, 0xbe, 0x38, 0x15 };
-
-/// A processed pair's document: two pixels in one row, the second in plane 4 through a group.
+// A processed pair's document: two pixels in one row, the second in plane 4 through a group.
 const DOCUMENT =
     "<?xml version='1.0' encoding='UTF-8'?>" ++
     "<mzML xmlns='http://psi.hupo.org/ms/mzml' version='1.1'>" ++
@@ -97,6 +94,9 @@ fn term(accession: mzml.cv.Accession, value: ?[]const u8) Entry {
     return .{ .cv = .{ .accession = accession, .value = value } };
 }
 
+// An error, and the parameters that must give it.
+const Refusal = struct { anyerror, []const Entry };
+
 fn fileHeader(content: []const Entry) mzml.model.Header {
     const S = struct {
         var nodes: [2]Node = undefined;
@@ -125,7 +125,7 @@ test "[integration] - [imzML parameters]: reads the pair's terms, the image, pos
     defer reader.deinit();
     const header = try reader.readHeader();
 
-    try std.testing.expectEqualSlices(u8, &UUID_BYTES, &(try imzml.uuid(header)).?.bytes);
+    try std.testing.expectEqualSlices(u8, &support.UUID.bytes, &(try imzml.uuid(header)).?.bytes);
     try std.testing.expectEqual(imzml.Mode.processed, (try imzml.mode(header)).?);
     const sums = try imzml.checksums(header);
     try std.testing.expectEqualStrings("A5BE532D25997B71BE6D20C76561DDC4D5307DDD", sums.sha1.?);
@@ -174,9 +174,9 @@ test "[integration] - [imzML parameters]: reads the pair's terms, the image, pos
 }
 
 test "[edge] - [imzML UUID]: parses the written forms and formats the one 1.1.1 asks for" {
-    const expected: imzml.Uuid = .{ .bytes = UUID_BYTES };
+    const expected = support.UUID;
     for ([_][]const u8{
-        UUID_TEXT,
+        support.UUID_TEXT,
         "5233F9E6-09B9-4A00-AB01-AF5DF4BE3815",
         "5233f9e609b94a00ab01af5df4be3815",
         "{5233f9e6-09b9-4a00-ab01-af5df4be3815}",
@@ -199,13 +199,14 @@ test "[edge] - [imzML UUID]: parses the written forms and formats the one 1.1.1 
         "5233f9e6_09b9_4a00_ab01_af5df4be3815",
     }) |text| try std.testing.expectError(error.InvalidValue, imzml.Uuid.parse(text));
 
-    try std.testing.expectEqualStrings(UUID_TEXT, &expected.text());
+    try std.testing.expectEqualStrings(support.UUID_TEXT, &expected.text());
     var buffer: [40]u8 = undefined;
-    try std.testing.expectEqualStrings(UUID_TEXT, try std.fmt.bufPrint(&buffer, "{f}", .{expected}));
+    try std.testing.expectEqualStrings(support.UUID_TEXT, try std.fmt.bufPrint(&buffer, "{f}", .{expected}));
 
     // A GUID's first three fields are stored reversed in little-endian memory.
     const guid = expected.guidOrder();
-    try std.testing.expectEqualSlices(u8, &.{ 0xe6, 0xf9, 0x33, 0x52, 0xb9, 0x09, 0x00, 0x4a, 0xab, 0x01, 0xaf, 0x5d, 0xf4, 0xbe, 0x38, 0x15 }, &guid.bytes);
+    const reversed = [16]u8{ 0xe6, 0xf9, 0x33, 0x52, 0xb9, 0x09, 0x00, 0x4a, 0xab, 0x01, 0xaf, 0x5d, 0xf4, 0xbe, 0x38, 0x15 };
+    try std.testing.expectEqualSlices(u8, &reversed, &guid.bytes);
     try std.testing.expect(expected.eql(guid.guidOrder()));
 }
 
@@ -221,16 +222,19 @@ test "[failure] - [imzML parameters]: tells an absent pair term from a repeated,
     try std.testing.expectEqual(null, try imzml.mode(&bare));
 
     // White space around the text is XML's, not the UUID's.
-    const padded = fileHeader(&.{term(Terms.UUID, " \n" ++ UUID_TEXT ++ "\t")});
-    try std.testing.expectEqualSlices(u8, &UUID_BYTES, &(try imzml.uuid(&padded)).?.bytes);
+    const padded = fileHeader(&.{term(Terms.UUID, " \n" ++ support.UUID_TEXT ++ "\t")});
+    try std.testing.expectEqualSlices(u8, &support.UUID.bytes, &(try imzml.uuid(&padded)).?.bytes);
     try std.testing.expectError(error.MissingValue, imzml.uuid(&fileHeader(&.{term(Terms.UUID, null)})));
     try std.testing.expectError(error.EmptyValue, imzml.uuid(&fileHeader(&.{term(Terms.UUID, " ")})));
     try std.testing.expectError(error.InvalidValue, imzml.uuid(&fileHeader(&.{term(Terms.UUID, "not a uuid")})));
-    try std.testing.expectError(error.RepeatedParameter, imzml.uuid(&fileHeader(&.{ term(Terms.UUID, UUID_TEXT), term(Terms.UUID, UUID_TEXT) })));
+    const twice = fileHeader(&.{ term(Terms.UUID, support.UUID_TEXT), term(Terms.UUID, support.UUID_TEXT) });
+    try std.testing.expectError(error.RepeatedParameter, imzml.uuid(&twice));
 
     try std.testing.expectEqual(imzml.Mode.continuous, (try imzml.mode(&fileHeader(&.{term(Terms.CONTINUOUS, null)}))).?);
-    try std.testing.expectError(error.ConflictingParameter, imzml.mode(&fileHeader(&.{ term(Terms.CONTINUOUS, null), term(Terms.PROCESSED, null) })));
-    try std.testing.expectError(error.RepeatedParameter, imzml.mode(&fileHeader(&.{ term(Terms.PROCESSED, null), term(Terms.PROCESSED, null) })));
+    const both = fileHeader(&.{ term(Terms.CONTINUOUS, null), term(Terms.PROCESSED, null) });
+    try std.testing.expectError(error.ConflictingParameter, imzml.mode(&both));
+    const processed = fileHeader(&.{ term(Terms.PROCESSED, null), term(Terms.PROCESSED, null) });
+    try std.testing.expectError(error.RepeatedParameter, imzml.mode(&processed));
 
     // Several kinds may be declared together; each keeps its text as written.
     const sums = try imzml.checksums(&fileHeader(&.{ term(Terms.IBD_MD5, "B8BD"), term(Terms.IBD_SHA1, ""), term(Terms.IBD_SHA256, "x") }));
@@ -238,7 +242,8 @@ test "[failure] - [imzML parameters]: tells an absent pair term from a repeated,
     try std.testing.expectEqualStrings("", sums.sha1.?);
     try std.testing.expectEqualStrings("x", sums.sha256.?);
     try std.testing.expectError(error.MissingValue, imzml.checksums(&fileHeader(&.{term(Terms.IBD_MD5, null)})));
-    try std.testing.expectError(error.RepeatedParameter, imzml.checksums(&fileHeader(&.{ term(Terms.IBD_SHA1, "a"), term(Terms.IBD_SHA1, "a") })));
+    const digests = fileHeader(&.{ term(Terms.IBD_SHA1, "a"), term(Terms.IBD_SHA1, "a") });
+    try std.testing.expectError(error.RepeatedParameter, imzml.checksums(&digests));
 
     // A missing group is the mzML layer's error, not an absent term.
     const dangling = fileHeader(&.{.{ .group_ref = .{ .ref = "gone" } }});
@@ -257,9 +262,11 @@ test "[edge] - [imzML image]: reads one scan settings node and keeps what it can
     try std.testing.expectEqual(null, image.pixel_size_x);
 
     try std.testing.expectError(error.UnexpectedElement, imzml.imageOf(.{ .kind = .scan }, &.{}));
-    try std.testing.expectError(error.Overflow, imzml.imageOf(.{ .kind = .scan_settings, .params = &.{term(Terms.MAX_COUNT_OF_PIXELS_X, "-1")} }, &.{}));
-    try std.testing.expectError(error.InvalidValue, imzml.imageOf(.{ .kind = .scan_settings, .params = &.{term(Terms.PIXEL_SIZE_X, "100 um")} }, &.{}));
-    try std.testing.expectError(error.RepeatedParameter, imzml.imageOf(.{ .kind = .scan_settings, .params = &.{ term(Terms.PIXEL_SIZE_Y, "1"), term(Terms.PIXEL_SIZE_Y, "1") } }, &.{}));
+    for ([_]Refusal{
+        .{ error.Overflow, &.{term(Terms.MAX_COUNT_OF_PIXELS_X, "-1")} },
+        .{ error.InvalidValue, &.{term(Terms.PIXEL_SIZE_X, "100 um")} },
+        .{ error.RepeatedParameter, &.{ term(Terms.PIXEL_SIZE_Y, "1"), term(Terms.PIXEL_SIZE_Y, "1") } },
+    }) |case| try std.testing.expectError(case[0], imzml.imageOf(.{ .kind = .scan_settings, .params = case[1] }, &.{}));
 
     // The first scan settings node is the image; an empty one is an image with nothing declared.
     const header: mzml.model.Header = .{ .document = .{ .kind = .mzml, .children = &.{.{ .kind = .scan_settings_list, .children = &.{
@@ -270,26 +277,30 @@ test "[edge] - [imzML image]: reads one scan settings node and keeps what it can
 }
 
 test "[edge] - [imzML position]: returns coordinates as written and refuses half a position" {
-    try std.testing.expectEqual(imzml.Position{ .x = 0, .y = 7 }, (try imzml.position(scanned(&.{ term(Terms.POSITION_X, "0"), term(Terms.POSITION_Y, " 7 ") }), &.{})).?);
-    try std.testing.expectEqual(imzml.Position{ .x = 4_294_967_295, .y = 1, .z = 0 }, (try imzml.position(scanned(&.{
+    const flat = scanned(&.{ term(Terms.POSITION_X, "0"), term(Terms.POSITION_Y, " 7 ") });
+    try std.testing.expectEqual(imzml.Position{ .x = 0, .y = 7 }, (try imzml.position(flat, &.{})).?);
+    const deep = scanned(&.{
         term(Terms.POSITION_Z, "0"),
         term(Terms.POSITION_Y, "1"),
         term(Terms.POSITION_X, "4294967295"),
-    }), &.{})).?);
+    });
+    try std.testing.expectEqual(imzml.Position{ .x = 4_294_967_295, .y = 1, .z = 0 }, (try imzml.position(deep, &.{})).?);
 
     // No scan, or a scan without the terms, is a spectrum without a position.
     try std.testing.expectEqual(null, try imzml.position(scanned(&.{}), &.{}));
     const bare: mzml.model.Record = .{ .node = .{ .kind = .spectrum }, .id = "s", .index = null, .default_array_length = null };
     try std.testing.expectEqual(null, try imzml.position(bare, &.{}));
 
-    try std.testing.expectError(error.InvalidValue, imzml.position(scanned(&.{term(Terms.POSITION_X, "1")}), &.{}));
-    try std.testing.expectError(error.InvalidValue, imzml.position(scanned(&.{term(Terms.POSITION_Y, "1")}), &.{}));
-    try std.testing.expectError(error.InvalidValue, imzml.position(scanned(&.{term(Terms.POSITION_Z, "1")}), &.{}));
-    try std.testing.expectError(error.InvalidValue, imzml.position(scanned(&.{ term(Terms.POSITION_X, "1.0"), term(Terms.POSITION_Y, "1") }), &.{}));
-    try std.testing.expectError(error.Overflow, imzml.position(scanned(&.{ term(Terms.POSITION_X, "-1"), term(Terms.POSITION_Y, "1") }), &.{}));
-    try std.testing.expectError(error.Overflow, imzml.position(scanned(&.{ term(Terms.POSITION_X, "4294967296"), term(Terms.POSITION_Y, "1") }), &.{}));
-    try std.testing.expectError(error.MissingValue, imzml.position(scanned(&.{ term(Terms.POSITION_X, null), term(Terms.POSITION_Y, "1") }), &.{}));
-    try std.testing.expectError(error.RepeatedParameter, imzml.position(scanned(&.{ term(Terms.POSITION_X, "1"), term(Terms.POSITION_X, "1"), term(Terms.POSITION_Y, "1") }), &.{}));
+    for ([_]Refusal{
+        .{ error.InvalidValue, &.{term(Terms.POSITION_X, "1")} },
+        .{ error.InvalidValue, &.{term(Terms.POSITION_Y, "1")} },
+        .{ error.InvalidValue, &.{term(Terms.POSITION_Z, "1")} },
+        .{ error.InvalidValue, &.{ term(Terms.POSITION_X, "1.0"), term(Terms.POSITION_Y, "1") } },
+        .{ error.Overflow, &.{ term(Terms.POSITION_X, "-1"), term(Terms.POSITION_Y, "1") } },
+        .{ error.Overflow, &.{ term(Terms.POSITION_X, "4294967296"), term(Terms.POSITION_Y, "1") } },
+        .{ error.MissingValue, &.{ term(Terms.POSITION_X, null), term(Terms.POSITION_Y, "1") } },
+        .{ error.RepeatedParameter, &.{ term(Terms.POSITION_X, "1"), term(Terms.POSITION_X, "1"), term(Terms.POSITION_Y, "1") } },
+    }) |case| try std.testing.expectError(case[0], imzml.position(scanned(case[1]), &.{}));
 }
 
 test "[edge] - [imzML array place]: reads each stored type and both compressions through groups" {
@@ -360,35 +371,46 @@ test "[failure] - [imzML array place]: leaves an inline array alone and names wh
     // Without an offset the array is mzML's, whatever else it declares.
     try std.testing.expectEqual(null, try read(array(&stored), &.{}));
     try std.testing.expectEqual(null, try read(array(&.{}), &.{}));
-    try std.testing.expectEqual(null, try read(array(&.{ term(FLOAT16, null), term(ZSTD, null), term(Terms.EXTERNAL_ARRAY_LENGTH, "x") }), &.{}));
+    const inline_array = array(&.{ term(FLOAT16, null), term(ZSTD, null), term(Terms.EXTERNAL_ARRAY_LENGTH, "x") });
+    try std.testing.expectEqual(null, try read(inline_array, &.{}));
     try std.testing.expectError(error.UnexpectedElement, read(.{ .kind = .binary }, &.{}));
     try std.testing.expectError(error.MissingGroup, read(array(&.{.{ .group_ref = .{ .ref = "gone" } }}), &.{}));
 
-    try std.testing.expectError(error.MissingValue, read(array(&(stored ++ .{term(Terms.EXTERNAL_OFFSET, "16")})), &.{}));
-    try std.testing.expectError(error.MissingValue, read(array(&(stored ++ .{ term(Terms.EXTERNAL_OFFSET, null), term(Terms.EXTERNAL_ARRAY_LENGTH, "1") })), &.{}));
-    try std.testing.expectError(error.EmptyValue, read(array(&(stored ++ .{ term(Terms.EXTERNAL_OFFSET, ""), term(Terms.EXTERNAL_ARRAY_LENGTH, "1") })), &.{}));
-    try std.testing.expectError(error.InvalidValue, read(array(&(stored ++ .{ term(Terms.EXTERNAL_OFFSET, "0x10"), term(Terms.EXTERNAL_ARRAY_LENGTH, "1") })), &.{}));
-    // A writer that kept offsets in a signed 32-bit number wrote them negative past 2 GiB.
-    try std.testing.expectError(error.Overflow, read(array(&(stored ++ .{ term(Terms.EXTERNAL_OFFSET, "-2147483632"), term(Terms.EXTERNAL_ARRAY_LENGTH, "1") })), &.{}));
-    try std.testing.expectError(error.InvalidValue, read(array(&(stored ++ .{ term(Terms.EXTERNAL_OFFSET, "16"), term(Terms.EXTERNAL_ARRAY_LENGTH, "3.0") })), &.{}));
-    try std.testing.expectError(error.InvalidValue, read(array(&(stored ++ .{ term(Terms.EXTERNAL_OFFSET, "16"), term(Terms.EXTERNAL_ARRAY_LENGTH, "3"), term(Terms.EXTERNAL_ENCODED_LENGTH, "many") })), &.{}));
-    // External data decides nothing, so no value of it stops a read.
-    try std.testing.expect(try read(array(&(stored ++ .{ term(Terms.EXTERNAL_OFFSET, "16"), term(Terms.EXTERNAL_ARRAY_LENGTH, "3"), term(Terms.EXTERNAL_DATA, "yes"), term(Terms.EXTERNAL_DATA, null) })), &.{}) != null);
-    try std.testing.expectError(error.RepeatedParameter, read(array(&(stored ++ .{ term(Terms.EXTERNAL_OFFSET, "16"), term(Terms.EXTERNAL_OFFSET, "16") })), &.{}));
-    try std.testing.expectError(error.RepeatedParameter, read(array(&(stored ++ .{ term(Terms.EXTERNAL_OFFSET, "16"), term(Terms.EXTERNAL_ARRAY_LENGTH, "1"), term(Terms.EXTERNAL_ARRAY_LENGTH, "1") })), &.{}));
+    const offset = term(Terms.EXTERNAL_OFFSET, "16");
+    const length = term(Terms.EXTERNAL_ARRAY_LENGTH, "1");
+    inline for (.{
+        .{ error.MissingValue, .{offset} },
+        .{ error.MissingValue, .{ term(Terms.EXTERNAL_OFFSET, null), length } },
+        .{ error.EmptyValue, .{ term(Terms.EXTERNAL_OFFSET, ""), length } },
+        .{ error.InvalidValue, .{ term(Terms.EXTERNAL_OFFSET, "0x10"), length } },
+        // A writer that kept offsets in a signed 32-bit number wrote them negative past 2 GiB.
+        .{ error.Overflow, .{ term(Terms.EXTERNAL_OFFSET, "-2147483632"), length } },
+        .{ error.InvalidValue, .{ offset, term(Terms.EXTERNAL_ARRAY_LENGTH, "3.0") } },
+        .{ error.InvalidValue, .{ offset, length, term(Terms.EXTERNAL_ENCODED_LENGTH, "many") } },
+        .{ error.RepeatedParameter, .{ offset, offset } },
+        .{ error.RepeatedParameter, .{ offset, length, length } },
+    }) |case| try std.testing.expectError(case[0], read(array(&(stored ++ case[1])), &.{}));
 
-    const placed = [_]Entry{ term(Terms.EXTERNAL_OFFSET, "16"), term(Terms.EXTERNAL_ARRAY_LENGTH, "1") };
-    try std.testing.expectError(error.MissingPrimitive, read(array(&(placed ++ .{term(NO_COMPRESSION, null)})), &.{}));
-    try std.testing.expectError(error.MissingCompression, read(array(&(placed ++ .{term(FLOAT32, null)})), &.{}));
-    try std.testing.expectError(error.UnsupportedEncoding, read(array(&(placed ++ .{ term(NO_COMPRESSION, null), term(FLOAT16, null) })), &.{}));
-    try std.testing.expectError(error.UnsupportedEncoding, read(array(&(placed ++ .{ term(NUMPRESS_LINEAR, null), term(FLOAT64, null) })), &.{}));
-    try std.testing.expectError(error.UnsupportedEncoding, read(array(&(placed ++ .{ term(ZSTD, null), term(FLOAT64, null) })), &.{}));
-    try std.testing.expectError(error.ConflictingCompression, read(array(&(placed ++ .{ term(NO_COMPRESSION, null), term(ZLIB, null), term(FLOAT64, null) })), &.{}));
+    const placed = [_]Entry{ offset, length };
+    // External data decides nothing, so no value of it stops a read.
+    const said = array(&(placed ++ stored ++ .{ term(Terms.EXTERNAL_DATA, "yes"), term(Terms.EXTERNAL_DATA, null) }));
+    try std.testing.expect(try read(said, &.{}) != null);
     // The same term twice agrees with itself.
-    try std.testing.expect(try read(array(&(placed ++ .{ term(NO_COMPRESSION, null), term(NO_COMPRESSION, null), term(INT64, null), term(INT64, null) })), &.{}) != null);
+    const none = term(NO_COMPRESSION, null);
+    try std.testing.expect(try read(array(&(placed ++ .{ none, none, term(INT64, null), term(INT64, null) })), &.{}) != null);
+    inline for (.{
+        .{ error.MissingPrimitive, .{none} },
+        .{ error.MissingCompression, .{term(FLOAT32, null)} },
+        .{ error.UnsupportedEncoding, .{ none, term(FLOAT16, null) } },
+        .{ error.UnsupportedEncoding, .{ term(NUMPRESS_LINEAR, null), term(FLOAT64, null) } },
+        .{ error.UnsupportedEncoding, .{ term(ZSTD, null), term(FLOAT64, null) } },
+        .{ error.ConflictingCompression, .{ none, term(ZLIB, null), term(FLOAT64, null) } },
+    }) |case| try std.testing.expectError(case[0], read(array(&(placed ++ case[1])), &.{}));
 
     // A type on the array that contradicts its group's is refused, not resolved.
-    const groups = [_]mzml.cv.Group{.{ .id = "mz", .entries = &.{ term(NO_COMPRESSION, null), term(FLOAT32, null) } }};
-    try std.testing.expectError(error.ConflictingPrimitive, read(array(&(placed ++ .{ Entry{ .group_ref = .{ .ref = "mz" } }, term(FLOAT64, null) })), &groups));
-    try std.testing.expectError(error.ConflictingPrimitive, read(array(&(placed ++ .{ Entry{ .group_ref = .{ .ref = "mz" } }, term(Terms.INT16, null) })), &groups));
+    const groups = [_]mzml.cv.Group{.{ .id = "mz", .entries = &.{ none, term(FLOAT32, null) } }};
+    const reference: Entry = .{ .group_ref = .{ .ref = "mz" } };
+    for ([_]mzml.cv.Accession{ FLOAT64, Terms.INT16 }) |other| {
+        try std.testing.expectError(error.ConflictingPrimitive, read(array(&(placed ++ .{ reference, term(other, null) })), &groups));
+    }
 }

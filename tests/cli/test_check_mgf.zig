@@ -2,7 +2,8 @@
 
 const std = @import("std");
 const options = @import("check_test_options");
-const gzip = @import("zmz").zlib.gzip;
+const support = @import("support.zig");
+const run = support.run;
 
 // Two blocks: the first with a malformed charge and a peak annotated in its third column, the
 // second with a reversed scan range; the trailer has no final line break.
@@ -12,19 +13,11 @@ const MALFORMED_VALUES =
     "BEGIN IONS\nTITLE=two\nPEPMASS=512.3\nCHARGE=2+ and 3+\nSCANS=9-7\n150 5 1+\nEND IONS\n" ++
     "trailing comment";
 
-fn run(dir: std.Io.Dir, argv: []const []const u8) !std.process.RunResult {
-    return std.process.run(std.testing.allocator, std.testing.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
-}
-
-fn executablePath() ![:0]u8 {
-    return std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, options.executable, std.testing.allocator);
-}
-
 test "[cli] - [check-mgf]: counts malformed values, names the first, and checks the rest of the file" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mgf", .data = MALFORMED_VALUES });
-    const executable = try executablePath();
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     const result = try run(dir.dir, &.{ executable, "input.mgf" });
     defer std.testing.allocator.free(result.stdout);
@@ -47,7 +40,7 @@ test "[cli] - [check-mgf]: names the first malformed value in the file, reads a 
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "many.mgf", .data = OUT_OF_ORDER_VALUES });
-    const executable = try executablePath();
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     const result = try run(dir.dir, &.{ executable, "many.mgf" });
     defer std.testing.allocator.free(result.stdout);
@@ -65,7 +58,7 @@ test "[cli] - [check-mgf]: stops at a file it cannot read, names it with the lin
     defer dir.cleanup();
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mgf", .data = MALFORMED_VALUES });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "nested.mgf", .data = "BEGIN IONS\nTITLE=a\nBEGIN IONS\nEND IONS\n" });
-    const executable = try executablePath();
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     const missing = try run(dir.dir, &.{ executable, "missing.mgf", "input.mgf" });
     defer std.testing.allocator.free(missing.stdout);
@@ -87,22 +80,13 @@ test "[cli] - [check-mgf]: stops at a file it cannot read, names it with the lin
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, usage.term);
     try std.testing.expectEqualStrings("usage: zig build check-mgf -- FILE.mgf [FILE.mgf ...]\n", usage.stderr);
 }
-fn gzipped(bytes: []const u8) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    var gz = try gzip.Compressor.init(std.testing.allocator, .fast);
-    defer gz.deinit();
-    try (try gz.startWriter(&out.writer)).writeAll(bytes);
-    try gz.finishWriter();
-    return out.toOwnedSlice();
-}
 
 test "[cli] - [check-mgf]: reads a gzip file without an index, and names a cut one's line" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    const file = try gzipped(MALFORMED_VALUES);
+    const file = try support.gzipped(MALFORMED_VALUES);
     defer std.testing.allocator.free(file);
-    const executable = try executablePath();
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     for ([_][3][]const u8{
         .{ file, "a.gz: blocks=2 peaks=3 lookups=0 copy=exact\n", "" },

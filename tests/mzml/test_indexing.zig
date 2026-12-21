@@ -36,7 +36,10 @@ fn checkIndexed(allocator: std.mem.Allocator, bytes: []const u8) !void {
             var output: [3]f64 = undefined;
             var wire_buffer: [128]u8 = undefined;
             var transformed: [128]u8 = undefined;
-            _ = try mzml.model.decodeArray(f64, &output, array, 3, index.header().groups, .{ .wire = &wire_buffer, .transformed = &transformed });
+            _ = try mzml.model.decodeArray(f64, &output, array, 3, index.header().groups, .{
+                .wire = &wire_buffer,
+                .transformed = &transformed,
+            });
             for (output, [_]f64{ 1, 2, 3 }) |value, expected| try std.testing.expectApproxEqAbs(expected, value, 0.001);
         }
     }
@@ -66,7 +69,12 @@ test "[failure] - [mzML diagnostics]: keeps failed index builds after cleanup an
     const Check = struct {
         fn build(allocator: std.mem.Allocator, policy: mzml.IndexedReader.Policy) !void {
             var report: ?mzml.Diagnostic = null;
-            var index = mzml.IndexedReader.buildWithDiagnostic(allocator, .{ .bytes = @embedFile("data/writer_indexed.mzML") }, .{ .policy = policy }, &report) catch |err| {
+            var index = mzml.IndexedReader.buildWithDiagnostic(
+                allocator,
+                .{ .bytes = @embedFile("data/writer_indexed.mzML") },
+                .{ .policy = policy },
+                &report,
+            ) catch |err| {
                 try std.testing.expectEqual(err, report.?.code);
                 try std.testing.expectEqual(.out_of_memory, report.?.id);
                 var bytes: [512]u8 = undefined;
@@ -80,13 +88,15 @@ test "[failure] - [mzML diagnostics]: keeps failed index builds after cleanup an
     };
     for ([_]mzml.IndexedReader.Policy{ .rebuild, .open_embedded }) |policy| {
         try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.build, .{policy});
-        var report: ?mzml.Diagnostic = null;
-        try std.testing.expectError(error.LimitExceeded, mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = @embedFile("data/writer_indexed.mzML") }, .{ .policy = policy, .records = 0 }, &report));
-        try std.testing.expectEqual(.records, report.?.detail.limit.name);
-        try std.testing.expectEqual(.index, report.?.stage);
-        try std.testing.expectEqual(@as(u64, 0), report.?.detail.limit.maximum);
-        try std.testing.expectEqual(if (policy == .rebuild) mzml.Diagnostic.Operation.rebuild_index else .open_index, report.?.operation);
-        var index = try mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = @embedFile("data/writer_indexed.mzML") }, .{ .policy = policy }, &report);
+        const source: mzml.IndexedReader.Source = .{ .bytes = @embedFile("data/writer_indexed.mzML") };
+        const refused = try support.refusedBuild(error.LimitExceeded, source, .{ .policy = policy, .records = 0 });
+        try std.testing.expectEqual(.records, refused.detail.limit.name);
+        try std.testing.expectEqual(.index, refused.stage);
+        try std.testing.expectEqual(@as(u64, 0), refused.detail.limit.maximum);
+        try std.testing.expectEqual(if (policy == .rebuild) mzml.Diagnostic.Operation.rebuild_index else .open_index, refused.operation);
+        // An index that opens clears the report of a build before it.
+        var report: ?mzml.Diagnostic = refused;
+        var index = try mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, source, .{ .policy = policy }, &report);
         defer index.deinit();
         try std.testing.expectEqual(null, report);
         index.options.record_span_bytes = 0;
@@ -95,20 +105,18 @@ test "[failure] - [mzML diagnostics]: keeps failed index builds after cleanup an
         try std.testing.expectEqual(null, try index.at(std.testing.allocator, .spectrum, 999));
         try std.testing.expectEqual(null, index.diagnostic());
     }
-    var report: ?mzml.Diagnostic = null;
-    try std.testing.expectError(error.MissingIndex, mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = support.DOCUMENT }, .{}, &report));
-    try std.testing.expectEqual(.missing_index, report.?.id);
-    try std.testing.expectEqual(null, report.?.location);
-    try std.testing.expectError(error.InvalidOptions, mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = support.DOCUMENT }, .{ .tail_bytes = 0 }, &report));
-    try std.testing.expectEqual(.invalid_options, report.?.id);
-    // Entry positions and ID offsets are 32 bits.
-    for ([_]mzml.IndexedReader.Options{ .{ .records = 1 << 32 }, .{ .index_bytes = 1 << 32 } }) |options| {
-        try std.testing.expectError(error.InvalidOptions, mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = support.DOCUMENT }, options));
+    var report = try support.refusedBuild(error.MissingIndex, .{ .bytes = support.DOCUMENT }, .{});
+    try std.testing.expectEqual(.missing_index, report.id);
+    try std.testing.expectEqual(null, report.location);
+    // A tail of no bytes holds no footer; entry positions and ID offsets are 32 bits.
+    for ([_]mzml.IndexedReader.Options{ .{ .tail_bytes = 0 }, .{ .records = 1 << 32 }, .{ .index_bytes = 1 << 32 } }) |options| {
+        report = try support.refusedBuild(error.InvalidOptions, .{ .bytes = support.DOCUMENT }, options);
+        try std.testing.expectEqual(.invalid_options, report.id);
     }
     const missing_id = "<mzML xmlns='http://psi.hupo.org/ms/mzml'><run><spectrumList><spectrum/></spectrumList></run></mzML>";
-    try std.testing.expectError(error.MissingAttribute, mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = missing_id }, .{ .policy = .rebuild }, &report));
-    try std.testing.expectEqual(.id, report.?.detail.attribute);
-    try std.testing.expectEqual(@as(u64, std.mem.indexOf(u8, missing_id, "<spectrum/>").?), report.?.location.?.input_event);
+    report = try support.refusedBuild(error.MissingAttribute, .{ .bytes = missing_id }, .{ .policy = .rebuild });
+    try std.testing.expectEqual(.id, report.detail.attribute);
+    try std.testing.expectEqual(@as(u64, std.mem.indexOf(u8, missing_id, "<spectrum/>").?), report.location.?.input_event);
 }
 
 test "[failure] - [mzML diagnostics]: translates fresh and reused UTF-16 lookup events" {
@@ -140,9 +148,9 @@ test "[failure] - [mzML diagnostics]: translates fresh and reused UTF-16 lookup 
 
 test "[regression] - [mzML index]: decoy offset tags after the index are passed over cheaply" {
     const allocator = std.testing.allocator;
-    // Each is the text of a comment after the document. Passing over it costs a few steps a decoy:
-    // if a decoy cost a scan of the others, the search's allowance would end before the footer
-    // and the file would not open.
+    // Each is the text of a comment after the document. A decoy costs a few steps to pass over: if
+    // it cost a scan of the others, the search's allowance would end before the footer, and the
+    // file would not open.
     for ([_][]const u8{
         // Bare tags, then a complete footer.
         " <indexListOffset" ** 2_000 ++ "<indexListOffset>1</indexListOffset><fileChecksum>0</fileChecksum></indexedmzML>",
@@ -163,10 +171,10 @@ test "[regression] - [mzML index]: decoy offset tags after the index are passed 
     }
 }
 
-test "[regression] - [mzML index]: a comment after the document whose text starts like its own end does not hide the index" {
+test "[regression] - [mzML index]: markup after the document whose text starts like its own end does not hide the index" {
     const allocator = std.testing.allocator;
-    // The comment's text begins with ">" or "->", so "-->" can be read across its opener; and
-    // an empty comment, which does end right after its opener.
+    // A comment's text begins with ">" or "->", so "-->" can be read across its opener; an empty
+    // comment does end right after its opener; and a processing instruction holds a ">".
     for ([_][]const u8{ "<!-->trailing note-->", "<!--->trailing note-->", "<!---->", "<?note >?>" }) |trailing| {
         var sink: std.Io.Writer.Allocating = .init(allocator);
         defer sink.deinit();
@@ -189,9 +197,8 @@ test "[failure] - [mzML index]: a tail of decoys that each cost a scan of the ta
     // opening of a comment that never ends, so checking it means reading the rest of the tail.
     try sink.writer.writeAll("<?decoys " ++ "<indexListOffset/><!--" ** 2_000 ++ "?>");
     try std.testing.expect(sink.written().len < 64 * 1024);
-    var report: ?mzml.Diagnostic = null;
-    try std.testing.expectError(error.MissingIndex, mzml.IndexedReader.buildWithDiagnostic(allocator, .{ .bytes = sink.written() }, .{ .policy = .open_embedded }, &report));
-    try std.testing.expectEqual(.missing_index, report.?.id);
+    const report = try support.refusedBuild(error.MissingIndex, .{ .bytes = sink.written() }, .{ .policy = .open_embedded });
+    try std.testing.expectEqual(.missing_index, report.id);
     // The records are still there to index.
     var index = try mzml.IndexedReader.build(allocator, .{ .bytes = sink.written() }, .{ .policy = .rebuild });
     defer index.deinit();
@@ -214,7 +221,11 @@ test "[integration] - [mzML 1.0 indexes]: retains IDs, offsets, and selected val
             defer index.deinit();
             try std.testing.expectEqualStrings("http://psi.hupo.org/schema_revision/mzML_1.0.0", index.header().namespace_uri);
             var input = std.Io.Reader.fixed(bytes);
-            var reader = try mzml.StreamReader.init(allocator, &input, .{ .array_selector = if (selected) .{ .select = select } else null });
+            var reader = try mzml.StreamReader.init(
+                allocator,
+                &input,
+                .{ .array_selector = if (selected) .{ .select = select } else null },
+            );
             defer reader.deinit();
             var decoded = mzml.DecodedArrays.init(allocator, .{});
             defer decoded.deinit();
@@ -231,7 +242,10 @@ test "[integration] - [mzML 1.0 indexes]: retains IDs, offsets, and selected val
                 try std.testing.expectEqual(expected.node.start_offset, by_id.value.node.start_offset);
                 try std.testing.expectEqual(expected.node.end_offset, by_id.value.node.end_offset);
                 for ([_]bool{ false, true }) |by_name| {
-                    var numeric = (if (by_name) try index.byIdDecoded(allocator, entry.id, &decoded) else try index.atDecoded(allocator, entry.kind, entry.ordinal, &decoded)).?;
+                    var numeric = (if (by_name)
+                        try index.byIdDecoded(allocator, entry.id, &decoded)
+                    else
+                        try index.atDecoded(allocator, entry.kind, entry.ordinal, &decoded)).?;
                     defer numeric.deinit();
                     try std.testing.expectEqualStrings(expected.id, numeric.value.id);
                     try std.testing.expectEqual(expected.node.start_offset, numeric.value.node.start_offset);
@@ -256,10 +270,7 @@ test "[integration] - [mzML 1.0 indexes]: retains IDs, offsets, and selected val
     const bytes = sink.written();
     try std.testing.expect(std.mem.indexOf(u8, bytes, "<offset idRef=\"S20\" nativeID=\"20\" spotID=\"A1\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "<offset idRef=\"tic\" nativeID=\"tic native\">") != null);
-    const checksum_start = try support.checksumStart(bytes);
-    var digest: [20]u8 = undefined;
-    std.crypto.hash.Sha1.hash(bytes[0..checksum_start], &digest, .{});
-    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), bytes[checksum_start..][0..40]);
+    try support.expectChecksum(bytes);
     for ([_]bool{ false, true }) |selected| {
         try Check.run(std.testing.allocator, support.HISTORICAL, .rebuild, selected);
         try Check.run(std.testing.allocator, bytes, .open_embedded, selected);
@@ -422,7 +433,11 @@ test "[integration] - [mzML indexed decoding]: selects arrays and records withou
                     try std.testing.expectEqual(@as(usize, 1), output.len());
                     const decoded = output.get(0).?;
                     try std.testing.expectEqual(@as(usize, 1), decoded.source_position);
-                    const array = try mzml.model.BinaryArray.init(expected.binaryArrays()[decoded.source_position], expected.default_array_length, index.header().groups);
+                    const array = try mzml.model.BinaryArray.init(
+                        expected.binaryArrays()[decoded.source_position],
+                        expected.default_array_length,
+                        index.header().groups,
+                    );
                     var values: [3]f64 = undefined;
                     var wire_buffer: [128]u8 = undefined;
                     var transformed: [128]u8 = undefined;
@@ -527,8 +542,9 @@ test "[integration] - [mzML index]: traverses entries without trusting declared 
                     var index = try mzml.IndexedReader.build(allocator, source, .{ .policy = policy });
                     defer index.deinit();
                     try std.testing.expectEqualDeep([_]usize{ spectra, 1 }, support.kindCounts(&index));
-                    try std.testing.expectEqual(if (count) |value| @as(?usize, value - '0') else null, index.header().spectrum_list.?.declared_count);
-                    try std.testing.expectEqual(if (count) |value| @as(?usize, value - '0') else null, index.header().chromatogram_list.?.declared_count);
+                    const declared: ?usize = if (count) |value| value - '0' else null;
+                    try std.testing.expectEqual(declared, index.header().spectrum_list.?.declared_count);
+                    try std.testing.expectEqual(declared, index.header().chromatogram_list.?.declared_count);
                     var input = std.Io.Reader.fixed(bytes);
                     var reader = try mzml.StreamReader.init(allocator, &input, .{ .retain_index = true });
                     defer reader.deinit();
@@ -542,7 +558,8 @@ test "[integration] - [mzML index]: traverses entries without trusting declared 
                         records += 1;
                     }
                     try std.testing.expectEqual(spectra + 1, records);
-                    try std.testing.expectEqualDeep(if (count) |value| @as(?[]const u8, &.{value}) else null, reader.indexTrailer().?[0].attribute("count"));
+                    const written: ?[]const u8 = if (count) |value| &.{value} else null;
+                    try std.testing.expectEqualDeep(written, reader.indexTrailer().?[0].attribute("count"));
                 }
             }
         }
@@ -551,7 +568,7 @@ test "[integration] - [mzML index]: traverses entries without trusting declared 
 
 test "[integration] - [mzML index]: decodes explicit array lengths without a record default" {
     const allocator = std.testing.allocator;
-    const plain = try std.mem.replaceOwned(u8, allocator, support.DOCUMENT, "defaultArrayLength='1'", "");
+    const plain = try support.replaced(support.DOCUMENT, "defaultArrayLength='1'", "");
     defer allocator.free(plain);
     var sink: std.Io.Writer.Allocating = .init(allocator);
     defer sink.deinit();
@@ -579,7 +596,10 @@ test "[integration] - [mzML index]: decodes explicit array lengths without a rec
                 for (0..index.entryCount()) |position| {
                     const entry = index.entryAt(position).?;
                     for ([_]bool{ false, true }) |by_id| {
-                        const result = if (by_id) index.byIdDecoded(allocator, entry.id, &output) else index.atDecoded(allocator, entry.kind, entry.ordinal, &output);
+                        const result = if (by_id)
+                            index.byIdDecoded(allocator, entry.id, &output)
+                        else
+                            index.atDecoded(allocator, entry.kind, entry.ordinal, &output);
                         if (selected) {
                             var record = (try result).?;
                             defer record.deinit();
@@ -619,13 +639,13 @@ test "[integration] - [mzML index]: reads trailer fields used for lookup" {
     for ([_][]const u8{ "name=\"spectrum\"", "idRef=\"scan=none\"" }) |attribute| {
         const offset = std.mem.indexOf(u8, bytes[count..], attribute).? + count;
         @memset(bytes[offset..][0..attribute.len], ' ');
-        var report: ?mzml.Diagnostic = null;
-        try std.testing.expectError(error.MissingAttribute, mzml.IndexedReader.buildWithDiagnostic(allocator, .{ .bytes = bytes }, .{}, &report));
-        try std.testing.expectEqual(error.MissingAttribute, report.?.code);
-        try std.testing.expectEqual(.open_index, report.?.operation);
-        try std.testing.expectEqual(if (std.mem.startsWith(u8, attribute, "name")) mzml.Diagnostic.Attribute.name else .id_ref, report.?.detail.attribute);
-        try std.testing.expect(report.?.location.?.input_event < offset);
-        try std.testing.expect(report.?.location.?.input_event >= count);
+        const report = try support.refusedBuild(error.MissingAttribute, .{ .bytes = bytes }, .{});
+        try std.testing.expectEqual(error.MissingAttribute, report.code);
+        try std.testing.expectEqual(.open_index, report.operation);
+        const missing: mzml.Diagnostic.Attribute = if (std.mem.startsWith(u8, attribute, "name")) .name else .id_ref;
+        try std.testing.expectEqual(missing, report.detail.attribute);
+        try std.testing.expect(report.location.?.input_event < offset);
+        try std.testing.expect(report.location.?.input_event >= count);
         @memcpy(bytes[offset..][0..attribute.len], attribute);
     }
 }
@@ -664,6 +684,7 @@ test "[failure] - [mzML indexed decoding]: clears results and recovers after dec
             try std.testing.expectEqual(@as(u64, payload), report.location.?.input_event);
             try std.testing.expectEqual(@as(usize, 0), report.array_position.?);
         } else try std.testing.expectEqual(.invalid_index, report.id);
+        // Reading the header leaves the report alone; the next lookup clears it.
         _ = index.header();
         try std.testing.expectEqualDeep(report, index.diagnostic().?);
         try std.testing.expectEqual(null, try index.byId(allocator, "absent"));
@@ -739,13 +760,19 @@ test "[failure] - [mzML indexed lookup]: checks the source once before reading a
         for ([_]bool{ false, true }) |stat_error| {
             for (1..3) |fail_at| {
                 source = .{};
-                var good = (if (by_id) try index.byIdDecoded(allocator, "scan=none", &output) else try index.atDecoded(allocator, .spectrum, 0, &output)).?;
+                var good = (if (by_id)
+                    try index.byIdDecoded(allocator, "scan=none", &output)
+                else
+                    try index.atDecoded(allocator, .spectrum, 0, &output)).?;
                 defer good.deinit();
                 try std.testing.expectEqual(@as(usize, 2), source.calls);
                 try std.testing.expectEqual(@as(usize, 2), output.len());
                 try std.testing.expectEqual(null, index.diagnostic());
                 source = .{ .fail_at = fail_at, .stat_error = stat_error };
-                const result = if (by_id) index.byIdDecoded(allocator, "scan=zlib", &output) else index.atDecoded(allocator, .spectrum, 1, &output);
+                const result = if (by_id)
+                    index.byIdDecoded(allocator, "scan=zlib", &output)
+                else
+                    index.atDecoded(allocator, .spectrum, 1, &output);
                 try std.testing.expectError(if (stat_error) error.AccessDenied else error.StaleSource, result);
                 const report = index.diagnostic().?;
                 try std.testing.expectEqual(if (stat_error) error.AccessDenied else error.StaleSource, report.code);
@@ -804,8 +831,11 @@ test "[integration] - [mzML indexed decoding]: preserves every primitive's bits 
         switch (output.get(position).?.values) {
             inline else => |values| {
                 const T = @typeInfo(@TypeOf(values)).pointer.child;
-                const U = std.meta.Int(.unsigned, @bitSizeOf(T));
-                for (values, 0..) |value, i| try std.testing.expectEqual(std.mem.readInt(U, wire[i * @sizeOf(T) ..][0..@sizeOf(T)], .little), @as(U, @bitCast(value)));
+                const U = @Int(.unsigned, @bitSizeOf(T));
+                for (values, 0..) |value, i| {
+                    const expected = std.mem.readInt(U, wire[i * @sizeOf(T) ..][0..@sizeOf(T)], .little);
+                    try std.testing.expectEqual(expected, @as(U, @bitCast(value)));
+                }
             },
         }
     }
@@ -859,7 +889,10 @@ test "[integration] - [mzML indexed selection]: selects only fetched arrays and 
         defer index.deinit();
         var output = mzml.DecodedArrays.init(allocator, .{});
         defer output.deinit();
-        try std.testing.expectError(error.InvalidXml, if (numeric) index.atDecoded(allocator, .spectrum, 0, &output) else index.at(allocator, .spectrum, 0));
+        try std.testing.expectError(
+            error.InvalidXml,
+            if (numeric) index.atDecoded(allocator, .spectrum, 0, &output) else index.at(allocator, .spectrum, 0),
+        );
         try std.testing.expectEqual(@as(usize, 0), output.len());
         try std.testing.expectEqual(@as(usize, 2), selection.calls);
         var next = (if (numeric) try index.atDecoded(allocator, .spectrum, 1, &output) else try index.at(allocator, .spectrum, 1)).?;
@@ -900,7 +933,8 @@ test "[integration] - [mzML index]: restores inherited namespaces across repeate
             defer record.deinit();
             try std.testing.expectEqualDeep(expected, record.value);
             const first_offset = std.mem.indexOf(u8, prefixed, "<p:spectrum ").?;
-            if (position == 0) try std.testing.expectEqual(@as(u64, if (encoding != null) 2 + 2 * first_offset else first_offset), record.value.node.start_offset);
+            const start: u64 = if (encoding != null) 2 + 2 * first_offset else first_offset;
+            if (position == 0) try std.testing.expectEqual(start, record.value.node.start_offset);
         }
     }
 }
@@ -950,7 +984,11 @@ test "[integration] - [mzML index]: reads Latin-1 offsets and rewrites metadata 
         defer rewritten.deinit();
         try support.rewriteDocument(allocator, source.written(), &rewritten.writer, indexed);
         try std.testing.expect(std.mem.startsWith(u8, rewritten.written(), "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
-        var index = try mzml.IndexedReader.build(allocator, .{ .bytes = rewritten.written() }, .{ .policy = if (indexed) .open_embedded else .rebuild });
+        var index = try mzml.IndexedReader.build(
+            allocator,
+            .{ .bytes = rewritten.written() },
+            .{ .policy = if (indexed) .open_embedded else .rebuild },
+        );
         defer index.deinit();
         var input = std.Io.Reader.fixed(source.written());
         var reader = try mzml.StreamReader.init(allocator, &input, .{});
@@ -966,7 +1004,11 @@ test "[integration] - [mzML index]: reads Latin-1 offsets and rewrites metadata 
 
 fn checkLookupAllocator(record_allocator: std.mem.Allocator) !void {
     var retained = blk: {
-        var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = @embedFile("data/writer_indexed.mzML") }, .{ .policy = .open_embedded });
+        var index = try mzml.IndexedReader.build(
+            std.testing.allocator,
+            .{ .bytes = @embedFile("data/writer_indexed.mzML") },
+            .{ .policy = .open_embedded },
+        );
         defer index.deinit();
         var first = (try index.at(std.testing.allocator, .spectrum, 0)).?;
         errdefer first.deinit();
@@ -1086,8 +1128,9 @@ test "[property] - [mzML index]: preserves ID lookups across growth and reversed
             const k = if (reversed) 1 - order else order;
             const name = kinds[k].xmlName();
             try source.writer.print("<index name='{s}'>", .{name});
+            const first = if (k == 0) 0 else counts[0];
             for (0..counts[k]) |i| {
-                try source.writer.print("<offset idRef='{s}&amp;{d:0>2}'>{d}</offset>", .{ name, i, offsets[i + if (k == 0) @as(usize, 0) else counts[0]] });
+                try source.writer.print("<offset idRef='{s}&amp;{d:0>2}'>{d}</offset>", .{ name, i, offsets[first + i] });
             }
             try source.writer.writeAll("</index>");
         }
@@ -1123,9 +1166,9 @@ test "[property] - [mzML index]: preserves ID lookups across growth and reversed
             defer retained.deinit();
             try std.testing.expectEqualStrings("spectrum&00", retained.value.id);
             try std.testing.checkAllAllocationFailures(allocator, Build.check, .{ source.written(), policy });
-            const duplicate = try std.mem.replaceOwned(u8, allocator, source.written(), "spectrum&amp;39", "spectrum&amp;00");
+            const duplicate = try support.replaced(source.written(), "spectrum&amp;39", "spectrum&amp;00");
             defer allocator.free(duplicate);
-            try std.testing.expectError(error.DuplicateId, mzml.IndexedReader.build(allocator, .{ .bytes = duplicate }, .{ .policy = policy }));
+            _ = try support.refusedBuild(error.DuplicateId, .{ .bytes = duplicate }, .{ .policy = policy });
         }
     }
 }
@@ -1147,7 +1190,10 @@ fn checkOpenEmbedded(allocator: std.mem.Allocator, bytes: []const u8) !void {
             var values: [3]f64 = undefined;
             var wire_buffer: [128]u8 = undefined;
             var transformed: [128]u8 = undefined;
-            _ = try mzml.model.decodeArray(f64, &values, array, 3, index.header().groups, .{ .wire = &wire_buffer, .transformed = &transformed });
+            _ = try mzml.model.decodeArray(f64, &values, array, 3, index.header().groups, .{
+                .wire = &wire_buffer,
+                .transformed = &transformed,
+            });
             for (values, [_]f64{ 1, 2, 3 }) |value, expected| try std.testing.expectApproxEqAbs(expected, value, 0.001);
         }
     }
@@ -1163,14 +1209,14 @@ test "[integration] - [mzML index]: opens embedded targets without checking unre
     const target_start = std.mem.indexOf(u8, sink.buffered(), marker).? + marker.len;
     const id_start = target_start - "none\">".len;
     @memcpy(buffer[id_start..][0..4], "zlib");
-    try std.testing.expectError(error.DuplicateId, mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = sink.buffered() }, .{ .policy = .open_embedded }));
+    _ = try support.refusedBuild(error.DuplicateId, .{ .bytes = sink.buffered() }, .{ .policy = .open_embedded });
     @memcpy(buffer[id_start..][0..4], "none");
     const saved = buffer[checksum_start];
     buffer[checksum_start] = 'x';
     try checkIndexed(std.testing.allocator, sink.buffered());
     buffer[checksum_start] = saved;
     for ([_][]const u8{ "", "unchecked", "0" ** 41 }) |text| {
-        const bytes = try std.mem.replaceOwned(u8, std.testing.allocator, sink.buffered(), sink.buffered()[checksum_start..][0..40], text);
+        const bytes = try support.replaced(sink.buffered(), sink.buffered()[checksum_start..][0..40], text);
         defer std.testing.allocator.free(bytes);
         try checkIndexed(std.testing.allocator, bytes);
     }
@@ -1231,14 +1277,14 @@ test "[failure] - [mzML index]: opening reports read failures and truncation at 
                     const expected = if (malformed)
                         (if (start == index_start) error.InvalidIndex else error.InvalidStructure)
                     else if (truncated) error.TruncatedSource else error.InputOutput;
-                    var report: ?mzml.Diagnostic = null;
-                    try std.testing.expectError(expected, mzml.IndexedReader.buildWithDiagnostic(allocator, .{ .file = .{ .handle = file, .io = io } }, .{ .policy = .open_embedded }, &report));
-                    try std.testing.expectEqual(expected, report.?.code);
-                    try std.testing.expectEqual(.open_index, report.?.operation);
+                    const source: mzml.IndexedReader.Source = .{ .file = .{ .handle = file, .io = io } };
+                    const report = try support.refusedBuild(expected, source, .{ .policy = .open_embedded });
+                    try std.testing.expectEqual(expected, report.code);
+                    try std.testing.expectEqual(.open_index, report.operation);
                     if (malformed) {
-                        try std.testing.expect(report.?.location.?.input_event >= start);
-                        try std.testing.expect(report.?.location.?.input_event < start + 113);
-                    } else try std.testing.expectEqual(null, report.?.location);
+                        try std.testing.expect(report.location.?.input_event >= start);
+                        try std.testing.expect(report.location.?.input_event < start + 113);
+                    } else try std.testing.expectEqual(null, report.location);
                     try std.testing.expectEqual(!malformed, failure.failed);
                 }
                 try file.writePositionalAll(std.testing.io, bytes[damage_offset..][0..width], damage_offset);
@@ -1274,7 +1320,7 @@ test "[failure] - [mzML index]: opening UTF-16 cleans up after each failed alloc
 test "[integration] - [mzML index]: rebuilds without interpreting metadata numbers it does not use" {
     const allocator = std.testing.allocator;
     const source = @embedFile("data/writer_indexed.mzML");
-    const malformed = try std.mem.replaceOwned(u8, allocator, source, "order=\"0\"", "order=\"bad\"");
+    const malformed = try support.replaced(source, "order=\"0\"", "order=\"bad\"");
     defer allocator.free(malformed);
     var rebuilt = try mzml.IndexedReader.build(allocator, .{ .bytes = malformed }, .{ .policy = .rebuild });
     defer rebuilt.deinit();
@@ -1287,10 +1333,6 @@ test "[integration] - [mzML index]: verifies emitted targets, checksum, and inde
     var sink = std.Io.Writer.fixed(&buffer);
     try support.constructFixture(std.testing.allocator, &sink, true, &support.FROZEN_PIPELINES);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkIndexed, .{sink.buffered()});
-    const checksum_start = try support.checksumStart(sink.buffered());
-    var digest: [20]u8 = undefined;
-    std.crypto.hash.Sha1.hash(sink.buffered()[0..checksum_start], &digest, .{});
-    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), sink.buffered()[checksum_start..][0..40]);
     try support.expectWritten(std.mem.trimEnd(u8, @embedFile("data/writer_indexed.mzML"), "\n"), sink.buffered());
     const marker = "<offset idRef=\"scan=none\">";
     const target_start = std.mem.indexOf(u8, sink.buffered(), marker).? + marker.len;
@@ -1336,11 +1378,17 @@ test "[integration] - [mzML index]: discarded metadata does not consume retained
         try std.testing.expectEqual(@as(usize, 1), small.value.index);
         try std.testing.expectEqual(@as(usize, 0), small.value.node.children.len);
         try std.testing.expectError(error.LimitExceeded, support.readAll(allocator, bytes, .{ .limits = .{ .record_bytes = 384 } }));
-        try support.expectBuildLimit(.{ .bytes = bytes }, .{ .policy = .rebuild, .reader = .{ .limits = .{ .record_bytes = 0 } } }, .record_bytes);
-        if (case != 2) try support.expectBuildLimit(.{ .bytes = bytes }, .{ .policy = .rebuild, .reader = .{ .limits = .{ .attribute_bytes = 512 } } }, .attribute_bytes);
-        if (case == 2) {
-            try support.expectBuildLimit(.{ .bytes = bytes }, .{ .policy = .rebuild, .reader = .{ .limits = .{ .nodes = 17 } } }, .nodes);
-            try support.expectBuildLimit(.{ .bytes = bytes }, .{ .policy = .rebuild, .reader = .{ .limits = .{ .list_entries = 15 } } }, .list_entries);
+        const Refused = struct { mzml.StreamReader.Limits, mzml.Diagnostic.Limit };
+        const refused: []const Refused = if (case == 2) &.{
+            .{ .{ .record_bytes = 0 }, .record_bytes },
+            .{ .{ .nodes = 17 }, .nodes },
+            .{ .{ .list_entries = 15 }, .list_entries },
+        } else &.{
+            .{ .{ .record_bytes = 0 }, .record_bytes },
+            .{ .{ .attribute_bytes = 512 }, .attribute_bytes },
+        };
+        for (refused) |limit| {
+            try support.expectBuildLimit(.{ .bytes = bytes }, .{ .policy = .rebuild, .reader = .{ .limits = limit[0] } }, limit[1]);
         }
     }
 }
@@ -1380,7 +1428,11 @@ test "[property] - [mzML index]: preserves parser checks and limits during rebui
 
         fn compare(bytes: []const u8, limits: mzml.StreamReader.Limits) !void {
             const expected = failure(bytes, limits);
-            var index = mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = bytes }, .{ .policy = .rebuild, .reader = .{ .limits = limits } }) catch |err| {
+            var index = mzml.IndexedReader.build(
+                std.testing.allocator,
+                .{ .bytes = bytes },
+                .{ .policy = .rebuild, .reader = .{ .limits = limits } },
+            ) catch |err| {
                 try std.testing.expectEqual(expected, @as(?anyerror, err));
                 return;
             };
@@ -1413,7 +1465,7 @@ test "[property] - [mzML index]: preserves parser checks and limits during rebui
         .{ "<userParam name='note' value=''/>", "<userParam name='note' extra='x'/>" },
         .{ "<scan>", "<scan xmlns='urn:wrong'>" },
     }) |replacement| {
-        const bytes = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, replacement[0], replacement[1]);
+        const bytes = try support.replaced(support.DOCUMENT, replacement[0], replacement[1]);
         defer std.testing.allocator.free(bytes);
         try std.testing.expectEqual(null, Parse.failure(bytes, .{}));
         try Parse.compare(bytes, .{});
@@ -1428,7 +1480,7 @@ test "[property] - [mzML index]: preserves parser checks and limits during rebui
         .{ "encodedLength='12'", "" },
         .{ "arrayLength='1'", "arrayLength='bad'" },
     }) |replacement| {
-        const bytes = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, replacement[0], replacement[1]);
+        const bytes = try support.replaced(support.DOCUMENT, replacement[0], replacement[1]);
         defer std.testing.allocator.free(bytes);
         try std.testing.expectEqual(null, Parse.failure(bytes, .{}));
         try Parse.compare(bytes, .{});
@@ -1486,7 +1538,11 @@ test "[integration] - [mzML index]: separates trailer budgets from header and re
     }, [_]mzml.Diagnostic.Limit{ .records, .index_bytes, .header_bytes, .nodes, .list_entries }) |options, name| {
         try support.expectBuildLimit(.{ .bytes = source }, options, name);
     }
-    try support.expectBuildLimit(.{ .bytes = source }, .{ .policy = .rebuild, .reader = .{ .limits = .{ .record_bytes = 1 } } }, .record_bytes);
+    try support.expectBuildLimit(
+        .{ .bytes = source },
+        .{ .policy = .rebuild, .reader = .{ .limits = .{ .record_bytes = 1 } } },
+        .record_bytes,
+    );
     var opened = try mzml.IndexedReader.build(allocator, .{ .bytes = source }, .{
         .policy = .open_embedded,
         .reader = .{ .limits = .{ .record_bytes = 1 } },
@@ -1543,25 +1599,24 @@ test "[failure] - [mzML index]: an indexListOffset that leads anywhere but the i
     const digits = std.mem.indexOf(u8, source, "<indexListOffset>").? + "<indexListOffset>".len;
     const footer = std.mem.indexOfPos(u8, source, digits, "</indexListOffset>").?;
     const index_list = try std.fmt.parseInt(usize, source[digits..footer], 10);
-    const Case = struct { offset: usize, rule: ?mzml.Diagnostic.XmlRule };
+    const Case = struct { offset: usize, detail: mzml.Diagnostic.Detail };
     for ([_]Case{
         // Into the text of the last array.
-        .{ .offset = std.mem.lastIndexOf(u8, source[0..index_list], "</binary>").? - 4, .rule = .unexpected_text },
+        .{ .offset = std.mem.lastIndexOf(u8, source[0..index_list], "</binary>").? - 4, .detail = .{ .xml = .unexpected_text } },
         // To the end tag before the index list.
-        .{ .offset = std.mem.lastIndexOf(u8, source[0..index_list], "</mzML>").?, .rule = .mismatched_end_tag },
+        .{ .offset = std.mem.lastIndexOf(u8, source[0..index_list], "</mzML>").?, .detail = .{ .xml = .mismatched_end_tag } },
         // Past the opening tag, to the first index.
-        .{ .offset = std.mem.indexOfPos(u8, source, index_list, "<index ").?, .rule = null },
+        .{ .offset = std.mem.indexOfPos(u8, source, index_list, "<index ").?, .detail = .none },
     }) |case| {
         var bytes: std.Io.Writer.Allocating = .init(allocator);
         defer bytes.deinit();
         try bytes.writer.print("{s}{d}{s}", .{ source[0..digits], case.offset, source[footer..] });
-        var report: ?mzml.Diagnostic = null;
-        try std.testing.expectError(error.InvalidIndex, mzml.IndexedReader.buildWithDiagnostic(allocator, .{ .bytes = bytes.written() }, .{}, &report));
-        try std.testing.expectEqual(.invalid_index, report.?.id);
-        try std.testing.expectEqual(.index, report.?.stage);
-        try std.testing.expectEqual(.open_index, report.?.operation);
-        try std.testing.expectEqual(@as(u64, case.offset), report.?.location.?.input_event);
-        if (case.rule) |rule| try std.testing.expectEqual(rule, report.?.detail.xml) else try std.testing.expectEqual(.none, std.meta.activeTag(report.?.detail));
+        const report = try support.refusedBuild(error.InvalidIndex, .{ .bytes = bytes.written() }, .{});
+        try std.testing.expectEqual(.invalid_index, report.id);
+        try std.testing.expectEqual(.index, report.stage);
+        try std.testing.expectEqual(.open_index, report.operation);
+        try std.testing.expectEqual(@as(u64, case.offset), report.location.?.input_event);
+        try std.testing.expectEqualDeep(case.detail, report.detail);
     }
 }
 
@@ -1588,7 +1643,11 @@ test "[integration] - [mzML index]: builds plain files explicitly and rejects ch
     const file = try directory.dir.createFile(std.testing.io, "plain.mzML", .{ .read = true });
     defer file.close(std.testing.io);
     try file.writeStreamingAll(std.testing.io, support.DOCUMENT);
-    var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .file = .{ .handle = file, .io = std.testing.io } }, .{ .policy = .rebuild });
+    var index = try mzml.IndexedReader.build(
+        std.testing.allocator,
+        .{ .file = .{ .handle = file, .io = std.testing.io } },
+        .{ .policy = .rebuild },
+    );
     defer index.deinit();
     var record = (try index.byId(std.testing.allocator, "native=a&b")).?;
     defer record.deinit();
@@ -1642,7 +1701,7 @@ test "[failure] - [mzML indexed lookup]: checks the source after array selection
 }
 
 test "[integration] - [mzML record IDs]: keeps spectrum and chromatogram keys separate" {
-    const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "id='tic'", "id='native=a&amp;b'");
+    const source = try support.replaced(support.DOCUMENT, "id='tic'", "id='native=a&amp;b'");
     defer std.testing.allocator.free(source);
     var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .policy = .rebuild });
     defer index.deinit();
@@ -1754,7 +1813,11 @@ test "[integration] - [mzML indexed writer]: opens empty indexes and escaped IDs
         var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = sink.buffered() }, .{ .records = count });
         defer index.deinit();
         try std.testing.expectEqual(count, index.entryCount());
-        var rebuilt = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = sink.buffered() }, .{ .policy = .rebuild, .records = count });
+        var rebuilt = try mzml.IndexedReader.build(
+            std.testing.allocator,
+            .{ .bytes = sink.buffered() },
+            .{ .policy = .rebuild, .records = count },
+        );
         defer rebuilt.deinit();
         try std.testing.expectEqual(count, rebuilt.entryCount());
         if (try index.byId(std.testing.allocator, "native=a&b")) |copied| {
@@ -1781,8 +1844,9 @@ test "[property] - [mzML indexed writer]: preserves IDs and offsets across index
                 for (0..count) |position| {
                     var id: [32]u8 = undefined;
                     var ordinal: [32]u8 = undefined;
+                    const number = if (duplicate and position == count - 1) 0 else position;
                     const node: mzml.model.Node = .{ .kind = kind, .attributes = &.{
-                        .{ .name = "id", .value = try std.fmt.bufPrint(&id, "id&{d}", .{if (duplicate and position == count - 1) 0 else position}) },
+                        .{ .name = "id", .value = try std.fmt.bufPrint(&id, "id&{d}", .{number}) },
                         .{ .name = "index", .value = try std.fmt.bufPrint(&ordinal, "{d}", .{position}) },
                         .{ .name = "defaultArrayLength", .value = "0" },
                     } };
@@ -1823,10 +1887,7 @@ test "[property] - [mzML indexed writer]: preserves IDs and offsets across index
             }
         }
         if (counts[0] != 0 and counts[1] != 0) try std.testing.expectError(error.AmbiguousId, index.byId(std.testing.allocator, "id&0"));
-        const checksum_start = try support.checksumStart(sink.buffered());
-        var digest: [20]u8 = undefined;
-        std.crypto.hash.Sha1.hash(sink.buffered()[0..checksum_start], &digest, .{});
-        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), sink.buffered()[checksum_start..][0..40]);
+        try support.expectChecksum(sink.buffered());
         var failed_bytes: [16384]u8 = undefined;
         var failed_sink = std.Io.Writer.fixed(&failed_bytes);
         try std.testing.expectError(error.DuplicateId, Growing.write(std.testing.allocator, &failed_sink, counts, true));
@@ -1834,8 +1895,6 @@ test "[property] - [mzML indexed writer]: preserves IDs and offsets across index
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Growing.allocated, .{});
 }
 
-// Six spectra with 40 KB arrays: output spans many writer chunks, and each uncompressed
-// array's Base64 crosses chunk boundaries on the writer's direct encoding path.
 // Opens or rebuilds an index, lists every entry, and looks each one up by ID (through the listed
 // ID, which lookups leave alone) and decoded by ordinal.
 fn useIndex(allocator: std.mem.Allocator, bytes: []const u8, policy: mzml.IndexedReader.Policy) !void {
@@ -1876,7 +1935,12 @@ fn indexAfterMutation(base: []const u8, draws: support.Draws) !void {
     const trailer = std.mem.indexOf(u8, base, "<indexList").?;
     while (draws.more(3, 1)) {
         const at = if (draws.chance(3, 1)) trailer + draws.index(base.len - trailer) else draws.index(base.len);
-        bytes[at] = draws.valueWeighted(&.{ .rangeAtMost(u8, 0, 255, 1), .rangeAtMost(u8, '0', '9', 4), .value(u8, '"', 2), .value(u8, '<', 2) });
+        bytes[at] = draws.valueWeighted(&.{
+            .rangeAtMost(u8, 0, 255, 1),
+            .rangeAtMost(u8, '0', '9', 4),
+            .value(u8, '"', 2),
+            .value(u8, '<', 2),
+        });
     }
     // The embedded index most often: it is what the trailer's bytes decide.
     const policy: mzml.IndexedReader.Policy = if (draws.chance(3, 1)) .open_embedded else .rebuild;
@@ -1896,7 +1960,7 @@ test "[fuzz] - [mzML index]: mutated indexes open, look up, or fail with a docum
 
 // Writes empty spectra whose IDs are fixed text around integers, as instrument vendors write them.
 fn writeTemplated(allocator: std.mem.Allocator, sink: *std.Io.Writer, count: usize, indexed: bool) !void {
-    var writer = if (indexed) try mzml.Writer.initIndexed(allocator, sink, .{}, .{}) else try mzml.Writer.init(allocator, sink, .{});
+    var writer = try support.startWriter(allocator, sink, indexed);
     defer writer.deinit();
     try writer.writeHeader(.{
         .document = .{ .kind = .mzml, .attributes = &.{.{ .name = "version", .value = "1.1.0" }} },
@@ -1969,8 +2033,8 @@ test "[property] - [mzML index]: keeps IDs that are text around integers in a fe
         }
         try std.testing.expect(kept[1] - kept[0] <= (many - few) * 31);
         // The encoded IDs' list grows by half at a time. The spans and the table have room from the
-        // start when the first entries of the file's own index tell their number; a rebuild makes it
-        // in a few parts, each at most four times the one before.
+        // start when the first entries of the file's own index tell their number; a rebuild makes
+        // it in a few parts, each at most four times the one before.
         try std.testing.expect(allocations[1] - allocations[0] <= @as(usize, if (policy == .rebuild) 18 else 10));
     }
 }
@@ -2011,7 +2075,11 @@ test "[property] - [mzML index]: wrong counts and uneven entries change what is 
         const count_offset = std.mem.indexOf(u8, document, "count=\"700\"").?;
         var peak: usize = 0;
         for ([_][]const u8{ "count=\"700\"", "count=\"0\"", "count=\"701\"", "count=\"4000000000\"", "count=\"18446744073709551615\"", "" }) |declared| {
-            const bytes = try std.mem.concat(allocator, u8, &.{ document[0..count_offset], declared, document[count_offset + "count=\"700\"".len ..] });
+            const bytes = try std.mem.concat(allocator, u8, &.{
+                document[0..count_offset],
+                declared,
+                document[count_offset + "count=\"700\"".len ..],
+            });
             defer allocator.free(bytes);
             // Only the count as written leaves the embedded offsets right.
             for ([_]mzml.IndexedReader.Policy{ .rebuild, .open_embedded }) |policy| {
@@ -2020,7 +2088,8 @@ test "[property] - [mzML index]: wrong counts and uneven entries change what is 
                 var index = try mzml.IndexedReader.build(tracker.allocator(), .{ .bytes = bytes }, .{ .policy = policy });
                 defer index.deinit();
                 if (peak == 0) peak = tracker.peak;
-                // Little more than with the right count, whatever it claims, and no read buffer once built.
+                // Little more than with the right count, whatever it claims, and no read buffer
+                // once built.
                 try std.testing.expect(tracker.peak <= if (policy == .rebuild) peak * 4 / 3 else bytes.len + 64 * 1024);
                 try std.testing.expectEqual(0, index.fragment_buffer.len);
                 try std.testing.expectEqual(@as(usize, count), index.entryCount());
@@ -2102,7 +2171,7 @@ test "[failure] - [mzML index]: refuses a source longer than its offsets can say
     // Refused by its length alone: nothing past the document is read.
     const longest: []const u8 = support.DOCUMENT.ptr[0 .. 1 << 48];
     for (std.enums.values(mzml.IndexedReader.Policy)) |policy|
-        try std.testing.expectError(error.LimitExceeded, mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = longest }, .{ .policy = policy }));
+        _ = try support.refusedBuild(error.LimitExceeded, .{ .bytes = longest }, .{ .policy = policy });
 }
 
 test "[failure] - [mzML indexed writer]: a declared count reserves memory for a few records at a time" {
@@ -2124,6 +2193,8 @@ test "[failure] - [mzML indexed writer]: a declared count reserves memory for a 
     try std.testing.expectError(error.CountMismatch, writer.endList());
 }
 
+// Six spectra with 40 KB arrays: output spans many writer chunks, and each uncompressed
+// array's Base64 crosses chunk boundaries on the writer's direct encoding path.
 const LARGE_RECORDS = 6;
 const LARGE_VALUES = 5000;
 
@@ -2156,8 +2227,9 @@ fn writeLargeIndexed(writer: *mzml.Writer) !void {
             arrays[i] = prepared.array;
             wires[i] = prepared.payload;
         }
-        var id: [16]u8 = undefined;
-        const record = try builder.record(.spectrum, try std.fmt.bufPrint(&id, "scan={d}", .{index}), index, LARGE_VALUES, &.{}, &.{}, &arrays);
+        var buffer: [16]u8 = undefined;
+        const id = try std.fmt.bufPrint(&buffer, "scan={d}", .{index});
+        const record = try builder.record(.spectrum, id, index, LARGE_VALUES, &.{}, &.{}, &arrays);
         try writer.writeRecordWithArrays(record.node, &wires);
     }
     try writer.endList();
@@ -2166,10 +2238,7 @@ fn writeLargeIndexed(writer: *mzml.Writer) !void {
 
 fn checkLargeIndexed(bytes: []const u8) !void {
     try support.expectCompleteIndexed(bytes);
-    const end = try support.checksumStart(bytes);
-    var digest: [20]u8 = undefined;
-    std.crypto.hash.Sha1.hash(bytes[0..end], &digest, .{});
-    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), bytes[end..][0..40]);
+    try support.expectChecksum(bytes);
     var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = bytes }, .{});
     defer index.deinit();
     try std.testing.expectEqual(@as(usize, LARGE_RECORDS), index.entryCount());
@@ -2250,7 +2319,11 @@ fn openOnThread(file: std.Io.File, outcome: *anyerror!void) void {
 
 fn openAndRead(file: std.Io.File) !void {
     for (std.enums.values(mzml.IndexedReader.Policy)) |policy| {
-        var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .file = .{ .handle = file, .io = std.testing.io } }, .{ .policy = policy });
+        var index = try mzml.IndexedReader.build(
+            std.testing.allocator,
+            .{ .file = .{ .handle = file, .io = std.testing.io } },
+            .{ .policy = policy },
+        );
         defer index.deinit();
         var first = (try index.at(std.testing.allocator, .spectrum, 0)).?;
         defer first.deinit();
@@ -2274,14 +2347,13 @@ test "[edge] - [mzML index]: opens an indexed file on a thread with a 256 KiB st
 
 test "[failure] - [mzML index]: bounds embedded offset text by binary_text_bytes and reports the need" {
     // Padding inside the index keeps every offset valid; open_embedded does not check the checksum.
-    const source = try std.mem.replaceOwned(u8, std.testing.allocator, @embedFile("data/writer_indexed.mzML"), ">1242</offset>", ">" ++ " " ** 100 ++ "1242</offset>");
+    const source = try support.replaced(@embedFile("data/writer_indexed.mzML"), ">1242</offset>", ">" ++ " " ** 100 ++ "1242</offset>");
     defer std.testing.allocator.free(source);
-    var failure: ?mzml.Diagnostic = null;
-    try std.testing.expectError(error.LimitExceeded, mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = source }, .{
+    const report = try support.refusedBuild(error.LimitExceeded, .{ .bytes = source }, .{
         .policy = .open_embedded,
         .reader = .{ .limits = .{ .binary_text_bytes = 64 } },
-    }, &failure));
-    const limit = failure.?.detail.limit;
+    });
+    const limit = report.detail.limit;
     try std.testing.expectEqual(.binary_text_bytes, limit.name);
     try std.testing.expectEqual(@as(u64, 64), limit.maximum);
     try std.testing.expectEqual(@as(?u64, 104), limit.needed);
@@ -2293,17 +2365,17 @@ test "[failure] - [mzML indexed lookup]: an offset into text, to an end tag, or 
     const digits = std.mem.indexOf(u8, source, "idRef=\"scan=zlib\">").? + "idRef=\"scan=zlib\">".len;
     const record = try std.fmt.parseInt(usize, source[digits..][0..4], 10);
     const character = std.mem.indexOfPos(u8, source, record, "m/z array").?;
-    const Case = struct { offset: usize, rule: ?mzml.Diagnostic.XmlRule };
+    const Case = struct { offset: usize, detail: mzml.Diagnostic.Detail };
     for ([_]Case{
         // Into the text of the record before it.
-        .{ .offset = std.mem.lastIndexOf(u8, source[0..record], "</binary>").? - 4, .rule = .unexpected_text },
+        .{ .offset = std.mem.lastIndexOf(u8, source[0..record], "</binary>").? - 4, .detail = .{ .xml = .unexpected_text } },
         // Past the first character of the record's own tag.
-        .{ .offset = record + 1, .rule = .unexpected_text },
+        .{ .offset = record + 1, .detail = .{ .xml = .unexpected_text } },
         // To the end tag of the record before it, and to a child of the record.
-        .{ .offset = record - "</spectrum>".len, .rule = .mismatched_end_tag },
-        .{ .offset = std.mem.indexOfPos(u8, source, record, "<binaryDataArrayList").?, .rule = null },
+        .{ .offset = record - "</spectrum>".len, .detail = .{ .xml = .mismatched_end_tag } },
+        .{ .offset = std.mem.indexOfPos(u8, source, record, "<binaryDataArrayList").?, .detail = .none },
         // Into the middle of the two-byte character written below.
-        .{ .offset = character + 1, .rule = null },
+        .{ .offset = character + 1, .detail = .none },
     }) |case| {
         const bytes = try allocator.dupe(u8, source);
         defer allocator.free(bytes);
@@ -2311,7 +2383,7 @@ test "[failure] - [mzML indexed lookup]: an offset into text, to an end tag, or 
         _ = try std.fmt.bufPrint(bytes[digits..][0..4], "{d}", .{case.offset});
         var index = try mzml.IndexedReader.build(allocator, .{ .bytes = bytes }, .{ .policy = .open_embedded });
         defer index.deinit();
-        // The second round reads on ancestors a lookup before it left parsed.
+        // The second lookup reuses the ancestors the first one parsed.
         for (0..2) |_| {
             try std.testing.expectError(error.InvalidIndex, index.byId(allocator, "scan=zlib"));
             const report = index.diagnostic().?;
@@ -2319,7 +2391,7 @@ test "[failure] - [mzML indexed lookup]: an offset into text, to an end tag, or 
             try std.testing.expectEqual(.index, report.stage);
             try std.testing.expectEqual(@as(u64, case.offset), report.location.?.input_event);
             try std.testing.expectEqual(@as(usize, 1), report.record.?.ordinal);
-            if (case.rule) |rule| try std.testing.expectEqual(rule, report.detail.xml) else try std.testing.expectEqual(.none, std.meta.activeTag(report.detail));
+            try std.testing.expectEqualDeep(case.detail, report.detail);
             var other = (try index.byId(allocator, "scan=pic")).?;
             other.deinit();
         }
@@ -2363,7 +2435,7 @@ test "[regression] - [mzML indexed lookup]: the span limit bounds the last liste
 
 test "[failure] - [mzML index]: a failed lookup reports no element from the lookup before it" {
     // Same length, so every indexed offset stays valid; only scan=zlib's opening tag breaks.
-    const source = try std.mem.replaceOwned(u8, std.testing.allocator, @embedFile("data/writer_indexed.mzML"), "<spectrum id=\"scan=zlib\" index=\"1\"", "<spectrum id=\"scan=zlib\" index=!1\"");
+    const source = try support.replaced(@embedFile("data/writer_indexed.mzML"), "<spectrum id=\"scan=zlib\" index=\"1\"", "<spectrum id=\"scan=zlib\" index=!1\"");
     defer std.testing.allocator.free(source);
     var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .policy = .open_embedded });
     defer index.deinit();
@@ -2382,9 +2454,8 @@ test "[failure] - [mzML index]: chromatograms listed in the index but missing fr
     const end = std.mem.indexOf(u8, source, "</chromatogramList>").? + "</chromatogramList>".len;
     @memset(source[start..end], ' ');
     @memcpy(source[start..][0.."</run></mzML>".len], "</run></mzML>");
-    var failure: ?mzml.Diagnostic = null;
-    try std.testing.expectError(error.InvalidIndex, mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = source }, .{ .policy = .open_embedded }, &failure));
-    try std.testing.expectEqual(mzml.Diagnostic.Id.invalid_index, failure.?.id);
+    const report = try support.refusedBuild(error.InvalidIndex, .{ .bytes = source }, .{ .policy = .open_embedded });
+    try std.testing.expectEqual(mzml.Diagnostic.Id.invalid_index, report.id);
 }
 
 test "[failure] - [mzML index]: an embedded index that lists no spectrum of a file that has one is an index fault" {
@@ -2401,16 +2472,14 @@ test "[failure] - [mzML index]: an embedded index that lists no spectrum of a fi
     const end = std.mem.indexOfPos(u8, written, start, "</index>").? + "</index>".len;
     const bytes = try std.mem.concat(allocator, u8, &.{ written[0..start], written[end..] });
     defer allocator.free(bytes);
-    var report: ?mzml.Diagnostic = null;
-    try std.testing.expectError(error.InvalidIndex, mzml.IndexedReader.buildWithDiagnostic(allocator, .{ .bytes = bytes }, .{}, &report));
-    try std.testing.expectEqual(mzml.Diagnostic.Id.invalid_index, report.?.id);
+    const report = try support.refusedBuild(error.InvalidIndex, .{ .bytes = bytes }, .{});
+    try std.testing.expectEqual(mzml.Diagnostic.Id.invalid_index, report.id);
 }
 
 test "[failure] - [mzML index]: refuses a source that is not a regular file" {
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     const handle: std.Io.File = .{ .handle = directory.dir.handle, .flags = .{ .nonblocking = false } };
-    var report: ?mzml.Diagnostic = null;
-    try std.testing.expectError(error.UnsupportedSource, mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .file = .{ .handle = handle, .io = std.testing.io } }, .{}, &report));
-    try std.testing.expectEqual(mzml.Diagnostic.Id.unsupported_source, report.?.id);
+    const report = try support.refusedBuild(error.UnsupportedSource, .{ .file = .{ .handle = handle, .io = std.testing.io } }, .{});
+    try std.testing.expectEqual(mzml.Diagnostic.Id.unsupported_source, report.id);
 }

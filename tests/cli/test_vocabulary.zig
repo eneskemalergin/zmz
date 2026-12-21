@@ -2,12 +2,13 @@
 
 const std = @import("std");
 const options = @import("vocabulary_test_options");
+const support = @import("support.zig");
 const manifest = @embedFile("pinned_manifest");
 
 test "[cli] - [vocabulary]: rejects bad arguments and unreadable inputs without creating output" {
     var dir = std.testing.tmpDir(.{ .iterate = true });
     defer dir.cleanup();
-    const executable = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, options.executable, std.testing.allocator);
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     const cases = .{
         .{ &[_][]const u8{ executable, "generate", "missing", "history", "ms", "uo", "result.zig" }, "vocabulary: FileNotFound\n" },
@@ -19,14 +20,14 @@ test "[cli] - [vocabulary]: rejects bad arguments and unreadable inputs without 
         .{ &[_][]const u8{ executable, "scan", "missing.mzML" }, "vocabulary: FileNotFound\n" },
     };
     inline for (cases) |case| {
-        const result = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = case[0], .cwd = .{ .dir = dir.dir } });
+        const result = try support.run(dir.dir, case[0]);
         defer std.testing.allocator.free(result.stdout);
         defer std.testing.allocator.free(result.stderr);
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
         try std.testing.expectEqualStrings("", result.stdout);
         try std.testing.expectEqualStrings(case[1], result.stderr);
     }
-    const invalid = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ executable, "fetch" }, .cwd = .{ .dir = dir.dir } });
+    const invalid = try support.run(dir.dir, &.{ executable, "fetch" });
     defer std.testing.allocator.free(invalid.stdout);
     defer std.testing.allocator.free(invalid.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, invalid.term);
@@ -45,7 +46,7 @@ test "[cli] - [vocabulary]: rejects bad arguments and unreadable inputs without 
 test "[cli] - [vocabulary scan]: reports source metadata, with or without CV declarations, without modifying the file" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    const executable = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, options.executable, std.testing.allocator);
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     const cases = .{
         .{ @embedFile("empty_run"), "{\"format_version\":3,\"kind\":\"declaration\",\"resource\":\"input.mzML\",\"accession\":\"MS\",\"before\":{\"id\":\"MS\",\"full_name\":\"PSI-MS\",\"uri\":\"urn:test\",\"version\":null},\"after\":{\"resource\":\"psi-ms\",\"used_version\":\"{VERSION}\",\"version_relationship\":\"absent\",\"unrecognized_uri\":true,\"unrecognized_name\":false}}\n" ++
@@ -55,15 +56,13 @@ test "[cli] - [vocabulary scan]: reports source metadata, with or without CV dec
     };
     inline for (cases) |case| {
         try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzML", .data = case[0] });
-        const result = try std.process.run(std.testing.allocator, std.testing.io, .{
-            .argv = &.{ executable, "scan", "input.mzML" },
-            .cwd = .{ .dir = dir.dir },
-        });
+        const result = try support.run(dir.dir, &.{ executable, "scan", "input.mzML" });
         defer std.testing.allocator.free(result.stdout);
         defer std.testing.allocator.free(result.stderr);
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
         try std.testing.expectEqualStrings("", result.stderr);
-        const parsed = try std.json.parseFromSlice(struct { resources: []const struct { version: []const u8 } }, std.testing.allocator, manifest, .{ .ignore_unknown_fields = true });
+        const Manifest = struct { resources: []const struct { version: []const u8 } };
+        const parsed = try std.json.parseFromSlice(Manifest, std.testing.allocator, manifest, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const expected = try std.mem.replaceOwned(u8, std.testing.allocator, case[1], "{VERSION}", parsed.value.resources[0].version);
         defer std.testing.allocator.free(expected);
@@ -76,7 +75,7 @@ test "[cli] - [vocabulary scan]: reports source metadata, with or without CV dec
 test "[cli] - [vocabulary scan]: appends to an output file that earlier processes wrote" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    const executable = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, options.executable, std.testing.allocator);
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzML", .data = "<mzML xmlns='http://psi.hupo.org/ms/mzml' version='1.1.0'><run/></mzML>" });
     // As a shell's `{ scan; scan; } > report` shares one file between both processes.
@@ -98,13 +97,10 @@ test "[cli] - [vocabulary scan]: appends to an output file that earlier processe
 test "[cli] - [vocabulary scan]: reports where an unreadable file broke and exits with status 1" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    const executable = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, options.executable, std.testing.allocator);
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzML", .data = "<mzML xmlns='http://psi.hupo.org/ms/mzml'><run><broken" });
-    const result = try std.process.run(std.testing.allocator, std.testing.io, .{
-        .argv = &.{ executable, "scan", "input.mzML" },
-        .cwd = .{ .dir = dir.dir },
-    });
+    const result = try support.run(dir.dir, &.{ executable, "scan", "input.mzML" });
     defer std.testing.allocator.free(result.stdout);
     defer std.testing.allocator.free(result.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);

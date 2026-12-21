@@ -208,7 +208,7 @@ test "[property] - [zstd]: the bound covers input that mixes compressible and ra
     }
 }
 
-test "[unit] - [zstd]: round trips each preset, and the bound covers incompressible input" {
+test "[property] - [zstd]: round trips each preset, and the bound covers incompressible input" {
     const allocator = std.testing.allocator;
     var noise: [300 * 1024]u8 = undefined;
     var random = std.Random.DefaultPrng.init(0x5eed);

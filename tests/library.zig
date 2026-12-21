@@ -1,7 +1,9 @@
 //! The library suites, built as one test executable per group so the build runs the groups in
 //! parallel; `suite_group` names the group. Each suite keeps its own file and fixtures.
 
+const std = @import("std");
 const group = @import("suite_group").name;
+const zmz = @import("zmz");
 
 comptime {
     if (is("indexing")) {
@@ -36,9 +38,6 @@ comptime {
 fn is(comptime name: []const u8) bool {
     return comptime std.mem.eql(u8, group, name);
 }
-
-const std = @import("std");
-const zmz = @import("zmz");
 
 // Package-level tests, in one group only.
 const package = struct {

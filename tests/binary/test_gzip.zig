@@ -152,7 +152,8 @@ const Route = enum { records, pixels, events, blocks };
 fn digest(route: Route, input: *std.Io.Reader, gz: ?*gzip.Decompressor, report: *std.Io.Writer) !u64 {
     var hash: std.hash.Wyhash = .init(0);
     switch (route) {
-        // An imzML reader reads the same document, its arrays kept in it, beside an empty binary file.
+        // An imzML reader reads the same document, its arrays kept in it, beside an empty binary
+        // file.
         inline .records, .pixels => |kind| {
             var reader = if (kind == .records)
                 try mzml.StreamReader.init(allocator, input, .{ .gzip = gz })

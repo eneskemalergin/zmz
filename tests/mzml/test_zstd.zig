@@ -23,6 +23,19 @@ fn expectOneTwoThree(values: []const f64) !void {
     for (values, [_]f64{ 1, 2, 3 }) |value, expected| try std.testing.expectApproxEqAbs(expected, value, 0.001);
 }
 
+// Hands out text in pieces of `step` bytes, as events or a caller's reader might.
+const Pieces = struct {
+    text: []const u8,
+    step: usize,
+
+    pub fn next(self: *Pieces) error{}!?[]const u8 {
+        if (self.text.len == 0) return null;
+        const piece = self.text[0..@min(self.step, self.text.len)];
+        self.text = self.text[piece.len..];
+        return piece;
+    }
+};
+
 test "[integration] - [mzML zstd arrays]: writes every zstd pipeline and reads it back through each read path" {
     const allocator = std.testing.allocator;
     var bytes: std.Io.Writer.Allocating = .init(allocator);
@@ -30,7 +43,6 @@ test "[integration] - [mzML zstd arrays]: writes every zstd pipeline and reads i
     try support.constructFixture(allocator, &bytes.writer, true, &ZSTD_PIPELINES);
     const document = bytes.written();
     try support.expectEncodedLengths(document);
-    // Forward decoded reads.
     var input = std.Io.Reader.fixed(document);
     var reader = try mzml.StreamReader.init(allocator, &input, .{});
     defer reader.deinit();
@@ -46,7 +58,6 @@ test "[integration] - [mzML zstd arrays]: writes every zstd pipeline and reads i
         }
     }
     try std.testing.expectEqual(2 * ZSTD_PIPELINES.len, records);
-    // Indexed lookups, decoded and retained.
     var index = try mzml.IndexedReader.build(allocator, .{ .bytes = document }, .{});
     defer index.deinit();
     for (0..index.entryCount()) |position| {
@@ -62,23 +73,12 @@ test "[integration] - [mzML zstd arrays]: writes every zstd pipeline and reads i
             var values: [3]f64 = undefined;
             var wire: [256]u8 = undefined;
             var transformed: [256]u8 = undefined;
-            try expectOneTwoThree(try mzml.model.decodeArray(f64, &values, node, 3, index.header().groups, .{ .wire = &wire, .transformed = &transformed }));
+            try expectOneTwoThree(
+                try mzml.model.decodeArray(f64, &values, node, 3, index.header().groups, .{ .wire = &wire, .transformed = &transformed }),
+            );
         }
     }
 }
-
-// Hands out text in pieces of `step` bytes, as events or a caller's reader might.
-const Pieces = struct {
-    text: []const u8,
-    step: usize,
-
-    pub fn next(self: *Pieces) error{}!?[]const u8 {
-        if (self.text.len == 0) return null;
-        const piece = self.text[0..@min(self.step, self.text.len)];
-        self.text = self.text[piece.len..];
-        return piece;
-    }
-};
 
 test "[property] - [mzML zstd arrays]: libzstd payloads decode alike from text in pieces of any size" {
     var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
@@ -154,7 +154,10 @@ test "[failure] - [mzML zstd arrays]: array_bytes bounds a compressed payload as
     try padded.appendSlice(std.testing.allocator, try mzml.base64.decode(&wire, vectors.F64_ZSTD));
     var text: [4096]u8 = undefined;
     var pieces: Pieces = .{ .text = try mzml.base64.encode(&text, padded.items), .step = 100 };
-    try std.testing.expectError(error.LimitExceeded, output.decodeArrayText(.{ .primitive = .float64, .pipeline = .zstd }, vectors.F64_VALUES.len, &pieces));
+    try std.testing.expectError(
+        error.LimitExceeded,
+        output.decodeArrayText(.{ .primitive = .float64, .pipeline = .zstd }, vectors.F64_VALUES.len, &pieces),
+    );
     const limit = output.diagnostic().?.detail.limit;
     try std.testing.expectEqual(mzml.Diagnostic.Limit.array_bytes, limit.name);
 }
@@ -194,7 +197,7 @@ fn decodeMutated(output: *mzml.DecodedArrays, wire: []const u8, pipeline: mzml.a
     } else |err| try std.testing.expectError(err, actual);
 }
 
-test "[fuzz] - [zstd arrays]: mutated and cut payloads decode alike whole and in pieces, or fail alike" {
+test "[fuzz] - [mzML zstd arrays]: mutated and cut payloads decode alike whole and in pieces, or fail alike" {
     const allocator = std.testing.allocator;
     var output = mzml.DecodedArrays.init(allocator, .{});
     defer output.deinit();
@@ -228,7 +231,10 @@ test "[failure] - [mzML zstd arrays]: a text piece far past array_bytes fails wi
         defer std.testing.allocator.free(text);
         @memset(text, 'A');
         var pieces: Pieces = .{ .text = text, .step = text.len };
-        try std.testing.expectError(error.LimitExceeded, output.decodeArrayText(.{ .primitive = .float64, .pipeline = .zstd }, 512, &pieces));
+        try std.testing.expectError(
+            error.LimitExceeded,
+            output.decodeArrayText(.{ .primitive = .float64, .pipeline = .zstd }, 512, &pieces),
+        );
         try std.testing.expectEqual(mzml.Diagnostic.Limit.array_bytes, output.diagnostic().?.detail.limit.name);
     }
     try std.testing.expect(tracker.peak < 64 * 1024);
@@ -296,7 +302,8 @@ test "[property] - [mzML zstd arrays]: arrays that keep getting longer do not ea
             const decoded = try output.decodeArrayText(.{ .primitive = .float64, .pipeline = pipeline }, length, &pieces);
             for (values[0..length], decoded.float64) |value, back| try std.testing.expectApproxEqAbs(value, back, 0.2);
         }
-        // One an array for its values, which are sized exactly, and a few for all the others.
+        // Each array's values are sized exactly, so each takes one; the other buffers take a few in
+        // all.
         try std.testing.expect(tracker.allocations <= count + 20);
     }
 }

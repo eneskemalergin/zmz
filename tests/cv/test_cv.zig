@@ -196,6 +196,9 @@ test "[failure] - [CV vocabulary]: refuses an is_a cycle and a version that diff
 
 test "[unit] - [CV vocabulary]: bundled resources carry subsets and release history" {
     const ms = &cv.Resolver.BUNDLED[0];
+    try std.testing.expect(ms.lookup("MS:1000514").?.term.inSubset("core"));
+    try std.testing.expect(ms.lookup("MS:4000001").?.term.inSubset("mzQC"));
+    try std.testing.expect(!ms.lookup("MS:4000001").?.term.inSubset("core"));
     try std.testing.expect(ms.releases().count() > 200);
     try std.testing.expectEqualStrings("3.80.0_rc1", ms.releases().get(0));
     try std.testing.expectEqualStrings(ms.identity.source_version, ms.releases().get(ms.releases().count() - 1));
@@ -388,10 +391,16 @@ test "[failure] - [CV resolver]: reports namespace conflicts and refuses ambiguo
     try std.testing.expect(bound.term.issues.resource_mismatch);
     try std.testing.expect(bound.term.issues.namespace_mismatch);
     try std.testing.expect(bound.term.match != null);
-    resolver.bindings = &.{ resolver.bindings[0], resolver.bindings[0] };
+}
+
+test "[failure] - [CV resolver]: refuses repeated bindings and versions that contradict the record" {
+    const declarations = [_]cv.Declaration{.{ .id = "local", .full_name = "PSI-MS", .version = "4.1.248" }};
+    var resolver = cv.Resolver.init(&declarations);
+    const parameter: cv.Param = .{ .cv_ref = "local", .accession = .{ .raw = "UO:0000010" } };
+    const binding: cv.Resolver.Binding = .{ .declaration_id = "local", .resource_key = "psi-ms" };
+    resolver.bindings = &.{ binding, binding };
     try std.testing.expectError(error.InvalidBinding, resolver.resolve(parameter));
     resolver.bindings = &.{};
-    resolver.declarations = &.{.{ .id = "local", .full_name = "PSI-MS", .version = "4.1.248" }};
     try std.testing.expectEqual(.historical, (try resolver.resolve(parameter)).term.version);
     const repeated: cv.Resolver.KnownVersion = .{ .resource_key = "psi-ms", .version = "4.1.248", .relationship = .historical };
     resolver.known_versions = &.{ repeated, repeated };
@@ -515,7 +524,10 @@ test "[failure] - [CV OBO]: refuses more than 255 relation kinds, as more than 2
         if (kinds == 255) {
             const parsed = try cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY);
             parsed.deinit();
-        } else try std.testing.expectError(error.InvalidObo, cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY));
+        } else try std.testing.expectError(
+            error.InvalidObo,
+            cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY),
+        );
     }
 }
 

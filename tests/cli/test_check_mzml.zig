@@ -2,7 +2,8 @@
 
 const std = @import("std");
 const options = @import("check_test_options");
-const gzip = @import("zmz").zlib.gzip;
+const support = @import("support.zig");
+const run = support.run;
 
 // A document up to its run's opening tag.
 const HEAD =
@@ -30,15 +31,11 @@ const MALFORMED_FIELDS =
     "</selectedIon></selectedIonList><activation/></precursor></precursorList>" ++
     "</spectrum></spectrumList></run></mzML>";
 
-fn run(dir: std.Io.Dir, argv: []const []const u8) !std.process.RunResult {
-    return std.process.run(std.testing.allocator, std.testing.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
-}
-
 test "[cli] - [check-mzml]: counts malformed precursor fields and checks the rest of the file" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzML", .data = MALFORMED_FIELDS });
-    const executable = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, options.executable, std.testing.allocator);
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     const result = try run(dir.dir, &.{ executable, "input.mzML" });
     defer std.testing.allocator.free(result.stdout);
@@ -54,7 +51,7 @@ test "[cli] - [check-mzml]: stops at a file it cannot read, names it, and reject
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzML", .data = MALFORMED_FIELDS });
-    const executable = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, options.executable, std.testing.allocator);
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     const result = try run(dir.dir, &.{ executable, "missing.mzML", "input.mzML" });
     defer std.testing.allocator.free(result.stdout);
@@ -108,7 +105,7 @@ fn writeFixture(dir: std.Io.Dir, source: []const u8, name: []const u8, edit: ?[2
 }
 
 fn runChecker(dir: std.Io.Dir, name: []const u8) !std.process.RunResult {
-    const executable = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, options.executable, std.testing.allocator);
+    const executable = try support.toolPath(options.executable);
     defer std.testing.allocator.free(executable);
     return run(dir, &.{ executable, name });
 }
@@ -167,22 +164,13 @@ test "[cli] - [check-mzml]: stops at an embedded index that disagrees with the r
     try std.testing.expectEqualStrings("", cut.stdout);
     try std.testing.expect(std.mem.endsWith(u8, cut.stderr, "xml_rule=unexpected_end\ncut.mzML: InvalidXml\n"));
 }
-fn gzipped(bytes: []const u8) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    var gz = try gzip.Compressor.init(std.testing.allocator, .fast);
-    defer gz.deinit();
-    try (try gz.startWriter(&out.writer)).writeAll(bytes);
-    try gz.finishWriter();
-    return out.toOwnedSlice();
-}
 
 test "[cli] - [check-mzml]: reads a gzip file forward to its last checksum, without an index" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     const plain = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "tests/mzml/data/writer_indexed.mzML", std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(plain);
-    const file = try gzipped(plain);
+    const file = try support.gzipped(plain);
     defer std.testing.allocator.free(file);
     const damaged = try std.testing.allocator.dupe(u8, file);
     defer std.testing.allocator.free(damaged);
@@ -211,7 +199,9 @@ test "[cli] - [check-mzml]: reads a gzip file forward to its last checksum, with
         try std.testing.expectEqual(std.process.Child.Term{ .exited = @intFromBool(case[2].len != 0) }, result.term);
         try std.testing.expectEqualStrings(case[1], result.stdout);
         try std.testing.expectStringStartsWith(result.stderr, case[2]);
-        const hidden = std.mem.indexOf(u8, result.stderr, "\nthe gzip file is damaged: ChecksumMismatch\n") != null;
-        try std.testing.expectEqual(case[0].ptr == stored.written().ptr, hidden);
+        // When the document breaks before the checksum is reached, the damage is told after it, on
+        // a line of its own.
+        const told = std.mem.indexOf(u8, result.stderr, "\nthe gzip file is damaged: ChecksumMismatch\n") != null;
+        try std.testing.expectEqual(case[0].ptr == stored.written().ptr, told);
     }
 }

@@ -122,8 +122,16 @@ test "[failure] - [MGF reading]: reports nested, stray, and unterminated markers
 }
 
 test "[failure] - [MGF reading]: names the line, block, and header limits" {
-    // Each report names the line that passed the limit: its number, its offset, and the size reached.
-    const cases = [_]struct { source: []const u8, limits: mgf.Reader.Limits, name: mgf.Diagnostic.Limit, line: u64, offset: u64, needed: u64 }{
+    // Each report names the line that passed the limit: its number, its offset, and the size
+    // reached.
+    const cases = [_]struct {
+        source: []const u8,
+        limits: mgf.Reader.Limits,
+        name: mgf.Diagnostic.Limit,
+        line: u64,
+        offset: u64,
+        needed: u64,
+    }{
         .{ .source = "BEGIN IONS\nTITLE=0123456789\nEND IONS\n", .limits = .{ .line_bytes = 12 }, .name = .line_bytes, .line = 2, .offset = 11, .needed = 17 },
         .{ .source = "BEGIN IONS\nTITLE=a\nEND IONS\n", .limits = .{ .block_bytes = 20 }, .name = .block_bytes, .line = 3, .offset = 19, .needed = 28 },
         .{ .source = "BEGIN IONS\nTITLE=a\n1 2\nEND IONS\n", .limits = .{ .lines = 3 }, .name = .lines, .line = 4, .offset = 23, .needed = 4 },
@@ -143,7 +151,10 @@ test "[failure] - [MGF reading]: names the line, block, and header limits" {
     var input = std.Io.Reader.fixed("");
     try std.testing.expectError(error.InvalidOptions, mgf.Reader.init(std.testing.allocator, &input, .{ .limits = .{ .lines = 0 } }));
     // A line is at most 1 GiB.
-    try std.testing.expectError(error.InvalidOptions, mgf.Reader.init(std.testing.allocator, &input, .{ .limits = .{ .line_bytes = (1 << 30) + 1 } }));
+    try std.testing.expectError(
+        error.InvalidOptions,
+        mgf.Reader.init(std.testing.allocator, &input, .{ .limits = .{ .line_bytes = (1 << 30) + 1 } }),
+    );
     var largest = try mgf.Reader.init(std.testing.allocator, &input, .{ .limits = .{ .line_bytes = 1 << 30 } });
     largest.deinit();
 }
@@ -222,7 +233,7 @@ test "[unit] - [MGF values]: reads every charge spelling the peers write" {
         defer reader.deinit();
         var buffer: [4]i32 = undefined;
         const got = try block.charges(&buffer);
-        if (case.expected) |expected| try std.testing.expectEqualSlices(i32, expected, got.?) else try std.testing.expectEqual(@as(?[]i32, null), got);
+        try std.testing.expectEqualDeep(case.expected, @as(?[]const i32, got));
     }
 }
 
@@ -347,7 +358,18 @@ test "[integration] - [MGF writing]: writes params before peaks, charges with si
 test "[failure] - [MGF writing]: refuses order, value, and state errors without writing, and stays usable" {
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    const Step = enum { param_after_peaks, end_outside, begin_inside, header_after_block, value_space, key_equals, key_newline, nan_peak, charge_without_intensity, finish_inside };
+    const Step = enum {
+        param_after_peaks,
+        end_outside,
+        begin_inside,
+        header_after_block,
+        value_space,
+        key_equals,
+        key_newline,
+        nan_peak,
+        charge_without_intensity,
+        finish_inside,
+    };
     inline for (std.meta.tags(Step)) |step| {
         output.clearRetainingCapacity();
         var writer = mgf.Writer.init(&output.writer);
@@ -355,20 +377,25 @@ test "[failure] - [MGF writing]: refuses order, value, and state errors without 
             .param_after_peaks, .end_outside, .begin_inside, .header_after_block, .finish_inside => error.InvalidState,
             else => error.InvalidValue,
         };
+        // The bytes written before the refused call.
+        var before: usize = 0;
         const result: anyerror!void = switch (step) {
             .param_after_peaks => blk: {
                 try writer.begin();
                 try writer.peaks(&.{1}, &.{1}, null);
+                before = output.written().len;
                 break :blk writer.param("TITLE", "late");
             },
             .end_outside => writer.end(),
             .begin_inside => blk: {
                 try writer.begin();
+                before = output.written().len;
                 break :blk writer.begin();
             },
             .header_after_block => blk: {
                 try writer.begin();
                 try writer.end();
+                before = output.written().len;
                 break :blk writer.param("COM", "late");
             },
             .value_space => writer.param("COM", " padded"),
@@ -376,22 +403,24 @@ test "[failure] - [MGF writing]: refuses order, value, and state errors without 
             .key_newline => writer.param("A", "x\ny"),
             .nan_peak => blk: {
                 try writer.begin();
+                before = output.written().len;
                 break :blk writer.peaks(&.{std.math.nan(f64)}, &.{1}, null);
             },
             .charge_without_intensity => blk: {
                 try writer.begin();
+                before = output.written().len;
                 break :blk writer.precursor(.{ .mz = 1, .charge = 2 });
             },
             .finish_inside => blk: {
                 try writer.begin();
+                before = output.written().len;
                 break :blk writer.finish();
             },
         };
         try std.testing.expectError(expected, result);
         try std.testing.expectEqual(expected, writer.diagnostic().?.code);
         // Nothing of the refused call was written, and the writer goes on.
-        const written = output.written().len;
-        try std.testing.expect(written == 0 or output.written()[written - 1] == '\n');
+        try std.testing.expectEqual(before, output.written().len);
         writer.end() catch {};
         try writer.begin();
         try writer.end();
@@ -415,7 +444,10 @@ test "[failure] - [MGF writing]: a sink failure stops the writer and refuses cha
     try std.testing.expectError(error.InvalidValue, usable.charges(&.{std.math.minInt(i32)}));
     try std.testing.expectError(error.InvalidValue, usable.precursor(.{ .mz = 1, .intensity = 1, .charge = std.math.minInt(i32) }));
     try std.testing.expectError(error.InvalidValue, usable.scans(&.{.{ .start = 9, .end = 7 }}));
-    try std.testing.expectError(error.InvalidValue, usable.retentionTimes(&.{ .{ .start = 1, .end = 2 }, .{ .start = std.math.nan(f64), .end = 3 } }));
+    try std.testing.expectError(
+        error.InvalidValue,
+        usable.retentionTimes(&.{ .{ .start = 1, .end = 2 }, .{ .start = std.math.nan(f64), .end = 3 } }),
+    );
     try usable.end();
     try std.testing.expectEqualStrings("BEGIN IONS\nEND IONS\n", output.written());
 }
@@ -472,8 +504,9 @@ test "[property] - [MGF index]: a title finds its own block, wherever others are
             defer source.deinit();
             for (0..count) |position| {
                 try source.writer.writeAll("BEGIN IONS\n");
+                const number = if (std.mem.indexOfScalar(usize, repeated, position) != null) 5 else position;
                 if (std.mem.indexOfScalar(usize, missing, position) == null)
-                    try source.writer.print("TITLE=block {d}\n", .{if (std.mem.indexOfScalar(usize, repeated, position) != null) 5 else position});
+                    try source.writer.print("TITLE=block {d}\n", .{number});
                 try source.writer.print("PEPMASS={d}\nEND IONS\n", .{position + 1});
             }
             var index = try mgf.IndexedReader.build(allocator, .{ .bytes = source.written() }, .{});
@@ -530,7 +563,8 @@ test "[property] - [MGF index]: keeps a block with a title of its own in few byt
 
 test "[property] - [MGF index]: a guess at the blocks to come costs little when it is wrong" {
     // Blocks alike; short ones first, so the guesses are too high; and one that is most of the
-    // source first, so they are too low.
+    // source first, so they are too low: that takes more allocations, and its peak has no bound
+    // here.
     const Shape = struct { short: usize, long: usize, lines: usize, long_first: bool = false, peak: usize, allocations: usize };
     for ([_]Shape{
         .{ .short = 6000, .long = 0, .lines = 0, .peak = 6000 * 60, .allocations = 60 },
@@ -542,16 +576,20 @@ test "[property] - [MGF index]: a guess at the blocks to come costs little when 
         const count = shape.short + shape.long;
         for (0..count) |position| {
             try source.writer.print("BEGIN IONS\nTITLE=run.{d}.{d}.2\n", .{ position + 1, position + 1 });
-            if (if (shape.long_first) position < shape.long else position >= shape.short) try source.writer.splatBytesAll("100.5 1\n", shape.lines);
+            const long = if (shape.long_first) position < shape.long else position >= shape.short;
+            if (long) try source.writer.splatBytesAll("100.5 1\n", shape.lines);
             try source.writer.writeAll("END IONS\n");
         }
         var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
         var index = try mgf.IndexedReader.build(tracker.allocator(), .{ .bytes = source.written() }, .{});
         defer index.deinit();
-        try std.testing.expect(tracker.held <= count * 36 + 1000 and tracker.peak <= shape.peak and tracker.allocations <= shape.allocations);
+        try std.testing.expect(tracker.held <= count * 36 + 1000);
+        try std.testing.expect(tracker.peak <= shape.peak);
+        try std.testing.expect(tracker.allocations <= shape.allocations);
         for (0..count) |position| {
-            var title: [32]u8 = undefined;
-            var block = (try index.byTitle(std.testing.allocator, try std.fmt.bufPrint(&title, "run.{d}.{d}.2", .{ position + 1, position + 1 }))).?;
+            var buffer: [32]u8 = undefined;
+            const title = try std.fmt.bufPrint(&buffer, "run.{d}.{d}.2", .{ position + 1, position + 1 });
+            var block = (try index.byTitle(std.testing.allocator, title)).?;
             defer block.deinit();
             try std.testing.expectEqual(@as(u64, index.entries.items[position].offset), block.block.offset);
         }
@@ -564,7 +602,10 @@ test "[failure] - [MGF index]: reserves no more than its limits leave" {
     for (0..3000) |position| try source.writer.print("BEGIN IONS\nTITLE=run.{d}.{d}.2\nEND IONS\n", .{ position + 1, position + 1 });
     for ([_]mgf.IndexedReader.Options{ .{ .index_bytes = 7400 }, .{ .records = 170 } }) |options| {
         var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
-        try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.build(tracker.allocator(), .{ .bytes = source.written() }, options));
+        try std.testing.expectError(
+            error.LimitExceeded,
+            mgf.IndexedReader.build(tracker.allocator(), .{ .bytes = source.written() }, options),
+        );
         // The lists and the table in use, and those they are moved to: about 53 bytes a block.
         try std.testing.expect(tracker.peak <= 12_000);
     }
@@ -576,14 +617,21 @@ test "[failure] - [MGF index]: refuses a source longer than its offsets can say"
     try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.build(std.testing.allocator, .{ .bytes = longest }, .{}));
 }
 
-test "[failure] - [MGF index]: bounds records and index bytes and reports a changed file" {
+// Builds an index that must fail with `expected`, and returns its report.
+fn refusedBuild(expected: anyerror, source: mgf.IndexedReader.Source, options: mgf.IndexedReader.Options) !mgf.Diagnostic {
     var report: ?mgf.Diagnostic = null;
-    try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = MATRIX }, .{ .records = 1 }, &report));
-    try std.testing.expectEqual(mgf.Diagnostic.Limit.records, report.?.detail.limit.name);
-    try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = MATRIX }, .{ .index_bytes = 30 }, &report));
-    try std.testing.expectEqual(mgf.Diagnostic.Limit.index_bytes, report.?.detail.limit.name);
-    try std.testing.expectError(error.InvalidStructure, mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = "END IONS\n" }, .{}, &report));
-    try std.testing.expectEqual(@as(u64, 1), report.?.line.?);
+    const result = mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, source, options, &report);
+    try std.testing.expectError(expected, result);
+    return report.?;
+}
+
+test "[failure] - [MGF index]: bounds records and index bytes and reports a changed file" {
+    var report = try refusedBuild(error.LimitExceeded, .{ .bytes = MATRIX }, .{ .records = 1 });
+    try std.testing.expectEqual(mgf.Diagnostic.Limit.records, report.detail.limit.name);
+    report = try refusedBuild(error.LimitExceeded, .{ .bytes = MATRIX }, .{ .index_bytes = 30 });
+    try std.testing.expectEqual(mgf.Diagnostic.Limit.index_bytes, report.detail.limit.name);
+    report = try refusedBuild(error.InvalidStructure, .{ .bytes = "END IONS\n" }, .{});
+    try std.testing.expectEqual(@as(u64, 1), report.line.?);
 
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
@@ -602,9 +650,8 @@ test "[failure] - [MGF index]: refuses titles chosen to share hash slots, once e
         defer source.deinit();
         for (support.crowdedIds()) |id| for (0..copies) |_|
             try source.writer.print("BEGIN IONS\nTITLE=scan={d}\nEND IONS\n", .{id});
-        var report: ?mgf.Diagnostic = null;
-        try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = source.written() }, .{}, &report));
-        try std.testing.expectEqual(mgf.Diagnostic.Limit.id_search, report.?.detail.limit.name);
+        const report = try refusedBuild(error.LimitExceeded, .{ .bytes = source.written() }, .{});
+        try std.testing.expectEqual(mgf.Diagnostic.Limit.id_search, report.detail.limit.name);
     }
 }
 
@@ -622,9 +669,8 @@ test "[failure] - [MGF index]: charges each title its stored bytes, its table sh
     }
     // 16 bytes an entry, and for each title its bytes, 16 for the table, and 4 for its block.
     const at_least = count * (16 + length + 16 + 4);
-    var report: ?mgf.Diagnostic = null;
-    try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = source.written() }, .{ .index_bytes = at_least - 1 }, &report));
-    try std.testing.expectEqual(mgf.Diagnostic.Limit.index_bytes, report.?.detail.limit.name);
+    const report = try refusedBuild(error.LimitExceeded, .{ .bytes = source.written() }, .{ .index_bytes = at_least - 1 });
+    try std.testing.expectEqual(mgf.Diagnostic.Limit.index_bytes, report.detail.limit.name);
     var index = try mgf.IndexedReader.build(std.testing.allocator, .{ .bytes = source.written() }, .{ .index_bytes = at_least * 2 });
     index.deinit();
 }
@@ -649,7 +695,9 @@ test "[failure] - [MGF index]: lookups free what they took when an allocation fa
             }
             var titled = (try index.byTitle(allocator, "Spectrum 2")).?;
             titled.deinit();
-            if (index.byTitle(allocator, "Spectrum 1")) |_| return error.TestUnexpectedResult else |err| if (err != error.AmbiguousId) return err;
+            if (index.byTitle(allocator, "Spectrum 1")) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| if (err != error.AmbiguousId) return err;
         }
     }.run, .{source});
 }
@@ -660,9 +708,8 @@ test "[failure] - [MGF index]: holds exactly as many blocks as records allows, a
     probe.deinit();
     var exact = try mgf.IndexedReader.build(std.testing.allocator, .{ .bytes = MATRIX }, .{ .records = count });
     exact.deinit();
-    var report: ?mgf.Diagnostic = null;
-    try std.testing.expectError(error.LimitExceeded, mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .bytes = MATRIX }, .{ .records = count - 1 }, &report));
-    try std.testing.expectEqual(mgf.Diagnostic.Id.limit_exceeded, report.?.id);
+    const report = try refusedBuild(error.LimitExceeded, .{ .bytes = MATRIX }, .{ .records = count - 1 });
+    try std.testing.expectEqual(mgf.Diagnostic.Id.limit_exceeded, report.id);
 
     const repeated = MATRIX ++ "BEGIN IONS\nTITLE=Spectrum 1\nEND IONS\n";
     var index = try mgf.IndexedReader.build(std.testing.allocator, .{ .bytes = repeated }, .{});
@@ -687,40 +734,17 @@ test "[failure] - [MGF index]: holds exactly as many blocks as records allows, a
 }
 
 test "[failure] - [MGF index]: checks the source once before reading and once before returning" {
-    const Source = struct {
-        calls: usize = 0,
-        reads: usize = 0,
-        fail_at: ?usize = null,
-
-        fn stat(data: ?*anyopaque, file: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
-            const self: *@This() = @ptrCast(@alignCast(data.?));
-            self.calls += 1;
-            var result = try file.stat(std.testing.io);
-            if (self.fail_at == self.calls) result.size += 1;
-            return result;
-        }
-
-        fn read(data: ?*anyopaque, file: std.Io.File, slices: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
-            const self: *@This() = @ptrCast(@alignCast(data.?));
-            self.reads += 1;
-            return std.testing.io.vtable.fileReadPositional(std.testing.io.userdata, file, slices, offset);
-        }
-    };
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     const file = try directory.dir.createFile(std.testing.io, "rewritten.mgf", .{ .read = true });
     defer file.close(std.testing.io);
     try file.writeStreamingAll(std.testing.io, MATRIX);
-    var source: Source = .{};
-    var vtable = std.Io.failing.vtable.*;
-    vtable.fileStat = Source.stat;
-    vtable.fileReadPositional = Source.read;
-    const io: std.Io = .{ .userdata = &source, .vtable = &vtable };
-    var index = try mgf.IndexedReader.build(std.testing.allocator, .{ .file = .{ .handle = file, .io = io } }, .{});
+    var source: support.CountingIo = .{};
+    var index = try mgf.IndexedReader.build(std.testing.allocator, .{ .file = .{ .handle = file, .io = source.io() } }, .{});
     defer index.deinit();
 
     for ([_]bool{ false, true }) |by_title| {
-        source = .{};
+        source.restart(null);
         var block = (if (by_title) try index.byTitle(std.testing.allocator, "Spectrum 2") else try index.at(std.testing.allocator, 1)).?;
         block.deinit();
         try std.testing.expectEqual(@as(usize, 2), source.calls);
@@ -729,7 +753,7 @@ test "[failure] - [MGF index]: checks the source once before reading and once be
         // A file that changes while its bytes are read gives bytes of both versions; the second
         // check refuses them, and the first one saves the read.
         for (1..3) |fail_at| {
-            source = .{ .fail_at = fail_at };
+            source.restart(fail_at);
             const result = if (by_title) index.byTitle(std.testing.allocator, "Spectrum 2") else index.at(std.testing.allocator, 1);
             try std.testing.expectError(error.StaleSource, result);
             try std.testing.expectEqual(mgf.Diagnostic.Id.source_changed, index.diagnostic().?.id);
@@ -740,42 +764,22 @@ test "[failure] - [MGF index]: checks the source once before reading and once be
 }
 
 test "[failure] - [MGF reading]: an input reader cannot call back into the reader it feeds" {
-    const Reentrant = struct {
-        interface: std.Io.Reader,
-        rest: []const u8,
-        target: ?*mgf.Reader = null,
-        inside: bool = false,
-        refused: usize = 0,
-        accepted: usize = 0,
+    const Hook = struct {
+        target: *mgf.Reader,
+        calls: support.Refusals = .{},
 
-        fn tally(self: *@This(), result: anytype) void {
-            if (result) |_| {
-                self.accepted += 1;
-            } else |err| if (err == error.InvalidState) {
-                self.refused += 1;
-            } else self.accepted += 1;
-        }
-
-        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
-            const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
-            if (self.target) |target| if (!self.inside) {
-                self.inside = true;
-                defer self.inside = false;
-                self.tally(target.next());
-                self.tally(target.header());
-            };
-            if (self.rest.len == 0) return error.EndOfStream;
-            const length = limit.minInt(@min(self.rest.len, 7));
-            try w.writeAll(self.rest[0..length]);
-            self.rest = self.rest[length..];
-            return length;
+        fn call(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls.tally(self.target.next());
+            self.calls.tally(self.target.header());
         }
     };
     var buffer: [64]u8 = undefined;
-    var input: Reentrant = .{ .interface = .{ .vtable = &.{ .stream = Reentrant.stream }, .buffer = &buffer, .seek = 0, .end = 0 }, .rest = MATRIX };
+    var input: support.CallingReader = .init(&buffer, MATRIX, Hook.call);
     var reader = try mgf.Reader.init(std.testing.allocator, &input.interface, .{});
     defer reader.deinit();
-    input.target = &reader;
+    var hook: Hook = .{ .target = &reader };
+    input.context = &hook;
     var expected_input = std.Io.Reader.fixed(MATRIX);
     var expected = try mgf.Reader.init(std.testing.allocator, &expected_input, .{});
     defer expected.deinit();
@@ -784,58 +788,32 @@ test "[failure] - [MGF reading]: an input reader cannot call back into the reade
     try std.testing.expectEqual(null, try reader.next());
     try expectSameBlock(expected.trailer(), reader.trailer());
     // Each call from the input is refused, and leaves the report alone.
-    try std.testing.expectEqual(@as(usize, 0), input.accepted);
-    try std.testing.expect(input.refused != 0);
+    try hook.calls.expectAll();
     try std.testing.expectEqual(null, reader.diagnostic());
 }
 
 test "[failure] - [MGF writing]: a sink cannot call back into the writer that drains into it" {
-    const Reentrant = struct {
-        interface: std.Io.Writer,
-        out: *std.Io.Writer,
-        target: ?*mgf.Writer = null,
-        inside: bool = false,
-        refused: usize = 0,
-        accepted: usize = 0,
+    const Hook = struct {
+        target: *mgf.Writer,
+        calls: support.Refusals = .{},
 
-        fn tally(self: *@This(), result: anytype) void {
-            if (result) |_| {
-                self.accepted += 1;
-            } else |err| if (err == error.InvalidState) {
-                self.refused += 1;
-            } else self.accepted += 1;
-        }
-
-        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-            const self: *@This() = @alignCast(@fieldParentPtr("interface", w));
-            if (self.target) |target| if (!self.inside) {
-                self.inside = true;
-                defer self.inside = false;
-                self.tally(target.param("X", "y"));
-                self.tally(target.peaks(&.{1}, &.{2}, null));
-                self.tally(target.end());
-                self.tally(target.begin());
-                self.tally(target.finish());
-            };
-            try self.out.writeAll(w.buffered());
-            w.end = 0;
-            var written: usize = 0;
-            for (data[0 .. data.len - 1]) |bytes| {
-                try self.out.writeAll(bytes);
-                written += bytes.len;
-            }
-            for (0..splat) |_| try self.out.writeAll(data[data.len - 1]);
-            return written + data[data.len - 1].len * splat;
+        fn call(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls.tally(self.target.param("X", "y"));
+            self.calls.tally(self.target.peaks(&.{1}, &.{2}, null));
+            self.calls.tally(self.target.end());
+            self.calls.tally(self.target.begin());
+            self.calls.tally(self.target.finish());
         }
     };
     var outputs: [2]std.Io.Writer.Allocating = .{ .init(std.testing.allocator), .init(std.testing.allocator) };
     defer for (&outputs) |*output| output.deinit();
-    var refused: usize = 0;
-    for (&outputs, [_]bool{ false, true }) |*output, reenter| {
+    for (&outputs, [_]bool{ false, true }) |*output, calls_back| {
         var buffer: [8]u8 = undefined;
-        var sink: Reentrant = .{ .interface = .{ .vtable = &.{ .drain = Reentrant.drain }, .buffer = &buffer }, .out = &output.writer };
+        var sink: support.CallingWriter = .init(&buffer, &output.writer, Hook.call);
         var writer = mgf.Writer.init(&sink.interface);
-        if (reenter) sink.target = &writer;
+        var hook: Hook = .{ .target = &writer };
+        if (calls_back) sink.context = &hook;
         try writer.param("COM", "made by a test");
         try writer.begin();
         try writer.param("TITLE", "one");
@@ -851,11 +829,9 @@ test "[failure] - [MGF writing]: a sink cannot call back into the writer that dr
         while (try reader.next()) |block| try writer.copy(block);
         try writer.finish();
         // Each call from the sink is refused, and leaves the report alone.
-        try std.testing.expectEqual(@as(usize, 0), sink.accepted);
+        if (calls_back) try hook.calls.expectAll();
         try std.testing.expectEqual(null, writer.diagnostic());
-        refused += sink.refused;
     }
-    try std.testing.expect(refused != 0);
     try std.testing.expectEqualStrings(outputs[0].written(), outputs[1].written());
 }
 
@@ -863,29 +839,16 @@ test "[failure] - [MGF index]: an allocator cannot call back into the index it a
     var index = try mgf.IndexedReader.build(std.testing.allocator, .{ .bytes = MATRIX }, .{});
     defer index.deinit();
     const Hook = struct {
-        index: *mgf.IndexedReader,
-        refused: usize = 0,
-        accepted: usize = 0,
-
-        fn tally(self: *@This(), result: mgf.IndexedReader.Error!?mgf.IndexedReader.OwnedBlock) void {
-            if (result) |found| {
-                self.accepted += 1;
-                if (found) |block| {
-                    var copy = block;
-                    copy.deinit();
-                }
-            } else |err| if (err == error.InvalidState) {
-                self.refused += 1;
-            } else self.accepted += 1;
-        }
+        target: *mgf.IndexedReader,
+        calls: support.Refusals = .{},
 
         fn call(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
-            self.tally(self.index.at(std.testing.allocator, 0));
-            self.tally(self.index.byTitle(std.testing.allocator, "Spectrum 1"));
+            self.calls.tally(self.target.at(std.testing.allocator, 0));
+            self.calls.tally(self.target.byTitle(std.testing.allocator, "Spectrum 1"));
         }
     };
-    var hook: Hook = .{ .index = &index };
+    var hook: Hook = .{ .target = &index };
     var calling: support.CallingAllocator = .{ .child = std.testing.allocator, .context = &hook, .hook = Hook.call };
     var by_title = (try index.byTitle(calling.allocator(), "Spectrum 2")).?;
     defer by_title.deinit();
@@ -894,13 +857,19 @@ test "[failure] - [MGF index]: an allocator cannot call back into the index it a
     try std.testing.expectEqualStrings("Spectrum 2", by_title.block.title().?);
     try std.testing.expectEqualStrings(by_title.block.bytes, by_position.block.bytes);
     // Each call from the allocator is refused, and leaves the report alone.
-    try std.testing.expectEqual(@as(usize, 0), hook.accepted);
-    try std.testing.expect(hook.refused != 0);
+    try hook.calls.expectAll();
     try std.testing.expectEqual(null, index.diagnostic());
 }
 
 test "[unit] - [MGF diagnostics]: formats the shared ID, line, and detail" {
-    const report: mgf.Diagnostic = .{ .id = .invalid_value, .code = error.InvalidValue, .operation = .interpret, .line = 12, .offset = 340, .detail = .{ .field = .charge } };
+    const report: mgf.Diagnostic = .{
+        .id = .invalid_value,
+        .code = error.InvalidValue,
+        .operation = .interpret,
+        .line = 12,
+        .offset = 340,
+        .detail = .{ .field = .charge },
+    };
     var buffer: [160]u8 = undefined;
     var sink = std.Io.Writer.fixed(&buffer);
     try report.format(&sink);
@@ -918,7 +887,15 @@ fn readAfterMutation(context: Mutation, draws: support.Draws) !void {
     var len = base.len;
     while (draws.more(3, 1)) {
         const at = draws.index(len);
-        bytes[at] = draws.valueWeighted(&.{ .rangeAtMost(u8, 0, 255, 1), .rangeAtMost(u8, '0', '9', 4), .value(u8, '\n', 3), .value(u8, '\r', 2), .value(u8, '=', 2), .value(u8, '-', 2), .value(u8, ' ', 2) });
+        bytes[at] = draws.valueWeighted(&.{
+            .rangeAtMost(u8, 0, 255, 1),
+            .rangeAtMost(u8, '0', '9', 4),
+            .value(u8, '\n', 3),
+            .value(u8, '\r', 2),
+            .value(u8, '=', 2),
+            .value(u8, '-', 2),
+            .value(u8, ' ', 2),
+        });
     }
     if (draws.chance(1, 4)) len = draws.index(len + 1);
     const source = bytes[0..len];
@@ -961,7 +938,11 @@ fn readAfterMutation(context: Mutation, draws: support.Draws) !void {
     }
     try writer.copy(reader.trailer());
     try std.testing.expectEqualStrings(source, output.written());
-    var index = try mgf.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .limits = .{ .line_bytes = 256, .lines = 64 } });
+    var index = try mgf.IndexedReader.build(
+        std.testing.allocator,
+        .{ .bytes = source },
+        .{ .limits = .{ .line_bytes = 256, .lines = 64 } },
+    );
     defer index.deinit();
     try std.testing.expectEqual(blocks, index.entryCount());
 }
@@ -1101,7 +1082,10 @@ test "[property] - [MGF values]: peaks read the same however their line is writt
         var charge: [forms.len]i32 = undefined;
         try std.testing.expectEqual(forms.len, try block.readPeaks(.{ .mz = &mz, .intensity = &intensity, .charge = &charge }));
         const wanted: [2]u64 = @bitCast(expected);
-        for (mz, intensity, charge) |m, i, c| try std.testing.expectEqual([3]u64{ wanted[0], wanted[1], 0 }, [3]u64{ @bitCast(m), @bitCast(i), @intCast(c) });
+        for (mz, intensity, charge) |m, i, c| {
+            try std.testing.expectEqual(wanted, [2]u64{ @bitCast(m), @bitCast(i) });
+            try std.testing.expectEqual(0, c);
+        }
     }
 }
 
@@ -1354,19 +1338,20 @@ test "[failure] - [MGF writing]: refuses a key with a byte-order mark, and an em
 }
 
 test "[failure] - [MGF values]: refuses a range with NaN or an infinity" {
-    var input: std.Io.Reader = undefined;
-    var reader: mgf.Reader = undefined;
-    const block = try readOne(&reader, &input, "BEGIN IONS\nRTINSECONDS=1-NaN,2\nEND IONS\n");
-    defer reader.deinit();
-    var times = block.retentionTimes().?;
-    try std.testing.expectError(error.InvalidValue, times.next());
+    inline for (.{ "1-NaN,2", "NaN,2", "1-INF,2", "-INF-1" }) |value| {
+        var input: std.Io.Reader = undefined;
+        var reader: mgf.Reader = undefined;
+        const block = try readOne(&reader, &input, "BEGIN IONS\nRTINSECONDS=" ++ value ++ "\nEND IONS\n");
+        defer reader.deinit();
+        var times = block.retentionTimes().?;
+        try std.testing.expectError(error.InvalidValue, times.next());
+    }
 }
 
 test "[failure] - [MGF index]: refuses a source that is not a regular file" {
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     const handle: std.Io.File = .{ .handle = directory.dir.handle, .flags = .{ .nonblocking = false } };
-    var report: ?mgf.Diagnostic = null;
-    try std.testing.expectError(error.UnsupportedSource, mgf.IndexedReader.buildWithDiagnostic(std.testing.allocator, .{ .file = .{ .handle = handle, .io = std.testing.io } }, .{}, &report));
-    try std.testing.expectEqual(mgf.Diagnostic.Id.unsupported_source, report.?.id);
+    const report = try refusedBuild(error.UnsupportedSource, .{ .file = .{ .handle = handle, .io = std.testing.io } }, .{});
+    try std.testing.expectEqual(mgf.Diagnostic.Id.unsupported_source, report.id);
 }

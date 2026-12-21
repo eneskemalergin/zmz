@@ -10,8 +10,8 @@ const Draws = @import("../mzml/support.zig").Draws;
 const fuzzSeeded = @import("../mzml/support.zig").fuzzSeeded;
 const underSmith = @import("../mzml/support.zig").underSmith;
 
-/// The one thing wrong with a generated array, if anything. Each has one outcome whatever the
-/// rest of the pair holds, so the model knows the error to expect.
+// The one thing wrong with a generated array, if anything. Each has one outcome whatever the
+// rest of the pair holds, so the model knows the error to expect.
 const Defect = enum {
     none,
     no_count,
@@ -40,15 +40,15 @@ const Defect = enum {
     }
 };
 
-/// What the model says of one array: the bytes of the values a read returns, or its error, and
-/// where its bytes end in the binary file (zero for an array that is not read from it).
+// What the model says of one array: the bytes of the values a read returns, or its error, and
+// where its bytes end in the binary file (zero for an array that is not read from it).
 const Modeled = struct {
     defect: Defect = .none,
     primitive: mzml.model.Primitive = .float32,
     values: []const u8 = &.{},
     end: u64 = 0,
-    /// The role the index knows the array by; null for another role and for an array kept in
-    /// the document, neither of which the index holds.
+    // The role the index knows the array by; null for another role and for an array kept in
+    // the document, neither of which the index holds.
     role: ?imzml.IndexedReader.Role = null,
     external: bool = true,
 };
@@ -83,7 +83,10 @@ const Generator = struct {
 
     fn array(self: Generator) !struct { support.Array, Modeled } {
         const draws = self.draws;
-        const defect: Defect = if (draws.chance(1, 5)) @enumFromInt(draws.valueRangeAtMost(u8, 1, std.meta.fields(Defect).len - 1)) else .none;
+        const defect: Defect = if (draws.chance(1, 5))
+            @enumFromInt(draws.valueRangeAtMost(u8, 1, std.meta.fields(Defect).len - 1))
+        else
+            .none;
         const role_drawn = draws.index(3);
         const role: ?[]const u8 = switch (role_drawn) {
             0 => support.MZ,
@@ -146,8 +149,8 @@ const Generator = struct {
             .zlib_no_length => spec.encoded_length = null,
         }
         if (defect == .zlib_wrong_count) spec.count = if (count > 1 and draws.chance(1, 2)) count - 1 else count + 1;
-        // An array of no values is not read, so where it claims to lie, and whether a zlib one states
-        // its encoded length, change nothing.
+        // An array of no values is not read, so where it claims to lie, and whether a zlib one
+        // states its encoded length, change nothing.
         if (defect == .none and count == 0 and draws.chance(1, 2)) {
             spec.offset = if (draws.chance(1, 2)) draws.index(16) else (1 << 40) + @as(u64, draws.value(u16));
             spec.stored = false;
@@ -239,7 +242,9 @@ fn readGeneratedPair(context: Context, draws: Draws) anyerror!void {
     var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{ .array_bytes = 1 << 20 });
     defer decoded.deinit();
 
-    const header_failure: ?anyerror = if (size < 16) error.TruncatedSource else if (!ignore and uuid_case >= 2) error.PairMismatch else null;
+    const header_failure: ?anyerror = if (size < 16)
+        error.TruncatedSource
+    else if (!ignore and uuid_case >= 2) error.PairMismatch else null;
     if (header_failure) |expected| {
         try std.testing.expectError(expected, reader.readHeader());
         try std.testing.expectEqual(expected, reader.diagnostic().?.code);
@@ -251,7 +256,10 @@ fn readGeneratedPair(context: Context, draws: Draws) anyerror!void {
         // The first array that cannot be read decides the record.
         const failure: ?struct { anyerror, usize } = for (model[s][0..lengths[s]], 0..) |array, a| {
             if (selecting and a % 2 == 0) continue;
-            if (array.defect == .both_sources or array.defect == .zlib_no_length or array.defect == .offset_in_uuid) break .{ array.defect.outcome(), a };
+            switch (array.defect) {
+                .both_sources, .zlib_no_length, .offset_in_uuid => break .{ array.defect.outcome(), a },
+                else => {},
+            }
             if (array.defect == .none or array.defect == .zlib_wrong_count) {
                 if (array.end > size) break .{ error.TruncatedSource, a };
                 if (array.defect == .none) continue;
@@ -310,13 +318,21 @@ fn readGeneratedPair(context: Context, draws: Draws) anyerror!void {
 // Builds the index over a generated pair and requires what the model says: the first spectrum
 // the build cannot place and its error, or every spectrum found by its pixel and its two arrays
 // read alike.
-fn expectIndexed(pair: *const support.Pair, ibd: []const u8, ignore: bool, model: []const [MAX_ARRAYS]Modeled, lengths: []const usize) !void {
+fn expectIndexed(
+    pair: *const support.Pair,
+    ibd: []const u8,
+    ignore: bool,
+    model: []const [MAX_ARRAYS]Modeled,
+    lengths: []const usize,
+) !void {
     const refusal: ?struct { anyerror, usize, usize } = refused: for (model, lengths, 0..) |arrays, length, s| {
         var seen: [2]bool = .{ false, false };
         for (arrays[0..length], 0..) |array, a| {
             if (!array.external) continue;
             switch (array.defect) {
-                .no_count, .no_type, .no_compression, .bad_type, .bad_compression, .both_sources => break :refused .{ array.defect.outcome(), s, a },
+                .no_count, .no_type, .no_compression, .bad_type, .bad_compression, .both_sources => {
+                    break :refused .{ array.defect.outcome(), s, a };
+                },
                 else => {},
             }
             const role = array.role orelse continue;

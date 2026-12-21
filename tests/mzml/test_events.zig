@@ -7,6 +7,42 @@ const support = @import("support.zig");
 const Kind = enum { start, end, text };
 const Seen = struct { kind: Kind, start: u64, end: u64, value: []const u8 };
 
+// Writes every event, then the failure if any, with names, spans, attribute offsets, and the
+// broken rule and its offset.
+fn trace(allocator: std.mem.Allocator, input: *std.Io.Reader, out: *std.Io.Writer) !void {
+    return traceWith(allocator, input, out, .{}, false);
+}
+
+// As trace; with drop_blank, leaves out text events that hold only XML whitespace.
+fn traceWith(
+    allocator: std.mem.Allocator,
+    input: *std.Io.Reader,
+    out: *std.Io.Writer,
+    options: mzml.Events.Options,
+    drop_blank: bool,
+) !void {
+    var events = try mzml.Events.init(allocator, input, options);
+    defer events.deinit();
+    while (true) {
+        const event = (events.next() catch |err| {
+            const report = events.diagnostic().?;
+            try out.print("{s} {any} {any}\n", .{ @errorName(err), report.detail, report.location });
+            return;
+        }) orelse return;
+        if (drop_blank and event.data == .text and std.mem.trim(u8, event.data.text.bytes, " \t\r\n").len == 0) continue;
+        try out.print("{d}-{d} ", .{ event.span.start, event.span.end });
+        switch (event.data) {
+            .start_element => |start| {
+                try out.print("<{s} {}", .{ start.name.raw, start.empty_element_syntax });
+                for (start.attributes) |attribute| try out.print(" {s}@{d}", .{ attribute.name.raw, attribute.offset });
+            },
+            .end_element => |end| try out.print("</{s}", .{end.name.raw}),
+            .text => |run| try out.print("'{s}'", .{run.bytes}),
+        }
+        try out.writeByte('\n');
+    }
+}
+
 test "[unit] - [mzML events]: report source spans of every element in any root and any split" {
     const source = "<?xml version='1.0'?>\n<!-- c --><root a='&lt;1&gt;'><x/><p:y xmlns:p='urn:p'>t&amp;u</p:y></root>\n";
     var buffer: [64]u8 = undefined;
@@ -66,7 +102,10 @@ fn attributeLimitOutcome(input: *std.Io.Reader, limit: usize, out: *std.Io.Write
             try out.print("{s} {any}", .{ @errorName(err), report.detail });
             return;
         } orelse return;
-        if (event.data == .start_element) for (event.data.start_element.attributes) |attribute| try out.print("{s}={s};", .{ attribute.name.raw, attribute.value });
+        if (event.data != .start_element) continue;
+        for (event.data.start_element.attributes) |attribute| {
+            try out.print("{s}={s};", .{ attribute.name.raw, attribute.value });
+        }
     }
 }
 
@@ -97,7 +136,7 @@ test "[edge] - [mzML events]: applies attribute byte limits to the same totals w
     }
 }
 
-test "[regression] - [mzML events]: an undeclared default namespace is null in both spellings" {
+test "[regression] - [mzML events]: an empty default namespace is null, for the element that declares it" {
     var input = std.Io.Reader.fixed("<r xmlns='urn:r'><a xmlns=''/><b/></r>");
     var events = try mzml.Events.init(std.testing.allocator, &input, .{});
     defer events.deinit();
@@ -353,36 +392,6 @@ test "[failure] - [mzML events]: report a broken encoding at the byte that canno
     }
 }
 
-// Writes every event, then the failure if any, with names, spans, attribute offsets, and the
-// broken rule and its offset.
-fn trace(allocator: std.mem.Allocator, input: *std.Io.Reader, out: *std.Io.Writer) !void {
-    return traceWith(allocator, input, out, .{}, false);
-}
-
-// As trace; with drop_blank, leaves out text events that hold only XML whitespace.
-fn traceWith(allocator: std.mem.Allocator, input: *std.Io.Reader, out: *std.Io.Writer, options: mzml.Events.Options, drop_blank: bool) !void {
-    var events = try mzml.Events.init(allocator, input, options);
-    defer events.deinit();
-    while (true) {
-        const event = (events.next() catch |err| {
-            const report = events.diagnostic().?;
-            try out.print("{s} {any} {any}\n", .{ @errorName(err), report.detail, report.location });
-            return;
-        }) orelse return;
-        if (drop_blank and event.data == .text and std.mem.trim(u8, event.data.text.bytes, " \t\r\n").len == 0) continue;
-        try out.print("{d}-{d} ", .{ event.span.start, event.span.end });
-        switch (event.data) {
-            .start_element => |start| {
-                try out.print("<{s} {}", .{ start.name.raw, start.empty_element_syntax });
-                for (start.attributes) |attribute| try out.print(" {s}@{d}", .{ attribute.name.raw, attribute.offset });
-            },
-            .end_element => |end| try out.print("</{s}", .{end.name.raw}),
-            .text => |run| try out.print("'{s}'", .{run.bytes}),
-        }
-        try out.writeByte('\n');
-    }
-}
-
 test "[property] - [mzML events]: every input split gives the same tags, spans, and failures" {
     const document = "<r xmlns:p='urn:p'><a/><a></a><b x='1' y='2'></b ><p:c p:z='3'></p:c>" ++
         "<d>t</d><!-- c --><?pi x?><e><![CDATA[<]]></e><f\n/><g><?pi y?></g></r>";
@@ -502,37 +511,27 @@ test "[property] - [mzML events]: skipping whitespace text drops exactly the bla
 }
 
 test "[failure] - [mzML events]: an input reader cannot reenter the stream it feeds" {
-    const Reentrant = struct {
-        interface: std.Io.Reader,
-        rest: []const u8,
-        target: ?*mzml.Events = null,
-        refused: usize = 0,
+    const Hook = struct {
+        target: *mzml.Events,
+        calls: support.Refusals = .{},
 
-        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
-            const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
-            if (self.target) |target| {
-                if (target.next()) |_| {} else |err| {
-                    if (err == error.InvalidState) self.refused += 1;
-                }
-            }
-            if (self.rest.len == 0) return error.EndOfStream;
-            const length = limit.minInt(@min(self.rest.len, 7));
-            try w.writeAll(self.rest[0..length]);
-            self.rest = self.rest[length..];
-            return length;
+        fn call(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls.tally(self.target.next());
         }
     };
     var buffer: [64]u8 = undefined;
-    var input: Reentrant = .{ .interface = .{ .vtable = &.{ .stream = Reentrant.stream }, .buffer = &buffer, .seek = 0, .end = 0 }, .rest = support.DOCUMENT };
+    var input: support.CallingReader = .init(&buffer, support.DOCUMENT, Hook.call);
     var events = try mzml.Events.init(std.testing.allocator, &input.interface, .{});
     defer events.deinit();
-    input.target = &events;
+    var hook: Hook = .{ .target = &events };
+    input.context = &hook;
     var expected_input = std.Io.Reader.fixed(support.DOCUMENT);
     var expected = try mzml.Events.init(std.testing.allocator, &expected_input, .{});
     defer expected.deinit();
     while (try expected.next()) |event| try std.testing.expectEqual(event.span, (try events.next()).?.span);
     try std.testing.expectEqual(null, try events.next());
-    try std.testing.expect(input.refused != 0);
+    try hook.calls.expectAll();
 }
 
 test "[failure] - [mzML events]: report limits with their maximum" {
@@ -593,27 +592,31 @@ test "[unit] - [mzML events]: name modeled elements in both mzML namespaces only
     try std.testing.expectEqual(expected.len, position);
 }
 
-test "[unit] - [mzML events]: name every modeled element and no near miss" {
+// What the event stream calls an element with this name in the mzML namespace.
+fn kindOf(name: []const u8) ?mzml.model.Kind {
     const uri = "http://psi.hupo.org/ms/mzml";
+    return mzml.Events.kindOf(.{ .raw = name, .expanded = .{ .prefix = null, .local = name, .namespace_uri = uri } });
+}
+
+test "[unit] - [mzML events]: name every modeled element and no near miss" {
     for (std.meta.tags(mzml.model.Kind)) |kind| {
         const name = kind.xmlName();
-        try std.testing.expectEqual(kind, mzml.Events.kindOf(.{ .raw = name, .expanded = .{ .prefix = null, .local = name, .namespace_uri = uri } }));
-        // The same length, first, middle, and last bytes with one other byte changed, a byte
-        // more, and a byte less name no element.
+        try std.testing.expectEqual(kind, kindOf(name));
+        // A byte more, a byte less, and another second byte name no element.
         var buffer: [64]u8 = undefined;
         const near = [_][]const u8{
             std.fmt.bufPrint(&buffer, "{s}x", .{name}) catch unreachable,
             name[0 .. name.len - 1],
         };
-        for (near) |local| try std.testing.expectEqual(null, mzml.Events.kindOf(.{ .raw = local, .expanded = .{ .prefix = null, .local = local, .namespace_uri = uri } }));
+        for (near) |other| try std.testing.expectEqual(null, kindOf(other));
         if (name.len > 3) {
             var changed = buffer[0..name.len];
             @memcpy(changed, name);
             changed[1] = if (changed[1] == 'Q') 'Z' else 'Q';
-            if (name.len / 2 != 1) try std.testing.expectEqual(null, mzml.Events.kindOf(.{ .raw = changed, .expanded = .{ .prefix = null, .local = changed, .namespace_uri = uri } }));
+            try std.testing.expectEqual(null, kindOf(changed));
         }
     }
-    try std.testing.expectEqual(null, mzml.Events.kindOf(.{ .raw = "", .expanded = .{ .prefix = null, .local = "", .namespace_uri = uri } }));
+    try std.testing.expectEqual(null, kindOf(""));
 }
 
 test "[property] - [mzML encoding terms]: classify encoding terms with the readers' table" {
@@ -675,7 +678,7 @@ test "[integration] - [mzML events]: decode arrays from text runs as the readers
     const allocator = std.testing.allocator;
     var document: std.Io.Writer.Allocating = .init(allocator);
     defer document.deinit();
-    try support.constructFixture(allocator, &document.writer, false, &.{ .none, .zlib, .linear, .pic, .slof, .linear_zlib, .pic_zlib, .slof_zlib });
+    try support.constructFixture(allocator, &document.writer, false, &support.FROZEN_PIPELINES);
     const bytes = document.written();
 
     var expected: std.ArrayList(f64) = .empty;
@@ -714,7 +717,10 @@ test "[integration] - [mzML events]: decode arrays from text runs as the readers
                 };
                 continue;
             }) {
-                .spectrum, .chromatogram => record_length = try std.fmt.parseInt(usize, start.attribute(null, "defaultArrayLength").?.value, 10),
+                .spectrum, .chromatogram => {
+                    const declared = start.attribute(null, "defaultArrayLength").?.value;
+                    record_length = try std.fmt.parseInt(usize, declared, 10);
+                },
                 .binary_data_array => {
                     primitive = null;
                     pipeline = null;
@@ -735,6 +741,21 @@ test "[integration] - [mzML events]: decode arrays from text runs as the readers
         };
         try std.testing.expectEqual(expected.items.len, position);
     }
+}
+
+// The text a document's root holds, joined across text events, with whitespace-only events left
+// out as `skip_whitespace_text` leaves them.
+fn rootText(document: []const u8, skip: bool) ![]u8 {
+    var input = std.Io.Reader.fixed(document);
+    var events = try mzml.Events.init(std.testing.allocator, &input, .{ .skip_whitespace_text = skip });
+    defer events.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(std.testing.allocator);
+    while (try events.next()) |event| switch (event.data) {
+        .text => |value| try text.appendSlice(std.testing.allocator, value.bytes),
+        else => {},
+    };
+    return text.toOwnedSlice(std.testing.allocator);
 }
 
 test "[property] - [mzML events]: skipping whitespace judges chunk-sized runs alike at every buffer size" {
@@ -776,21 +797,6 @@ test "[property] - [mzML events]: skipping whitespace judges chunk-sized runs al
             if (shape == 0 and length == 64 * 1024 and std.mem.eql(u8, after, "&amp;")) try std.testing.expectEqual(length + 1, whole.len);
         };
     }
-}
-
-// The text a document's root holds, joined across text events, with whitespace-only events left
-// out as `skip_whitespace_text` leaves them.
-fn rootText(document: []const u8, skip: bool) ![]u8 {
-    var input = std.Io.Reader.fixed(document);
-    var events = try mzml.Events.init(std.testing.allocator, &input, .{ .skip_whitespace_text = skip });
-    defer events.deinit();
-    var text: std.ArrayList(u8) = .empty;
-    errdefer text.deinit(std.testing.allocator);
-    while (try events.next()) |event| switch (event.data) {
-        .text => |value| try text.appendSlice(std.testing.allocator, value.bytes),
-        else => {},
-    };
-    return text.toOwnedSlice(std.testing.allocator);
 }
 
 test "[regression] - [mzML events]: skipping whitespace text keeps whitespace that a reference continues" {
