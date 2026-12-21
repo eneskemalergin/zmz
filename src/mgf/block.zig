@@ -27,14 +27,12 @@ pub const Line = struct {
 
     pub fn key(self: Line) ?[]const u8 {
         if (self.kind != .param) return null;
-        const at = std.mem.indexOfScalar(u8, self.text, '=').?;
-        return std.mem.trim(u8, self.text[0..at], WHITESPACE);
+        return std.mem.trim(u8, std.mem.cutScalar(u8, self.text, '=').?[0], WHITESPACE);
     }
 
     pub fn value(self: Line) ?[]const u8 {
         if (self.kind != .param) return null;
-        const at = std.mem.indexOfScalar(u8, self.text, '=').?;
-        return std.mem.trim(u8, self.text[at + 1 ..], WHITESPACE);
+        return std.mem.trim(u8, std.mem.cutScalar(u8, self.text, '=').?[1], WHITESPACE);
     }
 };
 
@@ -109,15 +107,6 @@ pub const LineIterator = struct {
     }
 };
 
-fn paramLine(self: *const Block, param: Param) Line {
-    return .{
-        .kind = .param,
-        .text = self.bytes[param.text_start..][0..param.text_len],
-        .number = self.first_line + param.line,
-        .offset = self.offset + param.text_start,
-    };
-}
-
 pub fn get(self: *const Block, name: []const u8) ?[]const u8 {
     for (self.params) |param| {
         if (std.ascii.eqlIgnoreCase(self.bytes[param.key_start..][0..param.key_len], name))
@@ -140,11 +129,17 @@ pub const ParamIterator = struct {
     index: usize = 0,
 
     pub fn next(self: *ParamIterator) ?Line {
-        while (self.index < self.block.params.len) {
-            const param = self.block.params[self.index];
+        const block = self.block;
+        while (self.index < block.params.len) {
+            const param = block.params[self.index];
             self.index += 1;
-            if (self.name) |name| if (!std.ascii.eqlIgnoreCase(self.block.bytes[param.key_start..][0..param.key_len], name)) continue;
-            return self.block.paramLine(param);
+            if (self.name) |name| if (!std.ascii.eqlIgnoreCase(block.bytes[param.key_start..][0..param.key_len], name)) continue;
+            return .{
+                .kind = .param,
+                .text = block.bytes[param.text_start..][0..param.text_len],
+                .number = block.first_line + param.line,
+                .offset = block.offset + param.text_start,
+            };
         }
         return null;
     }
@@ -256,13 +251,8 @@ pub fn readPeaks(self: *Block, output: PeakOutput) PeakError!usize {
                 .{ .text_end = peak.end, .next = peak.end + 1 }
             else
                 nextLine(bytes, peak.end);
-            if (output.charge) |charge| {
-                var cursor: usize = 0;
-                charge[filled] = if (nextToken(bytes[peak.end..end.text_end], &cursor)) |text|
-                    parseCharge(text) catch |err| return self.failLine(index, start, err)
-                else
-                    0;
-            }
+            if (output.charge) |charge| charge[filled] = chargeIn(bytes[peak.end..end.text_end]) catch |err|
+                return self.failLine(index, start, err);
             filled += 1;
             position = end.next;
             continue;
@@ -272,17 +262,12 @@ pub fn readPeaks(self: *Block, output: PeakOutput) PeakError!usize {
         const text = bytes[start..end.text_end];
         const kind: Kind = if (self.peaks_mixed) classify(text, true) else if (isBlank(text)) .blank else .peak;
         if (kind != .peak) continue;
-        var cursor: usize = 0;
-        const mz_text = nextToken(text, &cursor) orelse return self.failLine(index, start, error.InvalidValue);
-        const intensity_text = nextToken(text, &cursor) orelse return self.failLine(index, start, error.InvalidValue);
-        output.mz[filled] = decimal.parse(mz_text) catch |err| return self.failLine(index, start, err);
-        output.intensity[filled] = decimal.parse(intensity_text) catch |err| return self.failLine(index, start, err);
-        if (output.charge) |charge| {
-            charge[filled] = if (nextToken(text, &cursor)) |charge_text|
-                parseCharge(charge_text) catch |err| return self.failLine(index, start, err)
-            else
-                0;
-        }
+        var tokens = std.mem.tokenizeAny(u8, text, WHITESPACE);
+        const mz = tokens.next().?;
+        const intensity = tokens.next() orelse return self.failLine(index, start, error.InvalidValue);
+        output.mz[filled] = decimal.parse(mz) catch |err| return self.failLine(index, start, err);
+        output.intensity[filled] = decimal.parse(intensity) catch |err| return self.failLine(index, start, err);
+        if (output.charge) |charge| charge[filled] = chargeIn(tokens.rest()) catch |err| return self.failLine(index, start, err);
         filled += 1;
     }
     std.debug.assert(filled == count);
@@ -302,6 +287,11 @@ fn skipGap(bytes: []const u8, start: usize) usize {
     var at = start;
     while (at < bytes.len and bytes[at] <= ' ' and isSpace(bytes[at]) and bytes[at] != '\r') at += 1;
     return at;
+}
+
+fn chargeIn(text: []const u8) ValueError!i32 {
+    var tokens = std.mem.tokenizeAny(u8, text, WHITESPACE);
+    return if (tokens.next()) |token| parseCharge(token) else 0;
 }
 
 fn failLine(self: *Block, index: usize, start: usize, err: anytype) @TypeOf(err) {
@@ -333,19 +323,6 @@ inline fn isSpace(byte: u8) bool {
 fn isBlank(text: []const u8) bool {
     for (text) |byte| if (!isSpace(byte)) return false;
     return true;
-}
-
-fn nextToken(text: []const u8, cursor: *usize) ?[]const u8 {
-    var position = cursor.*;
-    while (position < text.len and isSpace(text[position])) position += 1;
-    if (position == text.len) {
-        cursor.* = position;
-        return null;
-    }
-    const start = position;
-    while (position < text.len and !isSpace(text[position])) position += 1;
-    cursor.* = position;
-    return text[start..position];
 }
 
 pub const BOM = "\xEF\xBB\xBF";

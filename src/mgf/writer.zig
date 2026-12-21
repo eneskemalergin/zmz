@@ -37,9 +37,8 @@ pub fn diagnostic(self: *const Writer) ?Diagnostic {
 }
 
 pub fn param(self: *Writer, key: []const u8, value: []const u8) Error!void {
-    try self.enter();
+    try self.enter(&.{ .header, .params });
     defer self.active = false;
-    try self.expect(&.{ .header, .params });
     if (!validKey(key) or !validValue(value)) return self.fail(error.InvalidValue);
     try self.startLine();
     try self.write(key);
@@ -66,26 +65,23 @@ fn trimmed(text: []const u8) bool {
 }
 
 pub fn begin(self: *Writer) Error!void {
-    try self.enter();
+    try self.enter(&.{ .header, .between });
     defer self.active = false;
-    try self.expect(&.{ .header, .between });
     try self.startLine();
     try self.write("BEGIN IONS\n");
     self.state = .params;
 }
 
 pub fn end(self: *Writer) Error!void {
-    try self.enter();
+    try self.enter(&.{ .params, .peaks });
     defer self.active = false;
-    try self.expect(&.{ .params, .peaks });
     try self.write("END IONS\n");
     self.state = .between;
 }
 
 pub fn precursor(self: *Writer, value: Precursor) Error!void {
-    try self.enter();
+    try self.enter(&.{.params});
     defer self.active = false;
-    try self.expect(&.{.params});
     if (value.charge != null and value.intensity == null) return self.fail(error.InvalidValue);
     if (value.charge) |charge| if (charge == std.math.minInt(i32)) return self.fail(error.InvalidValue);
     var line: LineBuffer = .{};
@@ -104,9 +100,8 @@ pub fn precursor(self: *Writer, value: Precursor) Error!void {
 }
 
 pub fn charges(self: *Writer, values: []const i32) Error!void {
-    try self.enter();
+    try self.enter(&.{ .header, .params });
     defer self.active = false;
-    try self.expect(&.{ .header, .params });
     if (values.len == 0) return self.fail(error.InvalidValue);
     for (values) |item| if (item == std.math.minInt(i32)) return self.fail(error.InvalidValue);
     try self.startLine();
@@ -121,9 +116,8 @@ pub fn charges(self: *Writer, values: []const i32) Error!void {
 }
 
 pub fn retentionTime(self: *Writer, seconds: f64) Error!void {
-    try self.enter();
+    try self.enter(&.{.params});
     defer self.active = false;
-    try self.expect(&.{.params});
     var line: LineBuffer = .{};
     line.append("RTINSECONDS=");
     try self.number(&line, seconds);
@@ -132,19 +126,18 @@ pub fn retentionTime(self: *Writer, seconds: f64) Error!void {
 }
 
 pub fn retentionTimes(self: *Writer, values: []const Block.Range(f64)) Error!void {
-    try self.enter();
+    try self.enter(&.{.params});
     defer self.active = false;
     try self.ranges(f64, "RTINSECONDS=", values);
 }
 
 pub fn scans(self: *Writer, values: []const Block.Range(u64)) Error!void {
-    try self.enter();
+    try self.enter(&.{.params});
     defer self.active = false;
     try self.ranges(u64, "SCANS=", values);
 }
 
 fn ranges(self: *Writer, comptime T: type, prefix: []const u8, values: []const Block.Range(T)) Error!void {
-    try self.expect(&.{.params});
     if (values.len == 0) return self.fail(error.InvalidValue);
     for (values) |range| {
         if (T == f64 and (!std.math.isFinite(range.start) or !std.math.isFinite(range.end))) return self.fail(error.InvalidValue);
@@ -171,9 +164,8 @@ fn rangeValue(self: *Writer, comptime T: type, line: *LineBuffer, item: T) Error
 }
 
 pub fn peaks(self: *Writer, mz: []const f64, intensity: []const f64, charge: ?[]const i32) Error!void {
-    try self.enter();
+    try self.enter(&.{ .params, .peaks });
     defer self.active = false;
-    try self.expect(&.{ .params, .peaks });
     if (mz.len != intensity.len or (charge != null and charge.?.len != mz.len)) return self.fail(error.InvalidValue);
     for (mz, intensity) |m, i| if (!std.math.isFinite(m) or !std.math.isFinite(i)) return self.fail(error.InvalidValue);
     if (charge) |values| for (values) |item| if (item == std.math.minInt(i32)) return self.fail(error.InvalidValue);
@@ -194,9 +186,8 @@ pub fn peaks(self: *Writer, mz: []const f64, intensity: []const f64, charge: ?[]
 }
 
 pub fn copy(self: *Writer, block: *const Block) Error!void {
-    try self.enter();
+    try self.enter(&.{ .header, .between });
     defer self.active = false;
-    try self.expect(&.{ .header, .between });
     var bytes = block.bytes;
     if (self.written and block.offset == 0 and std.mem.startsWith(u8, bytes, Block.BOM)) bytes = bytes[Block.BOM.len..];
     if (bytes.len == 0) return;
@@ -209,21 +200,17 @@ pub fn copy(self: *Writer, block: *const Block) Error!void {
 }
 
 pub fn finish(self: *Writer) Error!void {
-    try self.enter();
+    try self.enter(&.{ .header, .between });
     defer self.active = false;
-    try self.expect(&.{ .header, .between });
     self.sink.flush() catch return self.fail(error.WriteFailed);
     self.state = .finished;
 }
 
-fn enter(self: *Writer) error{InvalidState}!void {
+fn enter(self: *Writer, places: []const State) Error!void {
     if (self.active) return error.InvalidState;
-    self.active = true;
-}
-
-fn expect(self: *Writer, places: []const State) Error!void {
     if (self.state == .failed) return error.FailedState;
     if (std.mem.indexOfScalar(State, places, self.state) == null) return self.fail(error.InvalidState);
+    self.active = true;
 }
 
 fn number(self: *Writer, line: *LineBuffer, item: f64) Error!void {

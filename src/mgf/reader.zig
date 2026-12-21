@@ -153,13 +153,6 @@ fn partOf(self: *Reader, which: Which) *Part {
     return if (which == .head) &self.head else &self.current;
 }
 
-fn budgetOf(self: *const Reader, which: Which) struct { bytes: usize, name: Diagnostic.Limit } {
-    return if (which == .head)
-        .{ .bytes = self.options.limits.header_bytes, .name = .header_bytes }
-    else
-        .{ .bytes = self.options.limits.block_bytes, .name = .block_bytes };
-}
-
 fn run(self: *Reader, start_which: Which) Error!bool {
     var which = start_which;
     while (true) {
@@ -176,7 +169,7 @@ fn run(self: *Reader, start_which: Which) Error!bool {
         }
         const available = self.input.peekGreedy(1) catch |err| switch (err) {
             error.EndOfStream => return self.atEnd(which),
-            error.ReadFailed => return self.fail(error.ReadFailed, self.line_number, self.offset, .none),
+            error.ReadFailed => |failure| return failure,
         };
         var position: usize = 0;
         while (position < available.len) {
@@ -193,19 +186,9 @@ fn run(self: *Reader, start_which: Which) Error!bool {
             const line = self.rawLine(available[position..at], part.bytes.items.len + position, end - position);
             if (which == .head and Block.classify(stripBom(line).text, false) == .begin) {
                 try self.copy(which, available[0..position]);
-                _ = self.head.finish();
-                self.current.reset(true, line.number, line.input_offset);
                 self.advance(end - position);
-                _ = try self.addLine(&self.current, .{
-                    .text = line.text,
-                    .part_start = 0,
-                    .line_end = end - position,
-                    .input_offset = line.input_offset,
-                    .number = line.number,
-                });
-                try self.copy(.current, available[position..end]);
+                try self.endHeader(line, available[position..end]);
                 self.input.toss(end);
-                self.stage = .in_block;
                 return true;
             }
             try self.checkBudget(which, part.bytes.items.len + end, line.number, line.input_offset);
@@ -263,7 +246,7 @@ fn continuePending(self: *Reader, which: Which) Error!Continued {
     const start = self.pending.?;
     const available = self.input.peekGreedy(1) catch |err| switch (err) {
         error.EndOfStream => return .eof,
-        error.ReadFailed => return self.fail(error.ReadFailed, self.line_number, self.offset, .none),
+        error.ReadFailed => |failure| return failure,
     };
     var take: usize = undefined;
     var text_end: usize = undefined;
@@ -326,20 +309,8 @@ fn atEnd(self: *Reader, which: Which) Error!bool {
 
 fn handle(self: *Reader, which: *Which, line: RawLine) Error!bool {
     if (which.* == .head and Block.classify(stripBom(line).text, false) == .begin) {
-        const head = &self.head;
-        self.current.reset(true, line.number, line.input_offset);
-        try self.current.bytes.appendSlice(self.allocator, head.bytes.items[line.part_start..line.line_end]);
-        head.bytes.shrinkRetainingCapacity(line.part_start);
-        _ = try self.addLine(&self.current, .{
-            .text = self.current.bytes.items[0..line.text.len],
-            .part_start = 0,
-            .line_end = line.line_end - line.part_start,
-            .input_offset = line.input_offset,
-            .number = line.number,
-        });
-        _ = head.finish();
+        try self.endHeader(line, self.head.bytes.items[line.part_start..line.line_end]);
         which.* = .current;
-        self.stage = .in_block;
         return true;
     }
     const kind = try self.addLine(self.partOf(which.*), line);
@@ -363,6 +334,19 @@ fn handle(self: *Reader, which: *Which, line: RawLine) Error!bool {
     return false;
 }
 
+fn endHeader(self: *Reader, marker: RawLine, bytes: []const u8) Error!void {
+    self.current.reset(true, marker.number, marker.input_offset);
+    try self.current.bytes.appendSlice(self.allocator, bytes);
+    self.head.bytes.shrinkRetainingCapacity(marker.part_start);
+    _ = self.head.finish();
+    var line = marker;
+    line.text = self.current.bytes.items[0..marker.text.len];
+    line.part_start = 0;
+    line.line_end = bytes.len;
+    _ = try self.addLine(&self.current, line);
+    self.stage = .in_block;
+}
+
 fn stripBom(line: RawLine) RawLine {
     var result = line;
     if (line.input_offset == 0 and std.mem.startsWith(u8, line.text, Block.BOM)) result.text = line.text[Block.BOM.len..];
@@ -374,10 +358,8 @@ fn addLine(self: *Reader, part: *Part, raw: RawLine) Error!Block.Kind {
         std.mem.startsWith(u8, raw.text, "\x00\x00\xFE\xFF") or std.mem.startsWith(u8, raw.text, "\x1f\x8b")))
         return self.fail(error.UnsupportedEncoding, 1, 0, .none);
     const line = stripBom(raw);
-    if (part.builder.lines == self.options.limits.lines) {
-        const limit = self.options.limits.lines;
-        return self.limitError(.lines, limit, limit + 1, raw.number, raw.input_offset);
-    }
+    const limit = self.options.limits.lines;
+    if (part.builder.lines == limit) return self.limitError(.lines, limit, limit + 1, raw.number, raw.input_offset);
     const text_start = raw.part_start + (raw.text.len - line.text.len);
     return part.builder.add(self.allocator, &part.params, line.text, @intCast(text_start), @intCast(raw.line_end));
 }
@@ -387,8 +369,9 @@ fn copy(self: *Reader, which: Which, bytes: []const u8) Error!void {
 }
 
 fn checkBudget(self: *Reader, which: Which, needed: usize, line: u64, offset: u64) Error!void {
-    const budget = self.budgetOf(which);
-    if (needed > budget.bytes) return self.limitError(budget.name, budget.bytes, needed, line, offset);
+    const name: Diagnostic.Limit = if (which == .head) .header_bytes else .block_bytes;
+    const maximum = if (which == .head) self.options.limits.header_bytes else self.options.limits.block_bytes;
+    if (needed > maximum) return self.limitError(name, maximum, needed, line, offset);
 }
 
 fn lineLimit(self: *Reader, needed: usize) Error {
@@ -406,11 +389,8 @@ fn advance(self: *Reader, bytes: usize) void {
 
 fn guard(self: *Reader, result: Error!bool) Error!bool {
     return result catch |err| {
-        if (self.stage != .failed) return self.fail(err, self.line_number, self.offset, .none);
-        if (err == error.ReadFailed) {
-            if (Diagnostic.ofGzip(self.options.gzip, self.line_number, self.offset)) |report| self.failure = report;
-        }
-        return err;
+        if (err == error.ReadFailed) self.failure = Diagnostic.ofGzip(self.options.gzip, self.line_number, self.offset);
+        return self.fail(err, self.line_number, self.offset, .none);
     };
 }
 

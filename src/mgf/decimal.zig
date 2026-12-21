@@ -80,7 +80,7 @@ fn takeDigits(bytes: []const u8, start: usize, number: *u64) usize {
         at += count;
         if (count < 8) return at;
     }
-    while (at < bytes.len and isDigit(bytes[at])) : (at += 1) number.* = number.* *% 10 +% (bytes[at] - '0');
+    while (at < bytes.len and std.ascii.isDigit(bytes[at])) : (at += 1) number.* = number.* *% 10 +% (bytes[at] - '0');
     return at;
 }
 
@@ -118,41 +118,10 @@ const RECIPROCALS = blk: {
 
 pub fn parse(token: []const u8) Error!f64 {
     if (scan(token, 0)) |number| if (number.end == token.len) return number.value;
-    if (!isDecimal(token)) return special(token);
+    if (std.mem.indexOfAny(u8, token, "_xX") != null) return error.InvalidValue;
     const value = std.fmt.parseFloat(f64, token) catch return error.InvalidValue;
-    if (!std.math.isFinite(value)) return error.Overflow;
+    if (std.math.isInf(value) and std.mem.indexOfAny(u8, token, "nN") == null) return error.Overflow;
     return value;
-}
-
-fn isDecimal(token: []const u8) bool {
-    var ignored: u64 = 0;
-    const first = @intFromBool(token.len != 0 and (token[0] == '+' or token[0] == '-'));
-    var at = takeDigits(token, first, &ignored);
-    var digits = at - first;
-    if (at < token.len and token[at] == '.') {
-        const point = at;
-        at = takeDigits(token, point + 1, &ignored);
-        digits += at - point - 1;
-    }
-    if (digits == 0) return false;
-    if (at < token.len and token[at] | 0x20 == 'e') {
-        const from = at + 1 + @intFromBool(at + 1 < token.len and (token[at + 1] == '+' or token[at + 1] == '-'));
-        at = takeDigits(token, from, &ignored);
-        if (at == from) return false;
-    }
-    return at == token.len;
-}
-
-fn special(token: []const u8) Error!f64 {
-    const word = if (token.len != 0 and (token[0] == '+' or token[0] == '-')) token[1..] else token;
-    if (std.ascii.eqlIgnoreCase(word, "nan")) return std.math.nan(f64);
-    if (std.ascii.eqlIgnoreCase(word, "inf") or std.ascii.eqlIgnoreCase(word, "infinity"))
-        return if (token[0] == '-') -std.math.inf(f64) else std.math.inf(f64);
-    return error.InvalidValue;
-}
-
-inline fn isDigit(byte: u8) bool {
-    return byte -% '0' < 10;
 }
 
 pub fn format(buffer: *[MAX_BYTES]u8, value: f64) []const u8 {
