@@ -756,7 +756,7 @@ fn readEntry(self: *IndexedReader, allocator: std.mem.Allocator, position: usize
     if (self.lookup_reader == null) {
         var empty_input = std.Io.Reader.fixed(&.{});
         self.lookup_reader = try Engine.init(self.allocator, &empty_input, self.options.reader);
-        self.lookup_reader.?.cursor.resetEmpty();
+        self.lookup_reader.?.cursor.detachFragment();
     }
     const fragment_reader = &self.lookup_reader.?;
     const groups = self.header().groups;

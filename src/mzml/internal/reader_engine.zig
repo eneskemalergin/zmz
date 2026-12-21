@@ -773,7 +773,7 @@ const TextSource = struct {
         const bytes = event.data.text.bytes;
         self.size = std.math.add(usize, self.size, bytes.len) catch return error.LimitExceeded;
         const maximum = reader.options.limits.binary_text_bytes;
-        if (self.size > maximum and !reader.cursor.text_continues)
+        if (self.size > maximum and reader.cursor.chunk_used == 0)
             return try reader.limitError(.array, .binary_text_bytes, maximum, self.size);
         self.pending = bytes;
         return bytes;

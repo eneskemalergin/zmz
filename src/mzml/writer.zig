@@ -174,7 +174,7 @@ pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
     if (self.engine.namespaceUri("xsi") == null) try self.engine.namespace("xsi", xml.XSI);
     try self.writeAttributes(header.document.attributes);
     if (std.mem.eql(u8, self.engine.namespaceUri("") orelse "", self.namespace_uri))
-        self.root_bindings = self.engine.namespace_bindings.items.len;
+        self.root_bindings = self.engine.namespaces.bindings.items.len;
     var no_plans: []const Plan = &.{};
     var budget = self.limits.nodes;
     try self.writeContent(header.document, false, &no_plans, &budget);
@@ -861,7 +861,7 @@ fn startKnown(self: *Writer, name: []const u8, attrs: []const model.Attribute, r
             try self.engine.startElement(qualified);
         } else try self.engine.startElementTrusted(name);
     } else {
-        const declare = root or (self.root_bindings != self.engine.namespace_bindings.items.len and
+        const declare = root or (self.root_bindings != self.engine.namespaces.bindings.items.len and
             !std.mem.eql(u8, self.engine.namespaceUri("") orelse "", self.namespace_uri));
         try self.engine.startElementTrusted(name);
         if (declare) try self.engine.namespace(null, self.namespace_uri);
@@ -926,7 +926,7 @@ fn writeParam(
     if (budget.* == 0) return try self.limitError(.metadata, .nodes, self.limits.nodes, null);
     budget.* -= 1;
     const may_be_marked = markable != null and self.value_mark != null and self.value_mark.?.offset == null;
-    if (extra == null and !may_be_marked and self.root_bindings == self.engine.namespace_bindings.items.len and
+    if (extra == null and !may_be_marked and self.root_bindings == self.engine.namespaces.bindings.items.len and
         self.engine.emptyElementTrusted(name, fields, &values)) return;
     if (extra) |value| try self.checkParts(.{ std.mem.asBytes(value), value.attributes, value.content });
     const attrs = if (extra) |value| value.attributes else &.{};
