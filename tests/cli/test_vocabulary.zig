@@ -8,37 +8,23 @@ const manifest = @embedFile("pinned_manifest");
 test "[cli] - [vocabulary]: rejects bad arguments and unreadable inputs without creating output" {
     var dir = std.testing.tmpDir(.{ .iterate = true });
     defer dir.cleanup();
-    const executable = try support.toolPath(options.executable);
-    defer std.testing.allocator.free(executable);
     const cases = .{
-        .{ &[_][]const u8{ executable, "generate", "missing", "history", "ms", "uo", "result.zig" }, "vocabulary: FileNotFound\n" },
-        .{ &[_][]const u8{ executable, "candidate", "missing", "ms", "0000000000000000000000000000000000000000", "uo", "0000000000000000000000000000000000000000", "2026-01-01", "result.json" }, "vocabulary: FileNotFound\n" },
-        .{ &[_][]const u8{ executable, "history", "result.json", "psi-ms", "missing.txt" }, "vocabulary: FileNotFound\n" },
-        .{ &[_][]const u8{ executable, "extend", "missing.json", "result.json", "psi-ms", "missing.txt" }, "vocabulary: FileNotFound\n" },
-        .{ &[_][]const u8{ executable, "review", "missing", "ms", "uo" }, "vocabulary: FileNotFound\n" },
-        .{ &[_][]const u8{ executable, "inspect", "missing", "ms", "uo" }, "vocabulary: FileNotFound\n" },
-        .{ &[_][]const u8{ executable, "scan", "missing.mzML" }, "vocabulary: FileNotFound\n" },
+        .{ &[_][]const u8{ "generate", "missing", "history", "ms", "uo", "result.zig" }, "vocabulary: FileNotFound\n" },
+        .{ &[_][]const u8{ "candidate", "missing", "ms", "0000000000000000000000000000000000000000", "uo", "0000000000000000000000000000000000000000", "2026-01-01", "result.json" }, "vocabulary: FileNotFound\n" },
+        .{ &[_][]const u8{ "history", "result.json", "psi-ms", "missing.txt" }, "vocabulary: FileNotFound\n" },
+        .{ &[_][]const u8{ "extend", "missing.json", "result.json", "psi-ms", "missing.txt" }, "vocabulary: FileNotFound\n" },
+        .{ &[_][]const u8{ "review", "missing", "ms", "uo" }, "vocabulary: FileNotFound\n" },
+        .{ &[_][]const u8{ "inspect", "missing", "ms", "uo" }, "vocabulary: FileNotFound\n" },
+        .{ &[_][]const u8{ "scan", "missing.mzML" }, "vocabulary: FileNotFound\n" },
     };
-    inline for (cases) |case| {
-        const result = try support.run(dir.dir, case[0]);
-        defer std.testing.allocator.free(result.stdout);
-        defer std.testing.allocator.free(result.stderr);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
-        try std.testing.expectEqualStrings("", result.stdout);
-        try std.testing.expectEqualStrings(case[1], result.stderr);
-    }
-    const invalid = try support.run(dir.dir, &.{ executable, "fetch" });
-    defer std.testing.allocator.free(invalid.stdout);
-    defer std.testing.allocator.free(invalid.stderr);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, invalid.term);
-    try std.testing.expectEqualStrings("", invalid.stdout);
-    try std.testing.expectEqualStrings("usage: zig build vocabulary -- inspect|review MANIFEST.json PSI-MS.obo UO.obo\n" ++
+    inline for (cases) |case| try support.expectRun(dir.dir, options.executable, case[0], 1, "", case[1]);
+    try support.expectRun(dir.dir, options.executable, &.{"fetch"}, 1, "", "usage: zig build vocabulary -- inspect|review MANIFEST.json PSI-MS.obo UO.obo\n" ++
         "       zig build vocabulary -- candidate MANIFEST.json PSI-MS.obo PSI-MS-COMMIT UO.obo UO-COMMIT DATE OUTPUT.json\n" ++
         "       zig build vocabulary -- history OUTPUT.json KEY LIST.txt [KEY LIST.txt ...]\n" ++
         "       zig build vocabulary -- extend HISTORY.json OUTPUT.json KEY LIST.txt [KEY LIST.txt ...]\n" ++
         "       zig build vocabulary -- generate MANIFEST.json HISTORY.json PSI-MS.obo UO.obo OUTPUT.zig\n" ++
         "       zig build vocabulary -- scan FILE.mzML [FILE.mzML ...]\n" ++
-        "vocabulary: InvalidArguments\n", invalid.stderr);
+        "vocabulary: InvalidArguments\n");
     var entries = dir.dir.iterate();
     try std.testing.expectEqual(null, try entries.next(std.testing.io));
 }
@@ -46,8 +32,6 @@ test "[cli] - [vocabulary]: rejects bad arguments and unreadable inputs without 
 test "[cli] - [vocabulary scan]: reports source metadata, with or without CV declarations, without modifying the file" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    const executable = try support.toolPath(options.executable);
-    defer std.testing.allocator.free(executable);
     const cases = .{
         .{ @embedFile("empty_run"), "{\"format_version\":3,\"kind\":\"declaration\",\"resource\":\"input.mzML\",\"accession\":\"MS\",\"before\":{\"id\":\"MS\",\"full_name\":\"PSI-MS\",\"uri\":\"urn:test\",\"version\":null},\"after\":{\"resource\":\"psi-ms\",\"used_version\":\"{VERSION}\",\"version_relationship\":\"absent\",\"unrecognized_uri\":true,\"unrecognized_name\":false}}\n" ++
             "{\"format_version\":3,\"kind\":\"term\",\"resource\":\"input.mzML\",\"accession\":\"X:unknown\\tµ < & \\\"\",\"before\":null,\"after\":{\"occurrences\":1,\"unknown\":true,\"obsolete\":false,\"stale_name\":false,\"former_name\":false,\"unit_disallowed\":false}}\n" ++
@@ -56,17 +40,12 @@ test "[cli] - [vocabulary scan]: reports source metadata, with or without CV dec
     };
     inline for (cases) |case| {
         try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzML", .data = case[0] });
-        const result = try support.run(dir.dir, &.{ executable, "scan", "input.mzML" });
-        defer std.testing.allocator.free(result.stdout);
-        defer std.testing.allocator.free(result.stderr);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
-        try std.testing.expectEqualStrings("", result.stderr);
         const Manifest = struct { resources: []const struct { version: []const u8 } };
         const parsed = try std.json.parseFromSlice(Manifest, std.testing.allocator, manifest, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const expected = try std.mem.replaceOwned(u8, std.testing.allocator, case[1], "{VERSION}", parsed.value.resources[0].version);
         defer std.testing.allocator.free(expected);
-        try std.testing.expectEqualStrings(expected, result.stdout);
+        try support.expectRun(dir.dir, options.executable, &.{ "scan", "input.mzML" }, 0, expected, "");
         var buffer: [2048]u8 = undefined;
         try std.testing.expectEqualStrings(case[0], try dir.dir.readFile(std.testing.io, "input.mzML", &buffer));
     }
@@ -96,10 +75,8 @@ test "[cli] - [vocabulary scan]: appends to an output file that earlier processe
 test "[cli] - [vocabulary scan]: reports where an unreadable file broke and exits with status 1" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    const executable = try support.toolPath(options.executable);
-    defer std.testing.allocator.free(executable);
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzML", .data = "<mzML xmlns='http://psi.hupo.org/ms/mzml'><run><broken" });
-    const result = try support.run(dir.dir, &.{ executable, "scan", "input.mzML" });
+    const result = try support.run(dir.dir, options.executable, &.{ "scan", "input.mzML" });
     defer std.testing.allocator.free(result.stdout);
     defer std.testing.allocator.free(result.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);

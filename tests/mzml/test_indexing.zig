@@ -383,12 +383,9 @@ test "[integration] - [mzML indexed decoding]: selects arrays and records withou
     };
     const allocator = std.testing.allocator;
     const bytes = @embedFile("data/writer_indexed.mzML");
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "selected.mzML", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, bytes);
-    for ([_]mzml.IndexedReader.Source{ .{ .bytes = bytes }, .{ .file = .{ .handle = file, .io = std.testing.io } } }) |source| {
+    var file = try support.TempFile.init(bytes);
+    defer file.deinit();
+    for ([_]mzml.IndexedReader.Source{ .{ .bytes = bytes }, file.source() }) |source| {
         for (std.enums.values(mzml.IndexedReader.Policy)) |policy| {
             var selection: Selection = .{};
             var index = try mzml.IndexedReader.build(allocator, source, .{
@@ -414,7 +411,7 @@ test "[integration] - [mzML indexed decoding]: selects arrays and records withou
                     else
                         try index.atDecoded(allocator, expected.node.kind, expected.index.?, &output)).?;
                     defer actual.deinit();
-                    try support.expectDecodedNode(expected.node, actual.value.node);
+                    try support.expectDecodedNode(expected.node, actual.value.node, .dropped);
                     try std.testing.expectEqual(@as(usize, 1), output.len());
                     const decoded = output.get(0).?;
                     try std.testing.expectEqual(@as(usize, 1), decoded.source_position);
@@ -454,13 +451,10 @@ test "[integration] - [mzML index]: keeps lookup ordinals separate from source i
             offset = start + "index=\"".len;
             if (missing) @memcpy(bytes[start..][0..5], "other") else bytes[offset] = '9';
         }
-        var directory = std.testing.tmpDir(.{});
-        defer directory.cleanup();
-        const file = try directory.dir.createFile(std.testing.io, "indexes.mzML", .{ .read = true });
-        defer file.close(std.testing.io);
-        try file.writeStreamingAll(std.testing.io, bytes);
+        var file = try support.TempFile.init(bytes);
+        defer file.deinit();
 
-        for ([_]mzml.IndexedReader.Source{ .{ .bytes = bytes }, .{ .file = .{ .handle = file, .io = std.testing.io } } }) |source| {
+        for ([_]mzml.IndexedReader.Source{ .{ .bytes = bytes }, file.source() }) |source| {
             for (std.enums.values(mzml.IndexedReader.Policy)) |policy| {
                 var index = try mzml.IndexedReader.build(allocator, source, .{ .policy = policy });
                 defer index.deinit();
@@ -506,8 +500,6 @@ test "[integration] - [mzML index]: traverses entries without trusting declared 
     const empty_spectra = support.HEADER ++ "<spectrumList count='0' defaultDataProcessingRef='dp'></spectrumList>" ++
         "<chromatogramList count='1' defaultDataProcessingRef='dp'><chromatogram id='tic' index='0' defaultArrayLength='1'>" ++
         support.ARRAYS ++ "</chromatogram></chromatogramList></run></mzML>";
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
     for ([_][]const u8{ empty_spectra, support.DOCUMENT }, 0..) |plain, spectra| {
         for ([_]?u8{ '0', '9', null }) |count| {
             var sink: std.Io.Writer.Allocating = .init(allocator);
@@ -519,10 +511,9 @@ test "[integration] - [mzML index]: traverses entries without trusting declared 
                 offset = start + "count=\"".len;
                 if (count) |value| bytes[offset] = value else @memcpy(bytes[start..][0..5], "total");
             }
-            const file = try directory.dir.createFile(std.testing.io, "counts.mzML", .{ .read = true });
-            defer file.close(std.testing.io);
-            try file.writeStreamingAll(std.testing.io, bytes);
-            for ([_]mzml.IndexedReader.Source{ .{ .bytes = bytes }, .{ .file = .{ .handle = file, .io = std.testing.io } } }) |source| {
+            var file = try support.TempFile.init(bytes);
+            defer file.deinit();
+            for ([_]mzml.IndexedReader.Source{ .{ .bytes = bytes }, file.source() }) |source| {
                 for (std.enums.values(mzml.IndexedReader.Policy)) |policy| {
                     var index = try mzml.IndexedReader.build(allocator, source, .{ .policy = policy });
                     defer index.deinit();
@@ -558,17 +549,14 @@ test "[integration] - [mzML index]: decodes explicit array lengths without a rec
     var sink: std.Io.Writer.Allocating = .init(allocator);
     defer sink.deinit();
     try support.rewriteDocument(allocator, plain, &sink.writer, true);
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "lengths.mzML", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, sink.written());
+    var file = try support.TempFile.init(sink.written());
+    defer file.deinit();
     const Selection = struct {
         fn select(_: ?*anyopaque, view: mzml.StreamReader.Selection) mzml.model.MetadataError!mzml.StreamReader.Payload {
             return if (view.position == 1) .retain else .skip;
         }
     };
-    for ([_]mzml.IndexedReader.Source{ .{ .bytes = sink.written() }, .{ .file = .{ .handle = file, .io = std.testing.io } } }) |source| {
+    for ([_]mzml.IndexedReader.Source{ .{ .bytes = sink.written() }, file.source() }) |source| {
         for (std.enums.values(mzml.IndexedReader.Policy)) |policy| {
             for ([_]bool{ false, true }) |selected| {
                 var index = try mzml.IndexedReader.build(allocator, source, .{
@@ -720,17 +708,14 @@ test "[failure] - [mzML indexed lookup]: checks the source once before reading a
         }
     };
     const allocator = std.testing.allocator;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "decoded.mzML", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, @embedFile("data/writer_indexed.mzML"));
+    var file = try support.TempFile.init(@embedFile("data/writer_indexed.mzML"));
+    defer file.deinit();
     var source: Source = .{};
     var vtable = std.Io.failing.vtable.*;
     vtable.fileStat = Source.stat;
     vtable.fileReadPositional = Source.read;
     const io: std.Io = .{ .userdata = &source, .vtable = &vtable };
-    var index = try mzml.IndexedReader.build(allocator, .{ .file = .{ .handle = file, .io = io } }, .{ .policy = .open_embedded });
+    var index = try mzml.IndexedReader.build(allocator, .{ .file = .{ .handle = file.handle, .io = io } }, .{ .policy = .open_embedded });
     defer index.deinit();
     var output = mzml.DecodedArrays.init(allocator, .{});
     defer output.deinit();
@@ -939,12 +924,9 @@ test "[integration] - [mzML index]: reads Latin-1 offsets and rewrites metadata 
     try source.writer.print("<indexList count='1'><index name='spectrum'>" ++
         "<offset idRef='scan=\xe9'>{d}</offset><offset idRef='scan=\xff'>{d}</offset>" ++
         "</index></indexList><indexListOffset>{d}</indexListOffset><fileChecksum/></indexedmzML>", .{ offsets[0], offsets[1], index_offset });
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "latin1.mzML", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, source.written());
-    for ([_]mzml.IndexedReader.Source{ .{ .bytes = source.written() }, .{ .file = .{ .handle = file, .io = std.testing.io } } }) |input| {
+    var file = try support.TempFile.init(source.written());
+    defer file.deinit();
+    for ([_]mzml.IndexedReader.Source{ .{ .bytes = source.written() }, file.source() }) |input| {
         for (std.enums.values(mzml.IndexedReader.Policy)) |policy| {
             var index = try mzml.IndexedReader.build(allocator, input, .{ .policy = policy });
             defer index.deinit();
@@ -1226,8 +1208,6 @@ test "[failure] - [mzML index]: opening reports read failures and truncation at 
         }
     };
     const allocator = std.testing.allocator;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
     for ([_]?std.builtin.Endian{ null, .little, .big }) |endian| {
         const width: usize = if (endian != null) 2 else 1;
         const document = try support.indentedDocument(allocator, endian, true, 1);
@@ -1235,9 +1215,8 @@ test "[failure] - [mzML index]: opening reports read failures and truncation at 
         const bytes = document.bytes;
         const spectrum_start = document.spectrum_start;
         const index_start = document.index_start;
-        const file = try directory.dir.createFile(std.testing.io, "opening.mzML", .{ .read = true });
-        defer file.close(std.testing.io);
-        try file.writeStreamingAll(std.testing.io, bytes);
+        var file = try support.TempFile.init(bytes);
+        defer file.deinit();
         var vtable = std.Io.failing.vtable.*;
         vtable.fileStat = FailedRead.stat;
         vtable.fileReadPositional = FailedRead.read;
@@ -1247,14 +1226,14 @@ test "[failure] - [mzML index]: opening reports read failures and truncation at 
                 var name: [2]u8 = .{ damaged, 0 };
                 if (endian) |order| std.mem.writeInt(u16, &name, damaged, order);
                 const damage_offset = start + "\r\n \t<".len * width;
-                if (malformed) try file.writePositionalAll(std.testing.io, name[0..width], damage_offset);
+                if (malformed) try file.handle.writePositionalAll(std.testing.io, name[0..width], damage_offset);
                 for ([_]bool{ false, true }) |truncated| {
                     var failure: FailedRead = .{ .start = start, .stop = start + 65536, .truncated = truncated };
                     const io: std.Io = .{ .userdata = &failure, .vtable = &vtable };
                     const expected = if (malformed)
                         (if (start == index_start) error.InvalidIndex else error.InvalidStructure)
                     else if (truncated) error.TruncatedSource else error.InputOutput;
-                    const source: mzml.IndexedReader.Source = .{ .file = .{ .handle = file, .io = io } };
+                    const source: mzml.IndexedReader.Source = .{ .file = .{ .handle = file.handle, .io = io } };
                     const report = try support.refusedBuild(expected, source, .{ .policy = .open_embedded });
                     try std.testing.expectEqual(expected, report.code);
                     try std.testing.expectEqual(.open_index, report.operation);
@@ -1264,10 +1243,10 @@ test "[failure] - [mzML index]: opening reports read failures and truncation at 
                     } else try std.testing.expectEqual(null, report.location);
                     try std.testing.expectEqual(!malformed, failure.failed);
                 }
-                try file.writePositionalAll(std.testing.io, bytes[damage_offset..][0..width], damage_offset);
+                try file.handle.writePositionalAll(std.testing.io, bytes[damage_offset..][0..width], damage_offset);
             }
         }
-        var opened = try mzml.IndexedReader.build(allocator, .{ .file = .{ .handle = file, .io = std.testing.io } }, .{});
+        var opened = try mzml.IndexedReader.build(allocator, file.source(), .{});
         defer opened.deinit();
         var failure: FailedRead = .{ .start = spectrum_start, .stop = spectrum_start + 65536, .truncated = false };
         opened.source.file.io = .{ .userdata = &failure, .vtable = &vtable };
@@ -1612,14 +1591,11 @@ test "[failure] - [mzML index]: rejects unusable and truncated indexes without r
 }
 
 test "[integration] - [mzML index]: builds plain files explicitly and rejects changed file sources" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "plain.mzML", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, support.DOCUMENT);
+    var file = try support.TempFile.init(support.DOCUMENT);
+    defer file.deinit();
     var index = try mzml.IndexedReader.build(
         std.testing.allocator,
-        .{ .file = .{ .handle = file, .io = std.testing.io } },
+        file.source(),
         .{ .policy = .rebuild },
     );
     defer index.deinit();
@@ -1628,7 +1604,7 @@ test "[integration] - [mzML index]: builds plain files explicitly and rejects ch
     try std.testing.expectEqualStrings("native=a&b", record.value.id);
     try std.testing.expectEqual(null, try index.byId(std.testing.allocator, "absent"));
     try std.testing.expectEqual(null, try index.at(std.testing.allocator, .spectrum, 100));
-    try file.setLength(std.testing.io, support.DOCUMENT.len - 1);
+    try file.handle.setLength(std.testing.io, support.DOCUMENT.len - 1);
     try std.testing.expectError(error.StaleSource, index.byId(std.testing.allocator, "native=a&b"));
     try std.testing.expectError(error.StaleSource, index.byId(std.testing.allocator, "absent"));
     try std.testing.expectError(error.StaleSource, index.at(std.testing.allocator, .spectrum, 0));
@@ -1657,13 +1633,10 @@ test "[failure] - [mzML indexed lookup]: checks the source after array selection
             return .skip;
         }
     };
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "changing.mzML", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, support.DOCUMENT);
-    var selection: Selection = .{ .file = file };
-    var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .file = .{ .handle = file, .io = std.testing.io } }, .{
+    var file = try support.TempFile.init(support.DOCUMENT);
+    defer file.deinit();
+    var selection: Selection = .{ .file = file.handle };
+    var index = try mzml.IndexedReader.build(std.testing.allocator, file.source(), .{
         .policy = .rebuild,
         .reader = .{ .array_selector = .{ .user_data = &selection, .select = Selection.select } },
     });
@@ -1807,10 +1780,7 @@ test "[property] - [mzML indexed writer]: preserves IDs and offsets across index
         fn write(allocator: std.mem.Allocator, sink: *std.Io.Writer, counts: [2]usize, duplicate: bool) !void {
             var writer = try mzml.Writer.initIndexed(allocator, sink, .{}, .{});
             defer writer.deinit();
-            try writer.writeHeader(.{
-                .document = .{ .kind = .mzml, .attributes = &.{.{ .name = "version", .value = "1.1.0" }} },
-                .run = .{ .kind = .run },
-            });
+            try writer.writeHeader(support.BARE_HEADER);
             for ([_]mzml.model.Kind{ .spectrum, .chromatogram }, counts) |kind, count| {
                 if (count == 0) continue;
                 try writer.beginList(if (kind == .spectrum) .spectrum_list else .chromatogram_list, count, "dp");
@@ -1929,10 +1899,7 @@ test "[fuzz] - [mzML index]: mutated indexes open, look up, or fail with a docum
 fn writeTemplated(allocator: std.mem.Allocator, sink: *std.Io.Writer, count: usize, indexed: bool) !void {
     var writer = try support.startWriter(allocator, sink, indexed);
     defer writer.deinit();
-    try writer.writeHeader(.{
-        .document = .{ .kind = .mzml, .attributes = &.{.{ .name = "version", .value = "1.1.0" }} },
-        .run = .{ .kind = .run },
-    });
+    try writer.writeHeader(support.BARE_HEADER);
     try writer.beginList(.spectrum_list, count, "dp");
     for (0..count) |position| {
         var id: [64]u8 = undefined;
@@ -2007,10 +1974,7 @@ test "[property] - [mzML index]: wrong counts and uneven entries change what is 
         defer written.deinit();
         var writer = try mzml.Writer.initIndexed(allocator, &written.writer, .{}, .{});
         defer writer.deinit();
-        try writer.writeHeader(.{
-            .document = .{ .kind = .mzml, .attributes = &.{.{ .name = "version", .value = "1.1.0" }} },
-            .run = .{ .kind = .run },
-        });
+        try writer.writeHeader(support.BARE_HEADER);
         const count = 700;
         try writer.beginList(.spectrum_list, count, "dp");
         for (0..count) |position| {
@@ -2067,10 +2031,7 @@ test "[property] - [mzML indexed writer]: the index holds little room for record
     var sink: std.Io.Writer.Discarding = .init(&.{});
     var writer = try mzml.Writer.initIndexed(std.testing.allocator, &sink.writer, .{}, .{});
     defer writer.deinit();
-    try writer.writeHeader(.{
-        .document = .{ .kind = .mzml, .attributes = &.{.{ .name = "version", .value = "1.1.0" }} },
-        .run = .{ .kind = .run },
-    });
+    try writer.writeHeader(support.BARE_HEADER);
     try writer.beginList(.spectrum_list, count, "dp");
     for (0..count) |i| {
         var text: [2][32]u8 = undefined;
@@ -2109,13 +2070,10 @@ test "[property] - [mzML index]: opening a small indexed file holds one small re
     defer document.deinit();
     try support.rewriteDocument(allocator, support.DOCUMENT, &document.writer, true);
     try std.testing.expect(document.written().len < 8 * 1024);
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "small.mzML", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, document.written());
+    var file = try support.TempFile.init(document.written());
+    defer file.deinit();
     var tracker: support.PeakAllocator = .{ .child = allocator };
-    var index = try mzml.IndexedReader.build(tracker.allocator(), .{ .file = .{ .handle = file, .io = std.testing.io } }, .{});
+    var index = try mzml.IndexedReader.build(tracker.allocator(), file.source(), .{});
     defer index.deinit();
     try std.testing.expect(tracker.peak < 56 * 1024);
     try std.testing.expect(tracker.held < 24 * 1024);
@@ -2132,10 +2090,7 @@ test "[failure] - [mzML indexed writer]: a declared count reserves memory for a 
     var sink: std.Io.Writer.Discarding = .init(&.{});
     var writer = try mzml.Writer.initIndexed(tracker.allocator(), &sink.writer, .{}, .{});
     defer writer.deinit();
-    try writer.writeHeader(.{
-        .document = .{ .kind = .mzml, .attributes = &.{.{ .name = "version", .value = "1.1.0" }} },
-        .run = .{ .kind = .run },
-    });
+    try writer.writeHeader(support.BARE_HEADER);
     try writer.beginList(.spectrum_list, std.math.maxInt(usize) - 1, "dp");
     try writer.writeRecord(.{ .kind = .spectrum, .attributes = &.{
         .{ .name = "id", .value = "s" },
@@ -2280,13 +2235,10 @@ fn openAndRead(file: std.Io.File) !void {
 }
 
 test "[edge] - [mzML index]: opens an indexed file on a thread with a 256 KiB stack" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "stack.mzML", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, @embedFile("data/writer_indexed.mzML"));
+    var file = try support.TempFile.init(@embedFile("data/writer_indexed.mzML"));
+    defer file.deinit();
     var outcome: anyerror!void = {};
-    const thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, openOnThread, .{ file, &outcome });
+    const thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, openOnThread, .{ file.handle, &outcome });
     thread.join();
     try outcome;
 }

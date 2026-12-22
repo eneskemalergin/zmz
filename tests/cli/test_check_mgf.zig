@@ -3,7 +3,6 @@
 const std = @import("std");
 const options = @import("check_test_options");
 const support = @import("support.zig");
-const run = support.run;
 
 const MALFORMED_VALUES =
     "COM=checker fixture\n" ++
@@ -15,17 +14,10 @@ test "[cli] - [check-mgf]: counts malformed values, names the first, and checks 
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mgf", .data = MALFORMED_VALUES });
-    const executable = try support.toolPath(options.executable);
-    defer std.testing.allocator.free(executable);
-    const result = try run(dir.dir, &.{ executable, "input.mgf" });
-    defer std.testing.allocator.free(result.stdout);
-    defer std.testing.allocator.free(result.stderr);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
-    try std.testing.expectEqualStrings("", result.stderr);
-    try std.testing.expectEqualStrings("input.mgf: blocks=2 peaks=3 lookups=2 copy=exact\n" ++
+    try support.expectRun(dir.dir, options.executable, &.{"input.mgf"}, 0, "input.mgf: blocks=2 peaks=3 lookups=2 copy=exact\n" ++
         "values: titles=2 precursors=2 charges=2 retention_times=1 scans=0 invalid_values=2" ++
         " fragment_charges=1 unread_third_columns=1\n" ++
-        "first invalid value: [ZMZ0013] interpret: value cannot be interpreted (InvalidValue); line=5; input_byte=61; field=charge\n", result.stdout);
+        "first invalid value: [ZMZ0013] interpret: value cannot be interpreted (InvalidValue); line=5; input_byte=61; field=charge\n", "");
 }
 
 const OUT_OF_ORDER_VALUES =
@@ -35,17 +27,10 @@ test "[cli] - [check-mgf]: names the first malformed value in the file, reads a 
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "many.mgf", .data = OUT_OF_ORDER_VALUES });
-    const executable = try support.toolPath(options.executable);
-    defer std.testing.allocator.free(executable);
-    const result = try run(dir.dir, &.{ executable, "many.mgf" });
-    defer std.testing.allocator.free(result.stdout);
-    defer std.testing.allocator.free(result.stderr);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
-    try std.testing.expectEqualStrings("", result.stderr);
-    try std.testing.expectEqualStrings("many.mgf: blocks=1 peaks=1 lookups=1 copy=exact\n" ++
+    try support.expectRun(dir.dir, options.executable, &.{"many.mgf"}, 0, "many.mgf: blocks=1 peaks=1 lookups=1 copy=exact\n" ++
         "values: titles=1 precursors=0 charges=65 retention_times=0 scans=0 invalid_values=2" ++
         " fragment_charges=0 unread_third_columns=1\n" ++
-        "first invalid value: [ZMZ0013] interpret: value cannot be interpreted (InvalidValue); line=3; input_byte=22; field=scans\n", result.stdout);
+        "first invalid value: [ZMZ0013] interpret: value cannot be interpreted (InvalidValue); line=3; input_byte=22; field=scans\n", "");
 }
 
 test "[cli] - [check-mgf]: stops at a file it cannot read, names it with the line, and rejects a call without files" {
@@ -53,27 +38,10 @@ test "[cli] - [check-mgf]: stops at a file it cannot read, names it with the lin
     defer dir.cleanup();
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mgf", .data = MALFORMED_VALUES });
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "nested.mgf", .data = "BEGIN IONS\nTITLE=a\nBEGIN IONS\nEND IONS\n" });
-    const executable = try support.toolPath(options.executable);
-    defer std.testing.allocator.free(executable);
-    const missing = try run(dir.dir, &.{ executable, "missing.mgf", "input.mgf" });
-    defer std.testing.allocator.free(missing.stdout);
-    defer std.testing.allocator.free(missing.stderr);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, missing.term);
-    try std.testing.expectEqualStrings("", missing.stdout);
-    try std.testing.expectEqualStrings("missing.mgf: FileNotFound\n", missing.stderr);
-
-    const nested = try run(dir.dir, &.{ executable, "nested.mgf" });
-    defer std.testing.allocator.free(nested.stdout);
-    defer std.testing.allocator.free(nested.stderr);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, nested.term);
-    try std.testing.expectEqualStrings("nested.mgf: InvalidStructure\n" ++
-        "[ZMZ0012] read: structure cannot be processed (InvalidStructure); line=3; input_byte=19\n", nested.stderr);
-
-    const usage = try run(dir.dir, &.{executable});
-    defer std.testing.allocator.free(usage.stdout);
-    defer std.testing.allocator.free(usage.stderr);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, usage.term);
-    try std.testing.expectEqualStrings("usage: zig build check-mgf -- FILE.mgf [FILE.mgf ...]\n", usage.stderr);
+    try support.expectRun(dir.dir, options.executable, &.{ "missing.mgf", "input.mgf" }, 1, "", "missing.mgf: FileNotFound\n");
+    try support.expectRun(dir.dir, options.executable, &.{"nested.mgf"}, 1, "", "nested.mgf: InvalidStructure\n" ++
+        "[ZMZ0012] read: structure cannot be processed (InvalidStructure); line=3; input_byte=19\n");
+    try support.expectRun(dir.dir, options.executable, &.{}, 1, "", "usage: zig build check-mgf -- FILE.mgf [FILE.mgf ...]\n");
 }
 
 test "[cli] - [check-mgf]: reads a gzip file without an index, and names a cut one's line" {
@@ -81,14 +49,12 @@ test "[cli] - [check-mgf]: reads a gzip file without an index, and names a cut o
     defer dir.cleanup();
     const file = try support.gzipped(MALFORMED_VALUES);
     defer std.testing.allocator.free(file);
-    const executable = try support.toolPath(options.executable);
-    defer std.testing.allocator.free(executable);
     for ([_][3][]const u8{
         .{ file, "a.gz: blocks=2 peaks=3 lookups=0 copy=exact\n", "" },
         .{ file[0 .. file.len - 8], "", "a.gz: ReadFailed\n[ZMZ0034] read: compressed input is damaged (TruncatedInput); line=" },
     }) |case| {
         try dir.dir.writeFile(std.testing.io, .{ .sub_path = "a.gz", .data = case[0] });
-        const result = try run(dir.dir, &.{ executable, "a.gz" });
+        const result = try support.run(dir.dir, options.executable, &.{"a.gz"});
         defer std.testing.allocator.free(result.stdout);
         defer std.testing.allocator.free(result.stderr);
         try std.testing.expectEqual(std.process.Child.Term{ .exited = @intFromBool(case[2].len != 0) }, result.term);

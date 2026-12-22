@@ -146,13 +146,16 @@ test "[edge] - [mzML scientific metadata]: reads mzML 1.0 flags from the spectru
         const flag: Entries = &.{.{ .cv = .{ .accession = pair[0] } }};
         const opposite: Entries = &.{.{ .cv = .{ .accession = pair[1] } }};
         const none: Entries = &.{};
-        const agreeing = [_][3]Entries{
-            .{ flag, none, none },
-            .{ none, flag, none },
-            .{ none, none, flag },
-            .{ flag, flag, flag },
-        };
-        for (agreeing) |placed| {
+        for ([_]struct { [3]Entries, bool }{
+            .{ .{ flag, none, none }, true },
+            .{ .{ none, flag, none }, true },
+            .{ .{ none, none, flag }, true },
+            .{ .{ flag, flag, flag }, true },
+            .{ .{ flag, opposite, none }, false },
+            .{ .{ none, flag, opposite }, false },
+            .{ .{ opposite, none, flag }, false },
+        }) |case| {
+            const placed, const agree = case;
             const scan = [_]model.Node{.{ .kind = .scan, .params = placed[2] }};
             const description = [_]model.Node{.{ .kind = .spectrum_description, .params = placed[1], .children = &scan }};
             const record: model.Record = .{
@@ -161,23 +164,8 @@ test "[edge] - [mzML scientific metadata]: reads mzML 1.0 flags from the spectru
                 .index = 0,
                 .default_array_length = 0,
             };
-            try std.testing.expectEqual(pair[3], (try pair[2](record, &.{})).?);
-        }
-        const disagreeing = [_][3]Entries{
-            .{ flag, opposite, none },
-            .{ none, flag, opposite },
-            .{ opposite, none, flag },
-        };
-        for (disagreeing) |placed| {
-            const scan = [_]model.Node{.{ .kind = .scan, .params = placed[2] }};
-            const description = [_]model.Node{.{ .kind = .spectrum_description, .params = placed[1], .children = &scan }};
-            const record: model.Record = .{
-                .node = .{ .kind = .spectrum, .params = placed[0], .children = &description },
-                .id = "S1",
-                .index = 0,
-                .default_array_length = 0,
-            };
-            try std.testing.expectError(error.ConflictingParameter, pair[2](record, &.{}));
+            const found = pair[2](record, &.{});
+            if (agree) try std.testing.expectEqual(pair[3], (try found).?) else try std.testing.expectError(error.ConflictingParameter, found);
         }
         const scanless = [_]model.Node{.{ .kind = .spectrum_description, .params = flag }};
         var record: model.Record = .{ .node = .{ .kind = .spectrum, .children = &scanless }, .id = "S1", .index = 0, .default_array_length = 0 };

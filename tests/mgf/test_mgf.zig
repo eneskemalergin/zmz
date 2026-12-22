@@ -446,12 +446,9 @@ test "[failure] - [MGF writing]: a sink failure stops the writer and refuses cha
 
 test "[integration] - [MGF index]: finds blocks by position and title from bytes and files" {
     const source = MATRIX ++ "BEGIN IONS\nTITLE=Spectrum 1\nEND IONS\nBEGIN IONS\nPEPMASS=1\nEND IONS\n";
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "index.mgf", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, source);
-    for ([_]mgf.IndexedReader.Source{ .{ .bytes = source }, .{ .file = .{ .handle = file, .io = std.testing.io } } }) |indexed_source| {
+    var file = try support.TempFile.init(source);
+    defer file.deinit();
+    for ([_]mgf.IndexedReader.Source{ .{ .bytes = source }, file.source() }) |indexed_source| {
         var index = try mgf.IndexedReader.build(std.testing.allocator, indexed_source, .{});
         defer index.deinit();
         try std.testing.expectEqual(@as(usize, 4), index.entryCount());
@@ -615,14 +612,11 @@ test "[failure] - [MGF index]: bounds records and index bytes and reports a chan
     report = try refusedBuild(error.InvalidStructure, .{ .bytes = "END IONS\n" }, .{});
     try std.testing.expectEqual(@as(u64, 1), report.line.?);
 
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "changed.mgf", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, MATRIX);
-    var index = try mgf.IndexedReader.build(std.testing.allocator, .{ .file = .{ .handle = file, .io = std.testing.io } }, .{});
+    var file = try support.TempFile.init(MATRIX);
+    defer file.deinit();
+    var index = try mgf.IndexedReader.build(std.testing.allocator, file.source(), .{});
     defer index.deinit();
-    try file.writeStreamingAll(std.testing.io, "more\n");
+    try file.handle.writeStreamingAll(std.testing.io, "more\n");
     try std.testing.expectError(error.StaleSource, index.at(std.testing.allocator, 0));
 }
 
@@ -699,26 +693,20 @@ test "[failure] - [MGF index]: holds exactly as many blocks as records allows, a
     first.deinit();
     try std.testing.expect(index.diagnostic() == null);
 
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "changed.mgf", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, MATRIX);
-    var on_disk = try mgf.IndexedReader.build(std.testing.allocator, .{ .file = .{ .handle = file, .io = std.testing.io } }, .{});
+    var file = try support.TempFile.init(MATRIX);
+    defer file.deinit();
+    var on_disk = try mgf.IndexedReader.build(std.testing.allocator, file.source(), .{});
     defer on_disk.deinit();
-    try file.writeStreamingAll(std.testing.io, "more\n");
+    try file.handle.writeStreamingAll(std.testing.io, "more\n");
     try std.testing.expectError(error.StaleSource, on_disk.at(std.testing.allocator, 0));
     try std.testing.expectEqual(mgf.Diagnostic.Id.source_changed, on_disk.diagnostic().?.id);
 }
 
 test "[failure] - [MGF index]: checks the source once before reading and once before returning" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "rewritten.mgf", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, MATRIX);
+    var file = try support.TempFile.init(MATRIX);
+    defer file.deinit();
     var source: support.CountingIo = .{};
-    var index = try mgf.IndexedReader.build(std.testing.allocator, .{ .file = .{ .handle = file, .io = source.io() } }, .{});
+    var index = try mgf.IndexedReader.build(std.testing.allocator, .{ .file = .{ .handle = file.handle, .io = source.io() } }, .{});
     defer index.deinit();
 
     for ([_]bool{ false, true }) |by_title| {

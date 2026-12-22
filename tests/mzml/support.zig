@@ -55,6 +55,11 @@ pub const REFERENCED_DOCUMENT = HEADER ++ "<spectrumList count='2' defaultDataPr
     "<precursor spectrumRef='scan=1'><activation/></precursor>" ++ ARRAYS ++
     "</chromatogram></chromatogramList></run></mzML>";
 
+pub const BARE_HEADER: mzml.model.Header = .{
+    .document = .{ .kind = .mzml, .attributes = &.{.{ .name = "version", .value = "1.1.0" }} },
+    .run = .{ .kind = .run },
+};
+
 pub const MZ_OPTIONS: mzml.Builder.ArrayOptions = .{
     .cv_ref = "MS",
     .role = .{ .cv_ref = "MS", .accession = mzml.model.Terms.MZ_ARRAY, .name = "m/z array" },
@@ -88,6 +93,29 @@ pub const PeakAllocator = struct {
         const self: *PeakAllocator = @ptrCast(@alignCast(context));
         self.child.rawFree(memory, alignment, ret_addr);
         self.held -= memory.len;
+    }
+};
+
+pub const TempFile = struct {
+    directory: std.testing.TmpDir,
+    handle: std.Io.File,
+
+    pub fn init(bytes: []const u8) !TempFile {
+        var directory = std.testing.tmpDir(.{});
+        errdefer directory.cleanup();
+        const handle = try directory.dir.createFile(std.testing.io, "file", .{ .read = true });
+        errdefer handle.close(std.testing.io);
+        try handle.writeStreamingAll(std.testing.io, bytes);
+        return .{ .directory = directory, .handle = handle };
+    }
+
+    pub fn deinit(self: *TempFile) void {
+        self.handle.close(std.testing.io);
+        self.directory.cleanup();
+    }
+
+    pub fn source(self: TempFile) mzml.IndexedReader.Source {
+        return .{ .file = .{ .handle = self.handle, .io = std.testing.io } };
     }
 };
 
@@ -395,6 +423,22 @@ pub fn expectNode(expected: mzml.model.Node, actual: mzml.model.Node) !void {
     for (expected.children, actual.children) |a, b| try expectNode(a, b);
 }
 
+pub fn expectSameDocument(expected: []const u8, actual: []const u8) !void {
+    var expected_input = std.Io.Reader.fixed(expected);
+    var a = try mzml.StreamReader.init(std.testing.allocator, &expected_input, .{});
+    defer a.deinit();
+    var actual_input = std.Io.Reader.fixed(actual);
+    var b = try mzml.StreamReader.init(std.testing.allocator, &actual_input, .{});
+    defer b.deinit();
+    const header = try a.readHeader();
+    const other = try b.readHeader();
+    try std.testing.expectEqualStrings(header.namespace_uri, other.namespace_uri);
+    try expectNode(header.document, other.document);
+    try expectNode(header.run, other.run);
+    while (try a.nextRecord()) |record| try expectNode(record.node, (try b.nextRecord()).?.node);
+    try std.testing.expectEqual(null, try b.nextRecord());
+}
+
 pub fn startWriter(allocator: std.mem.Allocator, sink: *std.Io.Writer, indexed: bool) !mzml.Writer {
     return if (indexed) mzml.Writer.initIndexed(allocator, sink, .{}, .{}) else mzml.Writer.init(allocator, sink, .{});
 }
@@ -617,7 +661,7 @@ fn sizeDependentValue(tag: []const u8) !?usize {
     return null;
 }
 
-pub fn expectDecodedNode(expected: mzml.model.Node, actual: mzml.model.Node) !void {
+pub fn expectDecodedNode(expected: mzml.model.Node, actual: mzml.model.Node, texts: enum { dropped, selected }) !void {
     try std.testing.expectEqual(expected.kind, actual.kind);
     try std.testing.expectEqualDeep(expected.attributes, actual.attributes);
     try std.testing.expectEqualDeep(expected.params, actual.params);
@@ -625,9 +669,10 @@ pub fn expectDecodedNode(expected: mzml.model.Node, actual: mzml.model.Node) !vo
     try std.testing.expectEqual(expected.start_offset, actual.start_offset);
     try std.testing.expectEqual(expected.content_offset, actual.content_offset);
     try std.testing.expectEqual(expected.end_offset, actual.end_offset);
-    try std.testing.expectEqualDeep(if (expected.kind == .binary) null else expected.text, actual.text);
+    const dropped = expected.kind == .binary and (texts == .dropped or actual.text == null);
+    try std.testing.expectEqualDeep(if (dropped) null else expected.text, actual.text);
     try std.testing.expectEqual(expected.children.len, actual.children.len);
-    for (expected.children, actual.children) |left, right| try expectDecodedNode(left, right);
+    for (expected.children, actual.children) |left, right| try expectDecodedNode(left, right, texts);
 }
 
 pub fn expectSameValues(expected: mzml.DecodedArrays.Values, actual: mzml.DecodedArrays.Values) !void {
@@ -646,31 +691,32 @@ pub fn expectDecodedRecord(
     actual: mzml.model.Record,
     output: *const mzml.DecodedArrays,
 ) !void {
-    try expectDecodedNode(record.node, actual.node);
+    try expectDecodedNode(record.node, actual.node, .dropped);
     try std.testing.expectEqualStrings(record.id, actual.id);
     try std.testing.expectEqual(record.index, actual.index);
     try std.testing.expectEqual(record.default_array_length, actual.default_array_length);
     try std.testing.expectEqual(record.binaryArrays().len, output.len());
     var arrays = record.arrays(groups);
     var position: usize = 0;
-    while (try arrays.next()) |array| : (position += 1) {
-        const decoded = output.get(position).?;
-        try std.testing.expectEqual(position, decoded.source_position);
-        try std.testing.expectEqualDeep(array.encoding, decoded.encoding);
-        switch (decoded.values) {
-            inline else => |values| {
-                const T = @typeInfo(@TypeOf(values)).pointer.child;
-                const expected = try std.testing.allocator.alloc(T, array.length);
-                defer std.testing.allocator.free(expected);
-                const wire_buffer = try std.testing.allocator.alloc(u8, array.node.child(.binary).?.text.?.len);
-                defer std.testing.allocator.free(wire_buffer);
-                const bound = try mzml.arrays.wireBound(T, array.length, array.encoding.pipeline);
-                const transformed = try std.testing.allocator.alloc(u8, bound);
-                defer std.testing.allocator.free(transformed);
-                _ = try array.decode(T, expected, .{ .wire = wire_buffer, .transformed = transformed });
-                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(values));
-            },
-        }
+    while (try arrays.next()) |array| : (position += 1) try expectDecodedArray(array, position, output.get(position).?);
+}
+
+pub fn expectDecodedArray(array: mzml.model.BinaryArray, position: usize, decoded: mzml.DecodedArrays.Array) !void {
+    try std.testing.expectEqual(position, decoded.source_position);
+    try std.testing.expectEqualDeep(array.encoding, decoded.encoding);
+    switch (decoded.values) {
+        inline else => |values| {
+            const T = @typeInfo(@TypeOf(values)).pointer.child;
+            const expected = try std.testing.allocator.alloc(T, array.length);
+            defer std.testing.allocator.free(expected);
+            const wire_buffer = try std.testing.allocator.alloc(u8, array.node.child(.binary).?.text.?.len);
+            defer std.testing.allocator.free(wire_buffer);
+            const bound = try mzml.arrays.wireBound(T, array.length, array.encoding.pipeline);
+            const transformed = try std.testing.allocator.alloc(u8, bound);
+            defer std.testing.allocator.free(transformed);
+            _ = try array.decode(T, expected, .{ .wire = wire_buffer, .transformed = transformed });
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(values));
+        },
     }
 }
 

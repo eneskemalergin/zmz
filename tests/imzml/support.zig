@@ -165,3 +165,4 @@ pub const Opened = struct {
 };
 
 pub const CountingIo = @import("../mzml/support.zig").CountingIo;
+pub const TempFile = @import("../mzml/support.zig").TempFile;

@@ -322,6 +322,17 @@ test "[failure] - [mzML events]: name the broken rule and where, keep the first 
     }
 }
 
+fn expectFailureAt(bytes: []const u8, expected: anyerror, offset: u64) !void {
+    var input = std.Io.Reader.fixed(bytes);
+    var events = try mzml.Events.init(std.testing.allocator, &input, .{});
+    defer events.deinit();
+    const failure = while (true) {
+        _ = (events.next() catch |err| break err) orelse return error.TestUnexpectedResult;
+    };
+    try std.testing.expectEqual(expected, failure);
+    try std.testing.expectEqual(offset, events.diagnostic().?.location.?.input_event);
+}
+
 test "[failure] - [mzML events]: report a broken encoding at the byte that cannot continue it" {
     const encoded = .{
         .{ "<mzML>ab\xc3(</mzML>", error.InvalidEncoding, 9 },
@@ -339,14 +350,7 @@ test "[failure] - [mzML events]: report a broken encoding at the byte that canno
         .{ "<?xml version='1.0' encoding='UTF-16'?><mzML/>", error.InvalidEncoding, 30 },
     };
     inline for (encoded) |case| {
-        var input = std.Io.Reader.fixed(case[0]);
-        var events = try mzml.Events.init(std.testing.allocator, &input, .{});
-        defer events.deinit();
-        const failure = while (true) {
-            _ = (events.next() catch |err| break err) orelse return error.TestUnexpectedResult;
-        };
-        try std.testing.expectEqual(case[1], failure);
-        try std.testing.expectEqual(@as(u64, case[2]), events.diagnostic().?.location.?.input_event);
+        try expectFailureAt(case[0], case[1], case[2]);
     }
     const utf16 = .{
         .{ "<?xml version='1.0' encoding='ISO-8859-1'?><mzML/>", error.InvalidEncoding, 2 + 30 * 2 },
@@ -365,14 +369,7 @@ test "[failure] - [mzML events]: report a broken encoding at the byte that canno
             };
             std.mem.writeInt(u16, bytes[2 + i * 2 ..][0..2], unit, .little);
         }
-        var input = std.Io.Reader.fixed(&bytes);
-        var events = try mzml.Events.init(std.testing.allocator, &input, .{});
-        defer events.deinit();
-        const failure = while (true) {
-            _ = (events.next() catch |err| break err) orelse return error.TestUnexpectedResult;
-        };
-        try std.testing.expectEqual(case[1], failure);
-        try std.testing.expectEqual(@as(u64, case[2]), events.diagnostic().?.location.?.input_event);
+        try expectFailureAt(&bytes, case[1], case[2]);
     }
 }
 

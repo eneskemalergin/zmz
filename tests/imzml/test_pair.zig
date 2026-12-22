@@ -657,24 +657,19 @@ test "[unit] - [imzML binary file]: reads one array by its place and verifies ea
 test "[failure] - [imzML binary file]: refuses a file that changed since it was opened" {
     var pair = try processedPair(std.testing.allocator);
     defer pair.deinit();
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "pair.ibd", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, pair.ibd.items);
-    const source: imzml.Ibd.Source = .{ .file = .{ .handle = file, .io = std.testing.io } };
-
+    var file = try support.TempFile.init(pair.ibd.items);
+    defer file.deinit();
     var input = std.Io.Reader.fixed(pair.document.items);
-    var reader = try imzml.Reader.init(std.testing.allocator, &input, source, .{});
+    var reader = try imzml.Reader.init(std.testing.allocator, &input, file.source(), .{});
     defer reader.deinit();
     var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
     defer decoded.deinit();
     _ = (try reader.next(&decoded)).?;
     try std.testing.expectEqualSlices(f64, &MZ_A, decoded.get(0).?.values.float64);
-    var ibd = try imzml.Ibd.open(source);
+    var ibd = try imzml.Ibd.open(file.source());
     try ibd.verify(std.testing.allocator, .sha1, &std.fmt.bytesToHex(sha1Of(pair.ibd.items), .lower));
 
-    try file.writeStreamingAll(std.testing.io, "more");
+    try file.handle.writeStreamingAll(std.testing.io, "more");
     try std.testing.expectError(error.StaleSource, reader.next(&decoded));
     try std.testing.expectEqual(@as(usize, 0), decoded.len());
     const report = reader.diagnostic().?;
@@ -692,7 +687,7 @@ test "[failure] - [imzML binary file]: refuses a file that changed since it was 
     };
     try std.testing.expectError(error.StaleSource, ibd.read(place, &decoded));
 
-    const handle: std.Io.File = .{ .handle = directory.dir.handle, .flags = .{ .nonblocking = false } };
+    const handle: std.Io.File = .{ .handle = file.directory.dir.handle, .flags = .{ .nonblocking = false } };
     const not_a_file: imzml.Ibd.Source = .{ .file = .{ .handle = handle, .io = std.testing.io } };
     try std.testing.expectError(error.UnsupportedSource, imzml.Ibd.open(not_a_file));
 }
@@ -700,11 +695,8 @@ test "[failure] - [imzML binary file]: refuses a file that changed since it was 
 test "[failure] - [imzML reading]: checks the binary file once after a record's arrays, and when reading one fails" {
     var pair = try processedPair(std.testing.allocator);
     defer pair.deinit();
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "pair.ibd", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, pair.ibd.items);
+    var file = try support.TempFile.init(pair.ibd.items);
+    defer file.deinit();
     var source: support.CountingIo = .{};
     const io = source.io();
     var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
@@ -713,7 +705,7 @@ test "[failure] - [imzML reading]: checks the binary file once after a record's 
     const Change = enum { none, other_size, cut_short };
     for ([_]Change{ .none, .other_size, .cut_short }) |change| {
         var input = std.Io.Reader.fixed(pair.document.items);
-        var reader = try imzml.Reader.init(std.testing.allocator, &input, .{ .file = .{ .handle = file, .io = io } }, .{});
+        var reader = try imzml.Reader.init(std.testing.allocator, &input, .{ .file = .{ .handle = file.handle, .io = io } }, .{});
         defer reader.deinit();
         _ = try reader.readHeader();
         try std.testing.expectEqual(@as(usize, 1), source.calls);
@@ -721,7 +713,7 @@ test "[failure] - [imzML reading]: checks the binary file once after a record's 
         _ = (try reader.next(null)).?;
         try std.testing.expectEqual(@as(usize, 0), source.calls + source.reads);
         source.restart(if (change == .other_size) 1 else null);
-        if (change == .cut_short) try file.setLength(std.testing.io, 20);
+        if (change == .cut_short) try file.handle.setLength(std.testing.io, 20);
         const result = reader.next(&decoded);
         if (change != .none) {
             try std.testing.expectError(error.StaleSource, result);
@@ -744,17 +736,14 @@ test "[failure] - [imzML reading]: checks the binary file once after a record's 
 test "[failure] - [imzML reading]: reports a read's own failure after a failed checksum verification" {
     var pair = try processedPair(std.testing.allocator);
     defer pair.deinit();
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const file = try directory.dir.createFile(std.testing.io, "pair.ibd", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writeStreamingAll(std.testing.io, pair.ibd.items);
+    var file = try support.TempFile.init(pair.ibd.items);
+    defer file.deinit();
     var input = std.Io.Reader.fixed(pair.document.items);
-    var reader = try imzml.Reader.init(std.testing.allocator, &input, .{ .file = .{ .handle = file, .io = std.testing.io } }, .{});
+    var reader = try imzml.Reader.init(std.testing.allocator, &input, file.source(), .{});
     defer reader.deinit();
     _ = try reader.readHeader();
     try std.testing.expectError(error.ChecksumMismatch, reader.ibd().?.verify(std.testing.allocator, .sha1, "0" ** 40));
-    try file.writeStreamingAll(std.testing.io, "more");
+    try file.handle.writeStreamingAll(std.testing.io, "more");
     var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
     defer decoded.deinit();
     try std.testing.expectError(error.StaleSource, reader.next(&decoded));

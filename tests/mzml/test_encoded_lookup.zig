@@ -8,8 +8,6 @@ test "[integration] - [mzML indexed lookup]: crosses file refills with UTF-16 an
     const allocator = std.testing.allocator;
     const spaces: [65537]u8 = @splat(' ');
     const split = comptime std.mem.indexOf(u8, support.SPECTRUM, "<binary>").? + "<binary>".len;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
     for ([_]usize{ 65534, 65535, 65536, 65537 }) |padding| {
         var source: std.Io.Writer.Allocating = .init(allocator);
         defer source.deinit();
@@ -21,15 +19,14 @@ test "[integration] - [mzML indexed lookup]: crosses file refills with UTF-16 an
             const encoded = try allocator.alloc(u8, if (endian != null) 2 + source.written().len * 2 else source.written().len);
             defer allocator.free(encoded);
             if (endian) |order| support.utf16(encoded, source.written(), order) else @memcpy(encoded, source.written());
-            const file = try directory.dir.createFile(std.testing.io, "refills.mzML", .{ .read = true });
-            defer file.close(std.testing.io);
-            try file.writeStreamingAll(std.testing.io, encoded);
+            var file = try support.TempFile.init(encoded);
+            defer file.deinit();
             for ([_]mzml.StreamReader.Payload{ .retain, .skip }) |payload| {
                 var input = std.Io.Reader.fixed(encoded);
                 var reader = try mzml.StreamReader.init(allocator, &input, .{ .payload = payload });
                 defer reader.deinit();
                 const expected = (try reader.nextRecord()).?;
-                for ([_]mzml.IndexedReader.Source{ .{ .bytes = encoded }, .{ .file = .{ .handle = file, .io = std.testing.io } } }) |indexed_source| {
+                for ([_]mzml.IndexedReader.Source{ .{ .bytes = encoded }, file.source() }) |indexed_source| {
                     var index = try mzml.IndexedReader.build(allocator, indexed_source, .{ .policy = .rebuild, .reader = .{ .payload = payload } });
                     defer index.deinit();
                     const span: usize = @intCast(index.entryAt(0).?.end - index.entryAt(0).?.start);
@@ -62,8 +59,6 @@ test "[integration] - [mzML indexed lookup]: crosses file refills with UTF-16 an
 
 test "[integration] - [mzML index]: opens indented encoded targets and restores list namespaces" {
     const allocator = std.testing.allocator;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
     for ([_]?std.builtin.Endian{ null, .little, .big }) |endian| {
         for ([_]bool{ false, true }) |padded| {
             for (0..2) |spectra| {
@@ -73,10 +68,9 @@ test "[integration] - [mzML index]: opens indented encoded targets and restores 
                 const spectrum_start = document.spectrum_start;
                 const chromatogram_start = document.chromatogram_start;
                 const index_start = document.index_start;
-                const file = try directory.dir.createFile(std.testing.io, "opening.mzML", .{ .read = true });
-                defer file.close(std.testing.io);
-                try file.writeStreamingAll(std.testing.io, bytes);
-                for ([_]mzml.IndexedReader.Source{ .{ .bytes = bytes }, .{ .file = .{ .handle = file, .io = std.testing.io } } }) |indexed_source| {
+                var file = try support.TempFile.init(bytes);
+                defer file.deinit();
+                for ([_]mzml.IndexedReader.Source{ .{ .bytes = bytes }, file.source() }) |indexed_source| {
                     var opened = try mzml.IndexedReader.build(allocator, indexed_source, .{});
                     defer opened.deinit();
                     var rebuilt = try mzml.IndexedReader.build(allocator, .{ .bytes = bytes }, .{ .policy = .rebuild });

@@ -2439,6 +2439,13 @@ fn decodeValue(value: []const u8, index: *usize) WriterError!u21 {
 
 // --- Tests ---
 
+fn inEncoding(buffer: []u8, text: []const u8, encoding: ?std.builtin.Endian) []const u8 {
+    const endian = encoding orelse return text;
+    std.mem.writeInt(u16, buffer[0..2], 0xfeff, endian);
+    for (text, 0..) |byte, i| std.mem.writeInt(u16, buffer[2 + 2 * i ..][0..2], byte, endian);
+    return buffer[0 .. 2 + 2 * text.len];
+}
+
 fn writeBinaryCase(writer: *Writer, wire: []const u8, direct: bool, prefix: []const u8) WriterError!void {
     try writer.startDocument();
     try writer.startElement("binary");
@@ -2584,9 +2591,7 @@ test "[failure] - [mzML XML cursor]: keeps encoding errors distinct from Latin-1
     const declaration = "<?xml version='1.0' encoding='ISO-8859-1'?><mzML/>";
     var bytes: [2 + declaration.len * 2]u8 = undefined;
     for ([_]std.builtin.Endian{ .little, .big }) |endian| {
-        std.mem.writeInt(u16, bytes[0..2], 0xfeff, endian);
-        for (declaration, 0..) |byte, i| std.mem.writeInt(u16, bytes[2 + i * 2 ..][0..2], byte, endian);
-        var input = std.Io.Reader.fixed(&bytes);
+        var input = std.Io.Reader.fixed(inEncoding(&bytes, declaration, endian));
         var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
         defer cursor.deinit();
         try std.testing.expectError(error.InvalidEncoding, cursor.advance(false));
@@ -2629,11 +2634,7 @@ test "[property] - [mzML XML cursor]: preserves qualified names and namespace re
     var utf16: [source.len * 2 + 2]u8 = undefined;
     var buffer: [source.len * 2 + 2]u8 = undefined;
     for ([_]?std.builtin.Endian{ null, .little, .big }) |encoding| {
-        const bytes = if (encoding) |endian| blk: {
-            std.mem.writeInt(u16, utf16[0..2], 0xfeff, endian);
-            for (source, 0..) |byte, index| std.mem.writeInt(u16, utf16[2 + index * 2 ..][0..2], byte, endian);
-            break :blk utf16[0..];
-        } else source;
+        const bytes = inEncoding(&utf16, source, encoding);
         for ([_]usize{ 4, 7, 16, 31, 64, buffer.len }) |size| {
             var input: std.testing.Reader = .init(buffer[0..size], &.{.{ .buffer = bytes }});
             input.artificial_limit = .limited(size);
@@ -2680,11 +2681,7 @@ test "[property] - [mzML XML cursor]: preserves attribute openings across refill
     for ([_][]const u8{ "='", "=\"", " = '", "\t=\r\n\"", "= '" }) |opening| {
         const source = try std.fmt.bufPrint(&utf8, "<mzML xmlns='{s}' a{s}x&amp;y{c}/>", .{ NAMESPACE, opening, opening[opening.len - 1] });
         for ([_]?std.builtin.Endian{ null, .little, .big }) |encoding| {
-            const bytes = if (encoding) |endian| blk: {
-                std.mem.writeInt(u16, utf16[0..2], 0xfeff, endian);
-                for (source, 0..) |byte, index| std.mem.writeInt(u16, utf16[2 + index * 2 ..][0..2], byte, endian);
-                break :blk utf16[0 .. 2 + source.len * 2];
-            } else source;
+            const bytes = inEncoding(&utf16, source, encoding);
             for ([_]usize{ 4, 5, 7, 16, 64, buffer.len }) |size| {
                 var input: std.testing.Reader = .init(buffer[0..size], &.{.{ .buffer = bytes }});
                 input.artificial_limit = .limited(size);
@@ -3117,11 +3114,7 @@ test "[property] - [mzML XML cursor]: ignores only XML whitespace when text is n
     for (cases) |case| {
         const source = try std.fmt.bufPrint(&utf8, "{s}{s}</mzML>", .{ prefix, case.text });
         for ([_]?std.builtin.Endian{ null, .little, .big }) |encoding| {
-            const bytes = if (encoding) |endian| blk: {
-                std.mem.writeInt(u16, utf16[0..2], 0xfeff, endian);
-                for (source, 0..) |byte, index| std.mem.writeInt(u16, utf16[2 + index * 2 ..][0..2], byte, endian);
-                break :blk utf16[0 .. 2 + source.len * 2];
-            } else source;
+            const bytes = inEncoding(&utf16, source, encoding);
             for ([_]usize{ 4, 7, 31, buffer.len }) |size| {
                 var input: std.testing.Reader = .init(buffer[0..size], &.{.{ .buffer = bytes }});
                 var cursor = try Cursor.init(std.testing.allocator, &input.interface, 64, 1024);
@@ -3205,16 +3198,7 @@ test "[unit] - [mzML XML cursor]: gathers text across refills in a buffer no lar
 }
 
 test "[unit] - [mzML XML cursor]: bounds borrowed ordinary text events" {
-    const prefix = "<mzML xmlns='" ++ NAMESPACE ++ "'>";
-    const suffix = "</mzML>";
-    const text_length = TEXT_CHUNK_BYTES + 7;
-    const source = try std.testing.allocator.alloc(u8, prefix.len + text_length + suffix.len);
-    defer std.testing.allocator.free(source);
-    @memcpy(source[0..prefix.len], prefix);
-    @memset(source[prefix.len..][0..text_length], 'A');
-    @memcpy(source[prefix.len + text_length ..], suffix);
-
-    var input = std.Io.Reader.fixed(source);
+    var input = std.Io.Reader.fixed("<mzML xmlns='" ++ NAMESPACE ++ "'>" ++ "A" ** (TEXT_CHUNK_BYTES + 7) ++ "</mzML>");
     var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
     defer cursor.deinit();
     try cursor.advance(false);
@@ -3227,17 +3211,8 @@ test "[unit] - [mzML XML cursor]: bounds borrowed ordinary text events" {
 }
 
 test "[regression] - [mzML XML cursor]: preserves text and attribute boundaries" {
-    const prefix = "<mzML xmlns='" ++ NAMESPACE ++ "' id='a\r\nb' ref='a&#xD;&#xA;b'>";
-    const suffix = "</mzML>";
     const text_length = TEXT_CHUNK_BYTES - 1;
-    const source = try std.testing.allocator.alloc(u8, prefix.len + text_length + 2 + suffix.len);
-    defer std.testing.allocator.free(source);
-    @memcpy(source[0..prefix.len], prefix);
-    @memset(source[prefix.len..][0..text_length], 'A');
-    @memcpy(source[prefix.len + text_length ..][0..2], "\xC2\xB5");
-    @memcpy(source[prefix.len + text_length + 2 ..], suffix);
-
-    var input = std.Io.Reader.fixed(source);
+    var input = std.Io.Reader.fixed("<mzML xmlns='" ++ NAMESPACE ++ "' id='a\r\nb' ref='a&#xD;&#xA;b'>" ++ "A" ** text_length ++ "\xC2\xB5</mzML>");
     var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
     defer cursor.deinit();
     try cursor.advance(false);
@@ -3251,17 +3226,8 @@ test "[regression] - [mzML XML cursor]: preserves text and attribute boundaries"
 }
 
 test "[regression] - [mzML XML cursor]: keeps CDATA codepoints within text chunks" {
-    const prefix = "<mzML xmlns='" ++ NAMESPACE ++ "'><![CDATA[";
-    const suffix = "]]></mzML>";
     const text_length = TEXT_CHUNK_BYTES - 1;
-    const source = try std.testing.allocator.alloc(u8, prefix.len + text_length + 2 + suffix.len);
-    defer std.testing.allocator.free(source);
-    @memcpy(source[0..prefix.len], prefix);
-    @memset(source[prefix.len..][0..text_length], 'A');
-    @memcpy(source[prefix.len + text_length ..][0..2], "\xC2\xB5");
-    @memcpy(source[prefix.len + text_length + 2 ..], suffix);
-
-    var input = std.Io.Reader.fixed(source);
+    var input = std.Io.Reader.fixed("<mzML xmlns='" ++ NAMESPACE ++ "'><![CDATA[" ++ "A" ** text_length ++ "\xC2\xB5]]></mzML>");
     var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
     defer cursor.deinit();
     try cursor.advance(false);
@@ -3640,8 +3606,7 @@ test "[failure] - [mzML XML cursor]: rejects a lone UTF-16 surrogate after the r
     const document = "<mzML xmlns='" ++ NAMESPACE ++ "'/>";
     for ([_]std.builtin.Endian{ .little, .big }) |endian| {
         var bytes: [2 + document.len * 2 + 2]u8 = undefined;
-        std.mem.writeInt(u16, bytes[0..2], 0xfeff, endian);
-        for (document, 0..) |byte, i| std.mem.writeInt(u16, bytes[2 + i * 2 ..][0..2], byte, endian);
+        _ = inEncoding(&bytes, document, endian);
         std.mem.writeInt(u16, bytes[bytes.len - 2 ..][0..2], 0xd800, endian);
         var input = std.Io.Reader.fixed(&bytes);
         var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
