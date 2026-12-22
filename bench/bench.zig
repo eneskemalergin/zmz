@@ -584,32 +584,26 @@ fn rebuild(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
     return checksum.hash.final();
 }
 
-const Target = enum { zlib, linear, zstd, shuffle };
+const Target = enum { zlib, linear, zstd, shuffle_zstd };
 
 fn targetOf(operation: Operation) ?Target {
     return switch (operation) {
         .encode_zlib => .zlib,
         .encode_linear => .linear,
         .encode_zstd => .zstd,
-        .encode_shuffle => .shuffle,
+        .encode_shuffle => .shuffle_zstd,
         else => null,
     };
 }
 
 fn targetEncodings(target: Target) []const mzml.model.Encoding {
     return switch (target) {
-        .zlib => &.{
-            .{ .primitive = .float32, .pipeline = .zlib },
-            .{ .primitive = .float64, .pipeline = .zlib },
-            .{ .primitive = .int32, .pipeline = .zlib },
-            .{ .primitive = .int64, .pipeline = .zlib },
-        },
         .linear => &.{
             .{ .primitive = .float64, .pipeline = .linear },
             .{ .primitive = .float64, .pipeline = .slof },
         },
-        inline .zstd, .shuffle => |compressed| comptime encodings: {
-            const pipeline: mzml.arrays.Pipeline = if (compressed == .zstd) .zstd else .shuffle_zstd;
+        inline else => |compressed| comptime encodings: {
+            const pipeline = @field(mzml.arrays.Pipeline, @tagName(compressed));
             break :encodings &.{
                 .{ .primitive = .float32, .pipeline = pipeline },
                 .{ .primitive = .float64, .pipeline = pipeline },
@@ -622,10 +616,8 @@ fn targetEncodings(target: Target) []const mzml.model.Encoding {
 
 fn encodeOptionsFor(target: Target, role: ?mzml.model.ArrayRole, comptime T: type, values: []const T) !mzml.arrays.EncodeOptions {
     return switch (target) {
-        .zstd => .{ .pipeline = .zstd },
-        .shuffle => .{ .pipeline = .shuffle_zstd },
-        .zlib => .{ .pipeline = .zlib },
         .linear => if (@typeInfo(T) != .float) .{ .pipeline = .zlib } else encodeOptions(if (role == .mz) .linear else .slof, T, values),
+        inline else => |compressed| .{ .pipeline = @field(mzml.arrays.Pipeline, @tagName(compressed)) },
     };
 }
 

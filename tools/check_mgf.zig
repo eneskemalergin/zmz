@@ -137,6 +137,11 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, report:
     return totals;
 }
 
+fn countValues(block: *const mgf.Block, iterator: anytype, count: *usize, totals: *Totals) void {
+    var values = iterator orelse return;
+    while (values.next() catch return totals.invalid(block.diagnostic())) |_| count.* += 1;
+}
+
 fn readValues(
     allocator: std.mem.Allocator,
     block: *const mgf.Block,
@@ -147,20 +152,11 @@ fn readValues(
     charges: *std.ArrayList(i32),
 ) !void {
     if (block.title() != null) totals.titles += 1;
-    {
-        var copy = block.*;
-        var precursors = copy.precursors();
-        while (true) {
-            _ = precursors.next() catch {
-                totals.invalid(copy.diagnostic());
-                break;
-            } orelse break;
-            totals.precursors += 1;
-        }
-    }
+    var copy = block.*;
+    countValues(&copy, @as(?mgf.Block.PrecursorIterator, copy.precursors()), &totals.precursors, totals);
     try charges.resize(allocator, @max(charges.items.len, 64));
     while (true) {
-        var copy = block.*;
+        copy = block.*;
         if (copy.charges(charges.items)) |found| {
             if (found) |values| totals.charges += values.len;
             break;
@@ -172,45 +168,17 @@ fn readValues(
             },
         }
     }
-    {
-        var copy = block.*;
-        if (copy.retentionTimes()) |found| {
-            var times = found;
-            while (true) {
-                _ = (times.next() catch {
-                    totals.invalid(copy.diagnostic());
-                    break;
-                }) orelse break;
-                totals.retention_times += 1;
-            }
-        }
-    }
-    {
-        var copy = block.*;
-        if (copy.scans()) |found| {
-            var scans = found;
-            while (true) {
-                _ = (scans.next() catch {
-                    totals.invalid(copy.diagnostic());
-                    break;
-                }) orelse break;
-                totals.scans += 1;
-            }
-        }
-    }
+    copy = block.*;
+    countValues(&copy, copy.retentionTimes(), &totals.retention_times, totals);
+    copy = block.*;
+    countValues(&copy, copy.scans(), &totals.scans, totals);
     const count = block.peakCount();
     try mz.resize(allocator, count);
     try intensity.resize(allocator, count);
     try charge.resize(allocator, count);
-    {
-        var copy = block.*;
-        const read = copy.readPeaks(.{ .mz = mz.items, .intensity = intensity.items }) catch {
-            totals.invalid(copy.diagnostic());
-            return;
-        };
-        totals.peaks += read;
-    }
-    var copy = block.*;
+    copy = block.*;
+    totals.peaks += copy.readPeaks(.{ .mz = mz.items, .intensity = intensity.items }) catch return totals.invalid(copy.diagnostic());
+    copy = block.*;
     if (copy.readPeaks(.{ .mz = mz.items, .intensity = intensity.items, .charge = charge.items })) |_| {
         for (charge.items) |value| totals.fragment_charges += @intFromBool(value != 0);
     } else |_| totals.unread_third_columns += 1;

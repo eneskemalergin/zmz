@@ -380,9 +380,6 @@ const TermView = struct {
 };
 
 fn view(allocator: std.mem.Allocator, term: Vocabulary.Term) !TermView {
-    var parents: std.ArrayList([]const u8) = .empty;
-    var targets = term.targets("is_a");
-    while (targets.next()) |parent| try parents.append(allocator, parent);
     var relationships: std.ArrayList(RelationView) = .empty;
     var edges = term.relationships();
     while (edges.next()) |edge| try relationships.append(allocator, .{ .kind = edge.kind, .target = edge.target.id, .modifiers = edge.modifiers });
@@ -395,7 +392,7 @@ fn view(allocator: std.mem.Allocator, term: Vocabulary.Term) !TermView {
         .alternate_ids = try collect(allocator, []const u8, term.alternateIds()),
         .replaced_by = try collect(allocator, []const u8, term.replacedBy()),
         .consider = try collect(allocator, []const u8, term.consider()),
-        .parents = parents.items,
+        .parents = try collect(allocator, []const u8, term.targets("is_a")),
         .relationships = relationships.items,
         .xrefs = try collect(allocator, Vocabulary.Text, term.xrefs()),
         .subsets = try collect(allocator, []const u8, term.subsets()),
