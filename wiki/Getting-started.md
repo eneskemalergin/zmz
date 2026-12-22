@@ -7,10 +7,10 @@ Your first program reads the mzML standard's own sample file: six records in 25 
 ```sh
 mkdir spectra && cd spectra
 zig init --minimal
-zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.4.0
+zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.5.0
 ```
 
-`zig fetch` downloads zmz 0.4.0, and writes its address and content hash into `build.zig.zon`. zlib and Zstandard come with it, from [zipir](https://github.com/eneskemalergin/zipir), a Zig package pinned the same way.
+`zig fetch` downloads zmz 0.5.0, and writes its address and content hash into `build.zig.zon`. zlib and Zstandard come with it, from [zipir](https://github.com/eneskemalergin/zipir), a Zig package pinned the same way.
 
 > [!TIP]
 > Always fetch a release tag, as above. Without one, `zig fetch` takes whatever the default branch holds that day. To upgrade, run the same command with the newer tag.

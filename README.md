@@ -53,7 +53,7 @@ New here? [Getting started](https://github.com/eneskemalergin/zmz/wiki/Getting-s
 zmz needs Zig 0.16.0 and nothing else; zlib and Zstandard come from [zipir](https://github.com/eneskemalergin/zipir), fetched by hash.
 
 ```sh
-zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.4.0
+zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.5.0
 ```
 
 Then import the module in `build.zig`:

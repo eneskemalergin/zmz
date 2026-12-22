@@ -2,48 +2,49 @@
 
 # Changelog
 
-All notable changes to zmz are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Each version starts with a short release summary, followed by user-visible changes grouped by area. Until 1.0, any version may change the API, and every breaking change is listed under its version.
+All notable changes to zmz are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Until 1.0, any version may change the API.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+zmz reads and writes gzipped mzML and MGF files, takes less time to read, copy, and write plain ones, and needs less memory for indexes. Values and written files are the same as with 0.4.0. Some files that 0.4.0 read are refused now, because their XML is broken or because they were made to use up time or memory.
+
+Four changes need action:
+
+- **Extend a `switch` that lists every diagnostic ID, limit, or stage.** All three have new members, and the compiler names the ones that are missing.
+- **Give `Writer.initFile` an empty file.** One that already holds bytes is refused with `InvalidOptions`, because its old end stayed behind the new document. The imzML writer asks the same of its document file. Zig empties a file that it creates, unless told otherwise.
+- **Raise `StreamReader.Limits.group_params` to read a file with larger parameter groups.** A group of more than 1,000 parameters is refused, because every reference to a group reads all of its parameters again.
+- **Build for a 64-bit target.** A build for any other stops with a message. Before, a program that used only MGF could be built for 32 bits, though that was never tested.
+
 ### Added
 
-- **Reading gzip:** `zlib.gzip.Decompressor` reads `.mzML.gz` and `.mgf.gz` for every forward reader: `startReader` takes the file's reader and returns the one to give to `StreamReader`, `Events`, `mgf.Reader`, or `imzml.Reader`.
-  - It holds 175 KB, allocated once and reused from file to file. Members read as one file, each checked against its CRC-32 and length. `Options.output_bytes` bounds what a file may decompress to.
-  - A damaged file fails the read with `ReadFailed`. With the new option `gzip` of `StreamReader`, `Events`, and `mgf.Reader`, the whole file is checked by the end of the records, also behind the index of an mzML file, and the diagnostic names the cause, under the new ID `ZMZ0034` (`input_decompression_failed`). `finish` checks the rest for a caller that stops earlier.
-- **Writing gzip:** `zlib.gzip.Compressor` writes them, at one of the three `zlib.Preset`s: `startWriter` takes the file's writer and returns the sink for `Writer.init`, `Writer.initIndexed`, or `mgf.Writer`, and `finishWriter` ends the file. Index offsets and `fileChecksum` count the document's own bytes, as in a plain file. `Writer.initFile` goes back to patch what it wrote, so it cannot write gzip.
-- **Gzip in the tools:** `check-mzml`, `check-mgf`, and the `mzml-stream` example read `.gz` files.
+- **Gzip files** (`zlib.gzip`): a decompressor stands in front of the readers and a compressor behind the writers, as [Gzipped files](https://github.com/eneskemalergin/zmz/wiki/Gzipped-files) shows.
+  - The checksums in the file are verified. With the new option `gzip`, a reader's report also names the damage.
+  - `Options.output_bytes` bounds what a file may decompress to.
+  - Gzip is read and written from front to back only. The indexed readers refuse it, and `Writer.initFile` cannot write it.
+  - The MGF reader no longer takes a gzip file for one without spectra. It refuses such a file when no decompressor stands in front.
+  - `check-mzml`, `check-mgf`, and the `mzml-stream` example read `.gz` files as they are.
 
 ### Changed
 
-- **Breaking:**
-  - Input that 0.4.0 accepted and this version refuses, described under Fixed: attributes with no white space between them (`InvalidXml`); IDs chosen to slow their lookup (`LimitExceeded`); and a parameter group of more than 1,000 parameters, unless `Limits.group_params` is raised (`LimitExceeded`).
-  - A lookup through an offset that leads into text or to an end tag returns `InvalidIndex`, as described under Fixed; it returned `InvalidXml`.
-  - New enum members, which a `switch` over every member must handle: `id_search` and `decompressed_bytes` in both `Diagnostic.Limit`s, and in mzML also `group_params`, and the stage `input`.
-  - The mzML, MGF, and imzML `IndexedReader`s return `UnsupportedSource` for a gzip file, and `mgf.Reader` returns `UnsupportedEncoding` for one given without its decompressor, which it read as a header with no blocks.
-  - `Writer.writeHeader` returns `InvalidOptions` for a writer made with `initFile` on a file that already holds bytes, as described under Fixed; so does the imzML writer's, for its document.
-  - `cv.Vocabulary.Owned` has `storage`, the block of its tables, in place of `arena`.
-  - An mzML or MGF index over a source of 2^48 bytes (281 TB) or more is `LimitExceeded`.
-  - zmz builds for 64-bit targets only, and a build for another stops with a message that says so. Version 0.4.0 could build a program that uses only MGF for a 32-bit target, where no version was ever tested.
-- **Memory** (`IndexedReader`, `cv.Vocabulary.parseObo`, `arrays.Encoder`): the indexes of mzML, MGF, and imzML and parsed vocabularies take less memory, both while they are built and afterwards, and so does writing compressed arrays to a stream. Reading records one after another takes as much as before.
-- **Speed:** reading, copying, and writing take less time, with the same values, events, and written bytes. What is faster is the text of a file, not the decompression of its arrays, so the gain depends on the file. Time saved against 0.4.0, on one core, with the files in memory:
-  - mzML, over some 40 real files of 20 MB to 4 GB: 24% in the median to decode every array, from 1% where compressed arrays are nearly all of the file to 53% where its spectra are small; 53% to read metadata (18% to 60%); 45% to copy (17% to 50%); and 28% for `Events` (11% to 53%).
-  - mzML, on one file of 79 MB: 57% to rebuild an index, 25% to look records up, and 15% to 23% to re-encode every array.
-  - MGF, over five real files, more for longer peak lists: 35% to 65% to scan blocks, 47% to 65% to read every value, 34% to 62% to copy, and 22% to 58% to build an index and look blocks up. Writing a generated file takes 41% less.
-  - imzML, on a real pair and two generated ones: 36% to 44% to read forward, and 54% to build the index by pixel and read through it.
+- **Speed and memory**: reading, copying, and writing take less time, above all for metadata and for files with many small spectra. Decoding gains little where compressed arrays are nearly all of a file. Indexes and parsed vocabularies take less memory, and so does writing compressed arrays to a stream.
+- **API documentation**: the [API reference](https://github.com/eneskemalergin/zmz/wiki/API-reference) in the wiki has every public type, function, and field. The source has no documentation comments any more, so editors show none.
+- **Parsed vocabularies** (`cv.Vocabulary.Owned`): the field `storage` holds the tables, in place of `arena`.
 
 ### Fixed
 
-- **IDs chosen to slow their lookup:** a search for an ID passes at most 2,048 slots of its table, and a file whose IDs need more is refused: `LimitExceeded` with the limit `id_search`, or `TooLarge` from `cv.Vocabulary.parseObo`. This covers the record IDs of an mzML index, read or written, the IDs of parameter groups, MGF titles, and OBO identifiers. A file could choose IDs that shared slots, so each one passed all the others and the time to index it grew with the square of their number. Ordinary IDs stay far inside the bound: 418 slots at most among 16 million.
-- **Large parameter groups:** `StreamReader.Limits.group_params` bounds the parameters of one group, 1,000 by default. Every element that references a group reads all of its parameters again, so a file of a few megabytes with one group of 100,000 parameters took most of a minute to read.
-- **Memory for a zlib array of an imzML pair:** an array that declares more values than its compressed bytes could hold, at DEFLATE's most of 1,032 to 1, is `DecodedSizeMismatch` before memory is sized for it. A few bytes could claim the whole `array_bytes`, 192 MiB by default, though the read then failed with the same error.
-- **Scratch memory for a byte-shuffled Zstandard array** (`DecodedArrays`): it stays within `array_bytes`. For an array larger than two thirds of that limit, it could take half again the array's own size.
-- **Attributes with no space between them:** a tag such as `<run id="r"startTimeStamp="...">` is `InvalidXml`, with the rule `malformed_tag` at the second attribute's name, in every reader and index and in `Events`. XML 1.0 requires white space before each attribute; the tag was read as two attributes.
-- **Looking up the last record of an embedded index:** `record_span_bytes` bounds what the lookup reads, so the last record listed is found whenever it fits the limit itself. Its span runs to the index, over any XML after it, and was refused whole: in a file whose index lists spectra only and whose chromatogram list is larger than the limit, the last spectrum could not be read, whatever its size.
-- **Stale offsets in an embedded index:** a lookup whose offset leads into text, to an end tag, or into the middle of a character is `InvalidIndex`, reported in the `index` stage at that offset with the XML rule it broke, as a misplaced `indexListOffset` already was. It was `InvalidXml`, which blamed the document for the index. A record whose own opening tag is malformed is still `InvalidXml`.
-- **Writing into a file that is not empty:** `writeHeader` refuses it (`InvalidOptions`) and leaves its bytes alone. `Writer.initFile` asks for an empty file, but a longer one was overwritten from the start and kept its old end after the new document, which is not well-formed XML. Creating the file with Zig's defaults empties it.
-- **Relations that name a term by an alternate ID:** `cv.Vocabulary.parseObo` resolves an `is_a` or `relationship` target through the terms' alternate IDs, as `lookup` does, and gives the term's own ID. Such a target was kept as an identifier outside the vocabulary, so `isA` and `ancestors` missed the parent and a cycle through it was not refused. The bundled tables have no such relation and are unchanged.
-- **OBO comments that end in a backslash:** `cv.Vocabulary.parseObo` ends a `!` comment with its line, as the OBO format says. A backslash at the comment's end joined the next line to it, so a field was lost, or a term's header, which merged two terms or had the file refused.
+- **Files made to use up time or memory**:
+  - IDs that are chosen to collide no longer slow a reader, an index, or `cv.Vocabulary.parseObo` down. A file with too many of them is refused with `LimitExceeded`, or with `TooLarge` when it is a vocabulary.
+  - An imzML array that declares more values than its compressed bytes can hold is refused before memory is set aside for it.
+- **Byte-shuffled Zstandard arrays** (`DecodedArrays`): decoding one stays within `array_bytes`. Before, an array close to that limit took half as much again.
+- **Embedded mzML indexes** (`IndexedReader`):
+  - The last record is found whenever it fits `record_span_bytes` itself. Before, the XML that follows it counted too, so the last spectrum of some files could not be read.
+  - A wrong offset is reported as `InvalidIndex`. Before, it was `InvalidXml`, which blamed the document.
+- **Attributes with no space between them**: a tag such as `<run id="r"startTimeStamp="...">` is not XML and is refused with `InvalidXml`. Before, it was read.
+- **OBO files** (`cv.Vocabulary.parseObo`):
+  - A relation that names a term by an alternate ID leads to that term. Before, `isA` and `ancestors` missed it.
+  - A comment that ends in a backslash ends with its line. Before, such a file was refused, or lost a field or a term.
 
 ## [0.4.0] - 2026-12-15
 
@@ -251,7 +252,8 @@ The first release of zmz, a Zig library for mass-spectrometry data, starting wit
   - Zig 0.16.0 with no libc dependency, tested on x86_64 and aarch64 Linux and on aarch64 macOS. Big-endian targets are refused at build time.
   - `zmz.version` reports the package version that `build.zig.zon` declares.
 
-[Unreleased]: https://github.com/eneskemalergin/zmz/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/eneskemalergin/zmz/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.5.0
 [0.4.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.4.0
 [0.3.0]: https://github.com/eneskemalergin/zmz/compare/v0.2.0...776b13d1f63f2975a5a599076dbe834b2c7ded98
 [0.2.0]: https://github.com/eneskemalergin/zmz/releases/tag/v0.2.0
