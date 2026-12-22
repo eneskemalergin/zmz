@@ -585,9 +585,7 @@ fn Base64Input(comptime Source: type) type {
             };
         }
 
-        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
-            _ = w;
-            _ = limit;
+        fn stream(r: *std.Io.Reader, _: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
             try @as(*Self, @alignCast(@fieldParentPtr("reader", r))).produce();
             return 0;
         }

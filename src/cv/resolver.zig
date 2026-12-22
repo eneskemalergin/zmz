@@ -104,11 +104,9 @@ pub fn resolve(self: Resolver, parameter: cv.Param) Error!Parameter {
         while (targets.next()) |target| {
             try charge(&remaining);
             has_units = true;
-            if (unit.match) |unit_match| {
-                const expected = unit.resource.?.lookup(target);
-                if (expected) |found|
-                    allowed = allowed or found.term.eql(unit_match.term);
-            }
+            if (unit.match) |unit_match| if (unit.resource.?.lookup(target)) |found| {
+                allowed = allowed or found.term.eql(unit_match.term);
+            };
         }
         result.unit_allowed = if (!has_units) .not_declared else if (unit.match == null or
             unit.issues.namespace_mismatch or term.issues.namespace_mismatch) .unresolved else if (allowed) .allowed else .disallowed;

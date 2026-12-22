@@ -144,7 +144,6 @@ pub fn outputPosition(self: *const Writer) ?u64 {
 pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
     try self.enter();
     defer self.active = false;
-    if (self.failure != null) return error.FailedState;
     errdefer |err| self.fail(err, .write_header);
     if (self.phase != .initial) return error.InvalidState;
     try schema.checkHeader(header);
@@ -205,7 +204,6 @@ pub fn writeRecord(self: *Writer, node: model.Node) Error!void {
 pub fn writeItem(self: *Writer, item: model.Item) Error!void {
     try self.enter();
     defer self.active = false;
-    if (self.failure != null) return error.FailedState;
     errdefer |err| self.fail(err, .write_item);
     switch (item) {
         .list_start => |start| try self.openList(start.kind, start.list.declared_count, start.list.attributes),
@@ -245,21 +243,19 @@ pub fn endList(self: *Writer) Error!void {
 pub fn finish(self: *Writer) Error!void {
     try self.enter();
     defer self.active = false;
-    if (self.failure != null) return error.FailedState;
     errdefer |err| self.fail(err, .finish);
     if (self.phase != .run and self.phase != .document) return error.InvalidState;
     if (self.phase == .run) try self.engine.endElement();
     try self.engine.endElement();
     if (self.index) |state| try self.writeIndex(state);
     try self.engine.endDocument();
-    if (self.index != null and self.file_sink == null) try self.flushHashed(self.index.?);
+    if (self.file_sink == null) if (self.index) |state| state.hashed.writer.flush() catch |err| return try self.ioFailure(err);
     self.phase = .done;
 }
 
 pub fn patchMarked(self: *Writer, text: []const u8) Error!void {
     try self.enter();
     defer self.active = false;
-    if (self.failure != null) return error.FailedState;
     errdefer |err| self.fail(err, .finish);
     const mark = self.value_mark orelse return error.InvalidState;
     const offset = mark.offset orelse return error.InvalidState;
@@ -279,8 +275,9 @@ const Plan = union(enum) {
     },
 };
 
-fn enter(self: *Writer) error{InvalidState}!void {
+fn enter(self: *Writer) error{ InvalidState, FailedState }!void {
     if (self.active) return error.InvalidState;
+    if (self.failure != null) return error.FailedState;
     self.active = true;
 }
 
@@ -331,7 +328,6 @@ fn ioFailure(self: *Writer, err: Error) Error!noreturn {
 const ListError = xml.WriterError || error{ FailedState, InvalidOptions, InvalidStructure, UnknownAttribute };
 
 fn openList(self: *Writer, kind: model.Kind, count: ?usize, attributes: []const model.Attribute) ListError!void {
-    if (self.failure != null) return error.FailedState;
     errdefer |err| {
         self.fail(err, .open_list);
         self.failure.?.element = kind;
@@ -360,7 +356,6 @@ fn openList(self: *Writer, kind: model.Kind, count: ?usize, attributes: []const 
 }
 
 fn closeList(self: *Writer) Error!void {
-    if (self.failure != null) return error.FailedState;
     errdefer |err| {
         self.fail(err, .close_list);
         if (self.failure.?.element == null) self.failure.?.element = self.list_kind;
@@ -374,7 +369,6 @@ fn closeList(self: *Writer) Error!void {
 }
 
 fn writeRecordInner(self: *Writer, node: model.Node, comptime replace_arrays: bool, payloads: anytype) Error!void {
-    if (self.failure != null) return error.FailedState;
     errdefer |err| {
         self.fail(err, .write_record);
         if (self.failure.?.element == null) self.failure.?.element = node.kind;
@@ -961,14 +955,6 @@ fn chargeId(self: *Writer, state: *Index, length: usize) Error!void {
         return try self.limitError(.index, .id_bytes, state.options.id_bytes, state.id_bytes +| length);
 }
 
-fn flushHashed(self: *Writer, state: *Index) Error!void {
-    state.hashed.writer.flush() catch {
-        self.capture(error.WriteFailed, .output, .none);
-        self.failure.?.location = null;
-        return error.WriteFailed;
-    };
-}
-
 fn writeIndex(self: *Writer, state: *Index) Error!void {
     errdefer |err| self.capture(err, .index, .none);
     const offset = self.engine.byteOffset() orelse return error.LimitExceeded;
@@ -1010,7 +996,7 @@ fn writeIndex(self: *Writer, state: *Index) Error!void {
 
 fn documentDigest(self: *Writer, state: *Index) Error![20]u8 {
     const sink = self.file_sink orelse {
-        try self.flushHashed(state);
+        state.hashed.writer.flush() catch |err| return try self.ioFailure(err);
         return state.hashed.hasher.finalResult();
     };
     sink.interface.flush() catch |err| return try self.ioFailure(err);

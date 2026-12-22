@@ -102,8 +102,6 @@ pub fn diagnostic(self: *const Writer) ?Diagnostic {
 pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
     try self.enter();
     defer self.active = false;
-    if (self.failure != null) return error.FailedState;
-    self.refusal = null;
     errdefer |err| self.refuse(err, .write_header, null);
     if (self.phase != .initial) return error.InvalidState;
     defer _ = self.scratch.reset(.retain_capacity);
@@ -145,7 +143,7 @@ pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
     edited.document.children = children;
 
     self.inner.value_mark = .{ .accession = checksum_term.raw };
-    self.inner.writeHeader(edited) catch |err| return try self.failDocument(err, .write_header);
+    self.inner.writeHeader(edited) catch |err| return try self.fail(err, .write_header, .document);
     self.append(&self.id.bytes) catch |err| return try self.fail(err, .write_header, .binary);
     self.phase = .header;
 }
@@ -153,11 +151,9 @@ pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
 pub fn beginSpectra(self: *Writer, count: ?usize, processing_ref: []const u8) Error!void {
     try self.enter();
     defer self.active = false;
-    if (self.failure != null) return error.FailedState;
-    self.refusal = null;
     errdefer |err| self.refuse(err, .write_header, null);
     if (self.phase != .header) return error.InvalidState;
-    self.inner.beginList(.spectrum_list, count, processing_ref) catch |err| return try self.failDocument(err, .write_header);
+    self.inner.beginList(.spectrum_list, count, processing_ref) catch |err| return try self.fail(err, .write_header, .document);
     self.phase = .spectra;
 }
 
@@ -170,8 +166,6 @@ pub fn writeSpectrum(
 ) Error!void {
     try self.enter();
     defer self.active = false;
-    if (self.failure != null) return error.FailedState;
-    self.refusal = null;
     var failing_array: ?usize = null;
     errdefer |err| self.refuse(err, .write_record, failing_array);
     if (self.phase != .spectra) return error.InvalidState;
@@ -208,7 +202,7 @@ pub fn writeSpectrum(
         try self.shared_bytes.appendSlice(self.allocator, bytesOf(values[found.index]));
     }
 
-    self.inner.writeRecord(edited) catch |err| return try self.failDocument(err, .write_record);
+    self.inner.writeRecord(edited) catch |err| return try self.fail(err, .write_record, .document);
     for (values, stored) |slice, goes| {
         if (goes) self.append(bytesOf(slice)) catch |err| return try self.fail(err, .write_record, .binary);
     }
@@ -219,22 +213,22 @@ pub fn writeSpectrum(
 pub fn finish(self: *Writer) Error!void {
     try self.enter();
     defer self.active = false;
-    if (self.failure != null) return error.FailedState;
-    self.refusal = null;
     errdefer |err| self.refuse(err, .finish, null);
     if (self.phase != .header and self.phase != .spectra) return error.InvalidState;
-    if (self.phase == .spectra) self.inner.endList() catch |err| return try self.failDocument(err, .finish);
+    if (self.phase == .spectra) self.inner.endList() catch |err| return try self.fail(err, .finish, .document);
     var digest: [32]u8 = undefined;
     var text: [2 * digest.len]u8 = undefined;
     const checksum = std.fmt.bufPrint(&text, "{x}", .{self.hasher.final(&digest)}) catch unreachable;
-    self.inner.patchMarked(checksum) catch |err| return try self.failDocument(err, .finish);
-    self.inner.finish() catch |err| return try self.failDocument(err, .finish);
+    self.inner.patchMarked(checksum) catch |err| return try self.fail(err, .finish, .document);
+    self.inner.finish() catch |err| return try self.fail(err, .finish, .document);
     self.phase = .done;
 }
 
-fn enter(self: *Writer) error{InvalidState}!void {
+fn enter(self: *Writer) error{ InvalidState, FailedState }!void {
     if (self.active) return error.InvalidState;
+    if (self.failure != null) return error.FailedState;
     self.active = true;
+    self.refusal = null;
 }
 
 fn append(self: *Writer, bytes: []const u8) std.Io.Writer.Error!void {
@@ -505,21 +499,11 @@ fn withVocabulary(arena: std.mem.Allocator, list: model.Node) (std.mem.Allocator
 }
 
 fn fail(self: *Writer, err: Error, operation: Diagnostic.Operation, file: Diagnostic.File) Error!noreturn {
-    if (self.failure == null) {
-        self.failure = Diagnostic.init(err, operation, file, .none);
-        if (operation == .write_record) self.failure.?.record = .of(.spectrum, self.spectra);
-    }
-    return err;
-}
-
-fn failDocument(self: *Writer, err: MzmlWriter.Error, operation: Diagnostic.Operation) Error!noreturn {
-    if (self.failure == null) {
-        self.failure = if (self.inner.diagnostic()) |report|
-            Diagnostic.ofDocument(report, operation)
-        else
-            Diagnostic.init(err, operation, .document, .none);
-        if (operation == .write_record) self.failure.?.record = .of(.spectrum, self.spectra);
-    }
+    self.failure = if (self.inner.diagnostic()) |report|
+        Diagnostic.ofDocument(report, operation)
+    else
+        Diagnostic.init(err, operation, file, .none);
+    if (operation == .write_record) self.failure.?.record = .of(.spectrum, self.spectra);
     return err;
 }
 

@@ -96,12 +96,7 @@ pub fn optimalLinearFixedPoint(input: anytype) error{ InvalidFixedPoint, Invalid
 
     if (values.len == 1) return fixedPointForMaximum(valueAt(values, 0));
 
-    var residual: f64 = 0;
-    var index: usize = 2;
-    if (values.len >= 64) {
-        residual = try linearMaximumVector(values, index, residual, &index);
-    }
-    residual = try linearMaximumScalar(values, index, residual);
+    const residual = try largestResidual(values);
     if (!std.math.isFinite(residual)) return error.ValueOutOfRange;
     return fixedPointForMaximum(@max(@max(valueAt(values, 0), valueAt(values, 1)), @ceil(residual)));
 }
@@ -140,42 +135,21 @@ pub fn optimalSlofFixedPoint(input: anytype) error{ InvalidFixedPoint, InvalidVa
     return fixed_point;
 }
 
-fn linearMaximumVector(
-    values: anytype,
-    start: usize,
-    initial_maximum: f64,
-    end: *usize,
-) error{ InvalidValue, ValueOutOfRange }!f64 {
-    const finite_limit: F64s = @splat(std.math.floatMax(f64));
-    const one: F64s = @splat(1.0);
-    var maximum = initial_maximum;
-    var index = start;
+fn largestResidual(values: anytype) error{ValueOutOfRange}!f64 {
+    var largest: f64 = 0;
+    var index: usize = 2;
     while (values.len - index >= LANES) : (index += LANES) {
-        const current = load(LANES, values, index);
-        const previous_1 = load(LANES, values, index - 1);
-        const previous_2 = load(LANES, values, index - 2);
-        const extrapolated = previous_1 + (previous_1 - previous_2);
-        if (!@reduce(.And, @abs(extrapolated) <= finite_limit)) {
-            return error.ValueOutOfRange;
-        }
-        maximum = @max(maximum, @reduce(.Max, @abs(current - extrapolated) + one));
+        const previous = load(LANES, values, index - 1);
+        const extrapolated = previous + (previous - load(LANES, values, index - 2));
+        if (!@reduce(.And, @abs(extrapolated) <= @as(F64s, @splat(std.math.floatMax(f64))))) return error.ValueOutOfRange;
+        largest = @max(largest, @reduce(.Max, @abs(load(LANES, values, index) - extrapolated) + @as(F64s, @splat(1.0))));
     }
-    end.* = index;
-    return maximum;
-}
-
-fn linearMaximumScalar(
-    values: anytype,
-    start: usize,
-    initial_maximum: f64,
-) error{ InvalidValue, ValueOutOfRange }!f64 {
-    var maximum = initial_maximum;
-    for (start..values.len) |index| {
-        const extrapolated = valueAt(values, index - 1) + (valueAt(values, index - 1) - valueAt(values, index - 2));
+    for (index..values.len) |i| {
+        const extrapolated = valueAt(values, i - 1) + (valueAt(values, i - 1) - valueAt(values, i - 2));
         if (!std.math.isFinite(extrapolated)) return error.ValueOutOfRange;
-        maximum = @max(maximum, @abs(valueAt(values, index) - extrapolated) + 1.0);
+        largest = @max(largest, @abs(valueAt(values, i) - extrapolated) + 1.0);
     }
-    return maximum;
+    return largest;
 }
 
 fn fixedPointForMaximum(maximum: f64) error{ InvalidFixedPoint, InvalidValue }!f64 {
@@ -287,7 +261,7 @@ pub fn encodeLinearTo(input: anytype, fixed_point: f64, writer: *std.Io.Writer) 
     var i: usize = 2;
     while (i < values.len) {
         const n: usize = @min(BLOCK, values.len - i);
-        if (scaled[0] < 1 << 62 and scaled[1] < 1 << 62 and
+        if (scaled[0] < SCALED_LIMIT and scaled[1] < SCALED_LIMIT and
             scaleLinearBlock(values[i..][0..n], fixed_point, scaled[2..][0..n]) and
             linearResiduals(scaled[0 .. n + 2], residuals[0..n], heads[0..n], leading[0..n]))
         {
@@ -332,7 +306,7 @@ pub fn encodeSlofTo(input: anytype, fixed_point: f64, writer: *std.Io.Writer) Wr
             } else {
                 inline for (0..SLOF_LANES) |lane| codes[lane] = try slofCode(block[lane], fixed_point);
             }
-            storeCodes(out[2 * j ..][0 .. 2 * SLOF_LANES], codes);
+            out[2 * j ..][0 .. 2 * SLOF_LANES].* = @bitCast(codes);
         }
         for (values[i + j .. i + n], j..) |value, k| {
             std.mem.writeInt(u16, out[2 * k ..][0..2], try slofCode(value, fixed_point), .little);
@@ -345,6 +319,7 @@ pub fn encodeSlofTo(input: anytype, fixed_point: f64, writer: *std.Io.Writer) Wr
 
 const BLOCK = 128;
 const BLOCK_BYTES = 9 * BLOCK / 2 + 16;
+const SCALED_LIMIT = 1 << 62;
 
 const LANES = std.simd.suggestVectorLength(f64) orelse 1;
 
@@ -494,7 +469,7 @@ fn roundPicBlock(values: anytype, codes: []u32, leading: []u32) Rounded {
 fn scaleLinearBlock(values: anytype, fixed_point: f64, out: []i64) bool {
     const fp: F64s = @splat(fixed_point);
     const half: F64s = @splat(0.5);
-    const limit: F64s = @splat(0x1p62);
+    const limit: F64s = @splat(SCALED_LIMIT);
     const zero: F64s = @splat(0);
     var i: usize = 0;
     while (values.len - i >= LANES) : (i += LANES) {
@@ -506,7 +481,7 @@ fn scaleLinearBlock(values: anytype, fixed_point: f64, out: []i64) bool {
     while (i < values.len) : (i += 1) {
         const value = valueAt(values, i);
         const scaled = value * fixed_point + 0.5;
-        if (!(value >= 0 and scaled < 0x1p62)) return false;
+        if (!(value >= 0 and scaled < SCALED_LIMIT)) return false;
         out[i] = @intFromFloat(scaled);
     }
     return true;
@@ -580,14 +555,6 @@ inline fn slofBlock(values: anytype, fixed_point: f64, guard: f64) ?SlofCodes {
 fn slofGuard(fixed_point: f64) f64 {
     const eps = std.math.floatEps(f64);
     return 16.0 * 710.0 * eps * fixed_point + 2.0 * eps * 65_535.0;
-}
-
-inline fn loadCodes(bytes: *const [2 * SLOF_LANES]u8) SlofCodes {
-    return @bitCast(bytes.*);
-}
-
-inline fn storeCodes(bytes: *[2 * SLOF_LANES]u8, codes: SlofCodes) void {
-    bytes.* = @bitCast(codes);
 }
 
 // --- Decoding ---
@@ -858,7 +825,7 @@ pub const Decoder = struct {
         var i: usize = 0;
         var all_finite = true;
         while (decode_pairs - i >= SLOF_LANES) : (i += SLOF_LANES) {
-            const codes = loadCodes(input[2 * i ..][0 .. 2 * SLOF_LANES]);
+            const codes: SlofCodes = @bitCast(input[2 * i ..][0 .. 2 * SLOF_LANES].*);
             const decoded = expLibm(SLOF_LANES, @as(SlofF64s, @floatFromInt(codes)) / fp) - @as(SlofF64s, @splat(1.0));
             all_finite = all_finite and @reduce(.And, decoded <= finite);
             out[i..][0..SLOF_LANES].* = decoded;
@@ -1208,8 +1175,7 @@ fn checkDestination(values: anytype, writer: *const std.Io.Writer) error{Overlap
 }
 
 fn validateNonnegative(value: f64) error{InvalidValue}!void {
-    if (!std.math.isFinite(value)) return error.InvalidValue;
-    if (value < 0) return error.InvalidValue;
+    if (!std.math.isFinite(value) or value < 0) return error.InvalidValue;
 }
 
 fn roundedPic(value: f64) error{ InvalidValue, ValueOutOfRange }!u32 {

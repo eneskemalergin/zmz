@@ -33,26 +33,10 @@ pub fn parseFloat(comptime T: type, value: ?[]const u8) ValueError!T {
     if (std.mem.eql(u8, bytes, "INF")) return std.math.inf(T);
     if (std.mem.eql(u8, bytes, "-INF")) return -std.math.inf(T);
     if (std.mem.eql(u8, bytes, "NaN")) return std.math.nan(T);
-    var position: usize = 0;
-    if (bytes[0] == '+' or bytes[0] == '-') position += 1;
-    var digits: usize = 0;
-    while (position < bytes.len and std.ascii.isDigit(bytes[position])) : (position += 1)
-        digits += 1;
-    if (position < bytes.len and bytes[position] == '.') {
-        position += 1;
-        while (position < bytes.len and std.ascii.isDigit(bytes[position])) : (position += 1)
-            digits += 1;
-    }
-    if (digits == 0) return error.InvalidValue;
-    if (position < bytes.len and (bytes[position] == 'e' or bytes[position] == 'E')) {
-        position += 1;
-        if (position < bytes.len and (bytes[position] == '+' or bytes[position] == '-'))
-            position += 1;
-        const start = position;
-        while (position < bytes.len and std.ascii.isDigit(bytes[position])) : (position += 1) {}
-        if (position == start) return error.InvalidValue;
-    }
-    if (position != bytes.len) return error.InvalidValue;
+    for (bytes) |byte| switch (byte) {
+        '0'...'9', '+', '-', '.', 'e', 'E' => {},
+        else => return error.InvalidValue,
+    };
     const result = std.fmt.parseFloat(T, bytes) catch return error.InvalidValue;
     if (!std.math.isFinite(result)) return error.Overflow;
     return result;

@@ -43,18 +43,18 @@ pub const Error = StreamReader.Error || MzmlIndex.Error || Ibd.ReadError || Exte
 pub const ROW_BYTES = 51;
 
 const Row = struct {
-    x: u32,
-    y: u32,
-    z: u32,
-    flags: Flags,
-    mz_offset: u64,
-    mz_count: u32,
-    mz_encoded: u32,
-    mz_kind: Kind,
-    intensity_offset: u64,
-    intensity_count: u32,
-    intensity_encoded: u32,
-    intensity_kind: Kind,
+    x: u32 = 0,
+    y: u32 = 0,
+    z: u32 = 0,
+    flags: Flags = .{},
+    mz_offset: u64 = 0,
+    mz_count: u32 = 0,
+    mz_encoded: u32 = 0,
+    mz_kind: Kind = .{},
+    intensity_offset: u64 = 0,
+    intensity_count: u32 = 0,
+    intensity_encoded: u32 = 0,
+    intensity_kind: Kind = .{},
 };
 
 const Flags = packed struct(u8) { position: bool = false, z: bool = false, mz: bool = false, intensity: bool = false, _: u4 = 0 };
@@ -349,20 +349,7 @@ fn sort(self: *IndexedReader, positioned: usize) std.mem.Allocator.Error!void {
 }
 
 fn rowOf(spectrum: model.Record, groups: []const cv.Group, failure: *?Diagnostic) Error!Row {
-    var row: Row = .{
-        .x = 0,
-        .y = 0,
-        .z = 0,
-        .flags = .{},
-        .mz_offset = 0,
-        .mz_count = 0,
-        .mz_encoded = 0,
-        .mz_kind = .{},
-        .intensity_offset = 0,
-        .intensity_count = 0,
-        .intensity_encoded = 0,
-        .intensity_kind = .{},
-    };
+    var row: Row = .{};
     if (try parameters.position(spectrum, groups)) |found| {
         row.flags.position = true;
         row.x = found.x;

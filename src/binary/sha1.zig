@@ -11,8 +11,7 @@ pub const Sha1 = struct {
     inner: std.crypto.hash.Sha1 = .init(.{}),
 
     pub fn update(self: *Sha1, bytes: []const u8) void {
-        if (comptime !USE_SHA_NI) return self.inner.update(bytes);
-        if (!core.hasSha()) return self.inner.update(bytes);
+        if (!USE_SHA_NI or !core.hasSha()) return self.inner.update(bytes);
         const d = &self.inner;
         d.total_len += bytes.len;
         var rest = bytes;

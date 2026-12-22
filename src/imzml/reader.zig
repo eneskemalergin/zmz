@@ -61,9 +61,9 @@ fn openHeader(self: *Reader) Error!*const model.Header {
     if (self.failure != null) return error.FailedState;
     const header = self.inner.readHeader() catch |err| return self.failDocument(err, .read_header);
     if (self.binary != null) return header;
-    var binary = Ibd.open(self.source) catch |err| return self.fail(err, .open, .binary, .none);
+    var binary = Ibd.open(self.source) catch |err| return self.fail(err, .open, .binary);
     if (self.options.uuid == .check) {
-        const declared = parameters.uuid(header) catch |err| return self.fail(err, .read_header, .document, .none);
+        const declared = parameters.uuid(header) catch |err| return self.fail(err, .read_header, .document);
         binary.expectDeclared(declared) catch |err| {
             self.failure = binary.diagnostic();
             return err;
@@ -147,25 +147,19 @@ fn decode(self: *Reader, record: model.Record, groups: []const cv.Group, output:
 
 fn failArray(self: *Reader, err: Error, binary: *const Ibd, output: *const DecodedArrays, position: usize) void {
     if (self.failure != null) return;
-    self.failure = binary.diagnostic() orelse Diagnostic.init(err, .read_array, .document, detail: {
-        const failure = output.failure orelse break :detail .none;
-        break :detail switch (failure.detail) {
-            .limit => |limit| .{ .limit = .{ .name = limit.name, .maximum = limit.maximum, .needed = limit.needed } },
-            .size => |size| .{ .size = .{ .expected = size.expected, .actual = size.actual } },
-            else => .none,
-        };
-    });
+    const detail: Diagnostic.Detail = if (output.failure) |found| Diagnostic.ofDetail(found.detail) else .none;
+    self.failure = binary.diagnostic() orelse Diagnostic.init(err, .read_array, .document, detail);
     self.failure.?.array_position = position;
 }
 
-fn fail(self: *Reader, err: anytype, operation: Diagnostic.Operation, file: Diagnostic.File, detail: Diagnostic.Detail) @TypeOf(err) {
-    if (self.failure == null) self.failure = Diagnostic.init(err, operation, file, detail);
+fn fail(self: *Reader, err: anytype, operation: Diagnostic.Operation, file: Diagnostic.File) @TypeOf(err) {
+    self.failure = Diagnostic.init(err, operation, file, .none);
     return err;
 }
 
 fn failDocument(self: *Reader, err: StreamReader.Error, operation: Diagnostic.Operation) StreamReader.Error {
     if (err == error.InvalidState) return err;
-    if (self.failure == null) self.failure = if (self.inner.diagnostic()) |report|
+    self.failure = if (self.inner.diagnostic()) |report|
         Diagnostic.ofDocument(report, operation)
     else
         Diagnostic.init(err, operation, .document, .none);

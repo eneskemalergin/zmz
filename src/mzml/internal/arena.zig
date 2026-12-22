@@ -153,29 +153,17 @@ fn resize(context: *anyopaque, memory: []u8, alignment: Alignment, new_len: usiz
 }
 
 fn remap(context: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-    _ = ret_addr;
+    if (resize(context, memory, alignment, new_len, ret_addr)) return memory.ptr;
     const self: *Arena = @ptrCast(@alignCast(context));
-    if (!self.isLast(memory)) return if (new_len <= memory.len) memory.ptr else null;
+    if (!self.isLast(memory) or self.end - memory.len != HEADER or alignment.toByteUnits() > 16) return null;
     const chunk = self.chunks.?;
-    const start = self.end - memory.len;
-    if (new_len > chunk.size - start) {
-        @branchHint(.unlikely);
-        const fits = std.math.add(usize, start, new_len) catch return null;
-        if (!self.extend(chunk, fits)) return self.move(chunk, start, fits, alignment);
-    }
-    self.end = start + new_len;
-    return memory.ptr;
-}
-
-fn move(self: *Arena, chunk: *Chunk, start: usize, fits: usize, alignment: Alignment) ?[*]u8 {
-    @branchHint(.cold);
-    if (start != HEADER or alignment.toByteUnits() > 16) return null;
+    const fits = std.math.add(usize, HEADER, new_len) catch return null;
     const grown = @max(fits, chunk.size +| chunk.size / 2);
     const moved: *Chunk = @ptrCast((self.child.remap(chunk.memory(), grown) orelse return null).ptr);
     moved.size = grown;
     self.chunks = moved;
     self.end = fits;
-    return moved.bytes() + start;
+    return moved.bytes() + HEADER;
 }
 
 fn free(context: *anyopaque, memory: []u8, alignment: Alignment, ret_addr: usize) void {

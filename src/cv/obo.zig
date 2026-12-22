@@ -589,32 +589,26 @@ fn required(fields: []const Vocabulary.Field, tag: []const u8) Error![]const u8 
     return found orelse error.MissingField;
 }
 
+fn unescaped(raw: []const u8, start: usize, comptime stops: []const u8) ?usize {
+    var i = start;
+    while (i < raw.len) : (i += 1) {
+        if (raw[i] == '\\') i += 1 else inline for (stops) |stop| if (raw[i] == stop) return i;
+    }
+    return null;
+}
+
 fn quotedText(allocator: std.mem.Allocator, raw: []const u8) Error!Vocabulary.Text {
     if (raw.len < 2 or raw[0] != '"') return error.InvalidObo;
-    var i: usize = 1;
-    while (i < raw.len) : (i += 1) {
-        if (raw[i] == '\\') {
-            i += 1;
-            continue;
-        }
-        if (raw[i] == '"') return .{
-            .value = try decode(allocator, raw[1..i]),
-            .suffix = trimUnescapedEnd(std.mem.trimStart(u8, raw[i + 1 ..], " \t")),
-        };
-    }
-    return error.InvalidObo;
+    const end = unescaped(raw, 1, "\"") orelse return error.InvalidObo;
+    return .{
+        .value = try decode(allocator, raw[1..end]),
+        .suffix = trimUnescapedEnd(std.mem.trimStart(u8, raw[end + 1 ..], " \t")),
+    };
 }
 
 fn token(raw: []const u8) Vocabulary.Text {
-    var i: usize = 0;
-    while (i < raw.len) : (i += 1) {
-        if (raw[i] == '\\') {
-            i += 1;
-            continue;
-        }
-        if (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '{') break;
-    }
-    return .{ .value = raw[0..@min(i, raw.len)], .suffix = trimUnescapedEnd(std.mem.trimStart(u8, raw[@min(i, raw.len)..], " \t")) };
+    const end = unescaped(raw, 0, " \t{") orelse raw.len;
+    return .{ .value = raw[0..end], .suffix = trimUnescapedEnd(std.mem.trimStart(u8, raw[end..], " \t")) };
 }
 
 fn targetToken(raw: []const u8) Error!Vocabulary.Text {
@@ -625,15 +619,7 @@ fn targetToken(raw: []const u8) Error!Vocabulary.Text {
 }
 
 fn nameText(raw: []const u8) []const u8 {
-    var i: usize = 0;
-    while (i < raw.len) : (i += 1) {
-        if (raw[i] == '\\') {
-            i += 1;
-            continue;
-        }
-        if (raw[i] == '{') return trimUnescapedEnd(raw[0..i]);
-    }
-    return raw;
+    return if (unescaped(raw, 0, "{")) |end| trimUnescapedEnd(raw[0..end]) else raw;
 }
 
 const IDENTIFIER_LISTS = .{

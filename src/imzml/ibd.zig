@@ -171,13 +171,7 @@ pub fn fill(self: *Ibd, place: External, output: *DecodedArrays, source_position
 
 fn readInto(self: *Ibd, place: External, output: *DecodedArrays, source_position: usize) ReadError!void {
     errdefer |err| if (self.failure == null) {
-        self.failure = Diagnostic.init(err, .read_array, .binary, switch (@as(anyerror, err)) {
-            error.LimitExceeded => if (output.failure) |failure| switch (failure.detail) {
-                .limit => |limit| .{ .limit = .{ .name = limit.name, .maximum = limit.maximum, .needed = limit.needed } },
-                else => .none,
-            } else .none,
-            else => .none,
-        });
+        self.failure = Diagnostic.init(err, .read_array, .binary, if (output.failure) |found| Diagnostic.ofDetail(found.detail) else .none);
     };
     const encoding: model.Encoding = .{
         .primitive = place.storage.primitive(),

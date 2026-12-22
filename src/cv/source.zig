@@ -142,22 +142,17 @@ pub const EffectiveIterator = struct {
         return entry.*;
     }
 
-    fn charge(self: *EffectiveIterator) ExpansionError!void {
-        if (self.remaining_work == 0) return error.ExpansionLimit;
-        self.remaining_work -= 1;
-    }
-
     fn advance(self: *EffectiveIterator) ExpansionError!?*const Entry {
         while (true) {
             if (self.expanded_position < self.expanded.len) {
-                try self.charge();
+                try charge(&self.remaining_work);
                 const entry = &self.expanded[self.expanded_position];
                 self.expanded_position += 1;
                 if (entry.* == .group_ref) return error.NestedGroup;
                 return entry;
             }
             if (self.position == self.entries.len) return null;
-            try self.charge();
+            try charge(&self.remaining_work);
             const entry = &self.entries[self.position];
             self.position += 1;
             if (entry.* != .group_ref) return entry;
@@ -172,13 +167,17 @@ pub fn referencedGroup(ref: GroupRef, groups: []const Group, work: *usize) Expan
     if (ref.position) |position| if (position < groups.len and sameId(id, groups[position].id)) return groups[position].entries;
     var found: ?[]const Entry = null;
     for (groups) |group| {
-        if (work.* == 0) return error.ExpansionLimit;
-        work.* -= 1;
+        try charge(work);
         if (!sameId(id, group.id)) continue;
         if (found != null) return error.DuplicateGroup;
         found = group.entries;
     }
     return found orelse error.MissingGroup;
+}
+
+fn charge(work: *usize) error{ExpansionLimit}!void {
+    if (work.* == 0) return error.ExpansionLimit;
+    work.* -= 1;
 }
 
 pub fn nextEntry(iterator: *EffectiveIterator) ExpansionError!?*const Entry {

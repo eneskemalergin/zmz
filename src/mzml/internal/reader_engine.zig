@@ -1350,12 +1350,6 @@ const Storage = struct {
         self.resets +%= 1;
     }
 
-    fn charge(self: *Storage, comptime T: type, count: usize) Error!void {
-        const bytes = std.math.mul(usize, count, @sizeOf(T)) catch return error.LimitExceeded;
-        if (bytes > self.limit -| self.used) return try self.limitError(bytes);
-        self.used += bytes;
-    }
-
     fn limitError(self: *Storage, request: ?usize) Error!noreturn {
         self.exceeded = true;
         self.needed = if (request) |bytes| self.used +| bytes else null;
@@ -1363,7 +1357,9 @@ const Storage = struct {
     }
 
     fn alloc(self: *Storage, comptime T: type, count: usize) Error![]T {
-        try self.charge(T, count);
+        const bytes = std.math.mul(usize, count, @sizeOf(T)) catch return error.LimitExceeded;
+        if (bytes > self.limit -| self.used) return try self.limitError(bytes);
+        self.used += bytes;
         return self.arena.take(T, count);
     }
 

@@ -41,14 +41,7 @@ fn cached(cache: *std.atomic.Value(u8), comptime detect: fn () bool) bool {
 fn detectAvx2() bool {
     if (cpuid(0, 0).eax < 7) return false;
     const leaf1 = cpuid(1, 0).ecx;
-    if (leaf1 & AVX_STATE != AVX_STATE) return false;
-    const leaf7 = cpuid(7, 0).ebx;
-    const xcr0 = asm volatile (
-        \\xgetbv
-        : [_] "={eax}" (-> u32),
-        : [_] "{ecx}" (@as(u32, 0)),
-        : .{ .edx = true });
-    return avx2Usable(leaf1, leaf7, xcr0);
+    return leaf1 & AVX_STATE == AVX_STATE and avx2Usable(leaf1, cpuid(7, 0).ebx, readXcr0());
 }
 
 const V3_LEAF1: u32 = (1 << 0) | (1 << 1) | (1 << 9) | (1 << 12) | (1 << 13) | (1 << 19) | (1 << 20) |
@@ -59,13 +52,7 @@ const V3_EXTENDED: u32 = (1 << 0) | (1 << 5);
 fn detectV3() bool {
     if (cpuid(0, 0).eax < 7 or cpuid(0x80000000, 0).eax < 0x80000001) return false;
     const leaf1 = cpuid(1, 0).ecx;
-    if (leaf1 & AVX_STATE != AVX_STATE) return false;
-    const xcr0 = asm volatile (
-        \\xgetbv
-        : [_] "={eax}" (-> u32),
-        : [_] "{ecx}" (@as(u32, 0)),
-        : .{ .edx = true });
-    return v3Usable(leaf1, cpuid(7, 0).ebx, cpuid(0x80000001, 0).ecx, xcr0);
+    return leaf1 & AVX_STATE == AVX_STATE and v3Usable(leaf1, cpuid(7, 0).ebx, cpuid(0x80000001, 0).ecx, readXcr0());
 }
 
 fn v3Usable(leaf1: u32, leaf7: u32, extended: u32, xcr0: u32) bool {
@@ -79,6 +66,14 @@ fn detectSha() bool {
 
 fn avx2Usable(leaf1: u32, leaf7: u32, xcr0: u32) bool {
     return leaf1 & AVX_STATE == AVX_STATE and leaf7 & (1 << 5) != 0 and xcr0 & 6 == 6;
+}
+
+fn readXcr0() u32 {
+    return asm volatile (
+        \\xgetbv
+        : [_] "={eax}" (-> u32),
+        : [_] "{ecx}" (@as(u32, 0)),
+        : .{ .edx = true });
 }
 
 fn cpuid(leaf: u32, subleaf: u32) struct { eax: u32, ebx: u32, ecx: u32 } {

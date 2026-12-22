@@ -1,5 +1,5 @@
 //! What an imzML failure saves: plain values, valid after the reader or the file that saved them is
-//! gone. A failure in the document carries the mzML layer's own report.
+//! gone. A failure in the document carries the mzML layer's own report. `ofDetail` is internal.
 
 const std = @import("std");
 const diagnostic_id = @import("../diagnostic_id.zig");
@@ -48,6 +48,14 @@ pub fn ofDocument(report: MzmlDiagnostic, operation: Operation) Diagnostic {
         .record = report.record,
         .array_position = report.array_position,
         .detail = .{ .document = report },
+    };
+}
+
+pub fn ofDetail(detail: MzmlDiagnostic.Detail) Detail {
+    return switch (detail) {
+        .limit => |limit| .{ .limit = .{ .name = limit.name, .maximum = limit.maximum, .needed = limit.needed } },
+        .size => |size| .{ .size = .{ .expected = size.expected, .actual = size.actual } },
+        else => .none,
     };
 }
 

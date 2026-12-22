@@ -39,7 +39,6 @@ pub const Options = struct {
 cursor: xml.Cursor,
 gzip: ?*zlib.gzip.Decompressor,
 active: bool = false,
-done: bool = false,
 failure: ?Diagnostic = null,
 
 pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader, options: Options) error{InvalidOptions}!Events {
@@ -56,7 +55,6 @@ pub fn deinit(self: *Events) void {
 pub fn next(self: *Events) Error!?Event {
     if (self.active) return error.InvalidState;
     if (self.failure != null) return error.FailedState;
-    if (self.done) return null;
     self.active = true;
     defer self.active = false;
     self.cursor.advanceFragment(true) catch |err| {
@@ -66,10 +64,7 @@ pub fn next(self: *Events) Error!?Event {
         self.failure = report;
         return err;
     };
-    return self.cursor.current orelse {
-        self.done = true;
-        return null;
-    };
+    return self.cursor.current;
 }
 
 pub fn kindOf(name: Name) ?model.Kind {

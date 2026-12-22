@@ -61,7 +61,10 @@ pub const IdIndex = struct {
             .position = position,
             .hash = hashOf(id),
             .changes = changes,
-            .length = if (changes) changesLength(&self.prepared_numbers, &self.previous_numbers.?) else wholeLength(id.len),
+            .length = if (changes)
+                changesLength(&self.prepared_numbers, &self.previous_numbers.?)
+            else
+                1 + varintLength(id.len) + id.len,
         };
     }
 
@@ -201,7 +204,7 @@ const Decoder = struct {
             const start = numbers.starts[k];
             @memcpy(out[written..][0 .. start - from], text[from..start]);
             written += start - from;
-            written += writeDecimal(out[written..], value);
+            written += std.fmt.printInt(out[written..], value, 10, .lower, .{});
             from = numbers.ends[k];
         }
         @memcpy(out[written..][0 .. text.len - from], text[from..]);
@@ -293,24 +296,6 @@ fn changesLength(numbers: *const Numbers, previous: *const Numbers) usize {
     for (numbers.values[0..numbers.len], previous.values[0..numbers.len]) |value, before|
         length += varintLength(changeOf(value, before));
     return length;
-}
-
-fn writeDecimal(out: []u8, value: u64) usize {
-    var length: usize = 1;
-    var bound: u64 = 10;
-    while (length < 20 and value >= bound) : (length += 1) bound *%= 10;
-    var rest = value;
-    var i = length;
-    while (i > 0) {
-        i -= 1;
-        out[i] = @intCast('0' + rest % 10);
-        rest /= 10;
-    }
-    return length;
-}
-
-fn wholeLength(len: usize) usize {
-    return 1 + varintLength(len) + len;
 }
 
 inline fn changeOf(value: u64, before: u64) u64 {

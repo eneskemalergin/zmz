@@ -91,10 +91,6 @@ pub const Decoder = struct {
     fn consume(self: *Decoder, text: []const u8) !void {
         if (overlaps(self.output, text)) return error.OverlappingBuffers;
         if (text.len > std.math.maxInt(usize) - self.counts.text_bytes) return error.LengthOverflow;
-        return self.updateParts(text);
-    }
-
-    fn updateParts(self: *Decoder, text: []const u8) !void {
         var index: usize = 0;
         while (index < text.len) {
             const consumed = self.decodeRun(text[index..]);

@@ -141,11 +141,13 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     }
     self.entry_list.shrinkAndFree(allocator, self.entry_list.items.len);
     for (&self.ids) |*ids| ids.trim(allocator) catch |err| return try self.idError(err);
-    self.metadata = owned.Header.init(
-        allocator,
-        source_header.*,
-        .{ .bytes = options.reader.limits.header_bytes },
-    ) catch |err| return try self.headerCopyError(err);
+    const header_bytes = options.reader.limits.header_bytes;
+    self.metadata = owned.Header.init(allocator, source_header.*, .{ .bytes = header_bytes }) catch |err| {
+        self.capture(err, .metadata, if (err != error.LimitExceeded) .none else .{
+            .limit = .{ .name = .header_bytes, .maximum = header_bytes },
+        });
+        return @as(Error!IndexedReader, err);
+    };
     try self.checkSource();
     return self;
 }
@@ -280,8 +282,7 @@ fn captureAncestors(self: *IndexedReader, reader: *Engine, k: usize) Error!Fragm
     var suffix: std.Io.Writer.Allocating = .init(self.allocator);
     defer suffix.deinit();
     for (0..count) |i| suffix.writer.print("</{s}>", .{scopes[count - i - 1].name}) catch return error.OutOfMemory;
-    const endian = try self.encoding();
-    if (endian) |order| {
+    if (try self.encoding()) |order| {
         const units = std.unicode.utf8ToUtf16LeAlloc(self.allocator, suffix.written()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidUtf8 => return error.InvalidXml,
@@ -291,7 +292,9 @@ fn captureAncestors(self: *IndexedReader, reader: *Engine, k: usize) Error!Fragm
         for (units, 0..) |unit, i| std.mem.writeInt(u16, encoded[i * 2 ..][0..2], unit, order);
         return .{ .prefix = prefix, .suffix = encoded, .ancestors = count };
     }
-    return .{ .prefix = prefix, .suffix = try self.copy(suffix.written()), .ancestors = count };
+    const kept = try self.alloc(suffix.written().len);
+    @memcpy(kept, suffix.written());
+    return .{ .prefix = prefix, .suffix = kept, .ancestors = count };
 }
 
 const Stored = struct {
@@ -843,10 +846,6 @@ const FragmentInput = struct {
         }
         return error.EndOfStream;
     }
-
-    fn originalError(self: *const FragmentInput, err: Error) Error {
-        return if (err == error.ReadFailed) self.failure orelse err else err;
-    }
 };
 
 fn capture(self: *IndexedReader, err: Error, stage: Diagnostic.Stage, detail: Diagnostic.Detail) void {
@@ -868,25 +867,13 @@ fn attributeError(self: *IndexedReader, attribute: Diagnostic.Attribute) Error!n
     return error.MissingAttribute;
 }
 
-fn headerCopyError(self: *IndexedReader, err: owned.Error) Error!noreturn {
-    self.capture(
-        err,
-        .metadata,
-        if (err == error.LimitExceeded) .{
-            .limit = .{ .name = .header_bytes, .maximum = self.options.reader.limits.header_bytes },
-        } else .none,
-    );
-    return err;
-}
-
 fn inputError(self: *IndexedReader, input: *const FragmentInput, err: Error) Error!noreturn {
-    const original = input.originalError(err);
-    if (input.failure != null and err == error.ReadFailed) {
-        self.failure = Diagnostic.init(original, .lookup_record, .index, if (original == error.LimitExceeded) .{
-            .limit = .{ .name = .record_span_bytes, .maximum = self.options.record_span_bytes },
-        } else .none);
-    }
-    return original;
+    if (err != error.ReadFailed) return err;
+    const cause = input.failure orelse return err;
+    self.failure = Diagnostic.init(cause, .lookup_record, .index, if (cause != error.LimitExceeded) .none else .{
+        .limit = .{ .name = .record_span_bytes, .maximum = self.options.record_span_bytes },
+    });
+    return cause;
 }
 
 fn checkSource(self: *const IndexedReader) Error!void {
@@ -906,12 +893,6 @@ fn charge(self: *IndexedReader, bytes: usize) Error!void {
 fn alloc(self: *IndexedReader, bytes: usize) Error![]u8 {
     try self.charge(bytes);
     return self.arena.allocator().alloc(u8, bytes);
-}
-
-fn copy(self: *IndexedReader, bytes: []const u8) Error![]const u8 {
-    const result = try self.alloc(bytes.len);
-    @memcpy(result, bytes);
-    return result;
 }
 
 fn kindIndex(kind: model.Kind) usize {

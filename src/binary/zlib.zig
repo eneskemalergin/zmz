@@ -403,15 +403,7 @@ const fast = if (kernel.as_object) struct {
             error.ChecksumMismatch => .checksum_mismatch,
             error.TrailingData => .trailing_input,
             error.OutputLimitExceeded => .output_too_small,
-            error.BadHeader,
-            error.WindowTooLarge,
-            error.BadBlock,
-            error.BadLiterals,
-            error.BadHuffman,
-            error.BadSequences,
-            error.BadOffset,
-            error.ContentSizeMismatch,
-            => .invalid_data,
+            else => .invalid_data,
         };
         return .ok;
     }
