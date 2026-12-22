@@ -247,6 +247,13 @@ test "[unit] - [MGF values]: reads retention times and scans as values and range
     try std.testing.expectEqual(mgf.Range(f64){ .start = 95, .end = 95 }, (try times.next()).?);
     try std.testing.expectError(error.InvalidValue, block.retentionTime());
     try std.testing.expectEqualStrings("4669.736", block.get("RTINSECONDS[2]").?);
+    var params = block.allParams();
+    for ([_][]const u8{ "SCANS", "RTINSECONDS", "RTINSECONDS[2]" }, 2..) |key, line| {
+        const param = params.next().?;
+        try std.testing.expectEqualStrings(key, param.key().?);
+        try std.testing.expectEqual(line, param.number);
+    }
+    try std.testing.expectEqual(null, params.next());
 }
 
 test "[unit] - [MGF values]: reads peaks in line order with optional charges" {

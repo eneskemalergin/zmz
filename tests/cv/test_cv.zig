@@ -557,6 +557,18 @@ test "[regression] - [CV OBO]: a comment ends with its line, whatever its last b
     try std.testing.expectEqualStrings("Not! a comment.", resource.lookup("X:3").?.term.definition().?.value);
 }
 
+test "[edge] - [CV OBO]: an escaped quote, brace, or backslash ends neither a text nor a name" {
+    const graph = try cv.Vocabulary.parseObo(std.testing.allocator, "format-version: 1.2\ndata-version: current\n" ++
+        "[Term]\nid: X:1\nname: a \\{braced\\} name {comment=\"x\"}\n" ++
+        "def: \"a \\\"quoted\\\" word\" [X:ref]\nsynonym: \"ends in \\\\\" EXACT []\n", GRAPH_IDENTITY);
+    defer graph.deinit();
+    const term = graph.vocabulary.lookup("X:1").?.term;
+    try std.testing.expectEqualStrings("a {braced} name", term.name());
+    try std.testing.expectEqualStrings("a \"quoted\" word", term.definition().?.value);
+    var synonyms = term.synonyms();
+    try std.testing.expectEqualStrings("ends in \\", synonyms.next().?.value);
+}
+
 test "[edge] - [CV OBO]: reads CR LF line ends as LF ones" {
     const lf = try std.mem.replaceOwned(u8, std.testing.allocator, GRAPH_OBO, "\r\n", "\n");
     defer std.testing.allocator.free(lf);

@@ -409,6 +409,15 @@ test "[failure] - [imzML reading]: ties the two files by their UUIDs unless told
     try std.testing.expectEqual(imzml.Diagnostic.File.binary, reader.diagnostic().?.file);
 }
 
+test "[failure] - [imzML reading]: gives both sizes of an array kept in the document that does not hold its values" {
+    var pair = try onePair(&.{.{ .external = false, .text = "AAAAAAAA8D8=", .array_length = 2, .type_term = support.FLOAT64, .role = support.MZ }});
+    defer pair.deinit();
+    const report = try expectFirstFails(error.DecodedSizeMismatch, &pair, .{});
+    try std.testing.expectEqual(imzml.Diagnostic.File.document, report.file);
+    try std.testing.expectEqual(@as(u64, 16), report.detail.size.expected);
+    try std.testing.expectEqual(@as(u64, 8), report.detail.size.actual);
+}
+
 test "[integration] - [imzML reading]: reads arrays kept in the document, chromatograms, and metadata alone" {
     const tic = [_]f64{ 10, 20 };
     const times = [_]f64{ 0.5, 1.5 };

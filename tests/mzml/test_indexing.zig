@@ -1508,6 +1508,21 @@ test "[integration] - [mzML index]: separates trailer budgets from header and re
     try std.testing.expectEqual(.record_bytes, opened.diagnostic().?.detail.limit.name);
 }
 
+test "[failure] - [mzML index]: names the header limit where only its own copy of the header passes it" {
+    const allocator = std.testing.allocator;
+    const source = "<mzML xmlns='http://psi.hupo.org/ms/mzml' version='1.1.0'><referenceableParamGroupList count='2'>" ++
+        "<referenceableParamGroup id='one'><cvParam cvRef='MS' accession='MS:1' name='n'/></referenceableParamGroup><referenceableParamGroup id='two'/>" ++
+        "</referenceableParamGroupList><run id='r'><spectrumList count='1'><spectrum id='s' index='0' defaultArrayLength='0'/></spectrumList></run></mzML>";
+    const limits: mzml.StreamReader.Limits = for (0..4096) |bytes| {
+        support.readAll(allocator, source, .{ .limits = .{ .header_bytes = bytes } }) catch |err| {
+            try std.testing.expectEqual(error.LimitExceeded, err);
+            continue;
+        };
+        break .{ .header_bytes = bytes };
+    } else unreachable;
+    try support.expectBuildLimit(.{ .bytes = source }, .{ .policy = .rebuild, .reader = .{ .limits = limits } }, .header_bytes);
+}
+
 test "[failure] - [mzML index]: refuses record and group IDs chosen to share hash slots" {
     const allocator = std.testing.allocator;
     var records: std.Io.Writer.Allocating = .init(allocator);

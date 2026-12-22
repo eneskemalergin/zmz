@@ -3583,6 +3583,29 @@ test "[failure] - [mzML XML writer]: refuses to rebind a prefix an attribute of 
     try std.testing.expectError(error.InvalidNamespace, writer.attribute("q:more", "2"));
 }
 
+test "[failure] - [mzML XML writer]: declares a prefix once on a tag, and again on each child without holding more" {
+    for ([_]?[]const u8{ null, "p" }) |prefix| {
+        var output: [512]u8 = undefined;
+        var sink = std.Io.Writer.fixed(&output);
+        var writer = Writer.init(std.testing.allocator, &sink, .{});
+        defer writer.deinit();
+
+        try writer.startDocument();
+        try writer.startElement("mzML");
+        try writer.namespace(prefix, "urn:outer");
+        const held = writer.namespaces.bytes.items.len;
+        for (0..3) |_| {
+            try writer.startElement("run");
+            try writer.namespace(prefix, "urn:inner");
+            try writer.endElement();
+            try std.testing.expectEqual(held, writer.namespaces.bytes.items.len);
+        }
+        try writer.startElement("run");
+        try writer.namespace(prefix, "urn:inner");
+        try std.testing.expectError(error.DuplicateAttribute, writer.namespace(prefix, "urn:other"));
+    }
+}
+
 test "[integration] - [mzML XML writer]: a prefix declared after other attributes of its tag binds the ones that follow" {
     var output: [256]u8 = undefined;
     var sink = std.Io.Writer.fixed(&output);
