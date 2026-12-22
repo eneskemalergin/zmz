@@ -12,7 +12,6 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{ .default_target = .{ .cpu_model = .baseline } });
     const optimize = b.standardOptimizeOption(.{});
-    const strip = optimize == .ReleaseFast or optimize == .ReleaseSmall;
     const kernel_backend = b.option(
         KernelBackend,
         "kernel-backend",
@@ -29,144 +28,58 @@ pub fn build(b: *std.Build) void {
     configureLibraryModule(zmz, library_kernels, package_options);
 
     const test_step = b.step("test", "Run the library tests, and in Debug the example, tool, and benchmark tests");
-    const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this text (repeatable)") orelse &.{};
+    const own: Own = .{
+        .b = b,
+        .target = target,
+        .optimize = optimize,
+        .zmz = zmz,
+        .test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this text (repeatable)") orelse &.{},
+    };
     const tool_tests = optimize == .Debug;
     const empty_run = b.path("tests/data/gates/empty_run.mzML");
     const declared_version = b.addOptions();
     declared_version.addOption([]const u8, "text", @import("build.zig.zon").version);
     for ([_][]const u8{ "indexing", "lookup", "reading", "writing", "building" }) |group| {
-        const library_tests_module = b.createModule(.{
-            .root_source_file = b.path("tests/library.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-        });
-        library_tests_module.addImport("zmz", zmz);
-        library_tests_module.addOptions("declared_version", declared_version);
-        library_tests_module.addAnonymousImport("empty_run", .{ .root_source_file = empty_run });
+        const suite = own.module("tests/library.zig");
+        suite.addOptions("declared_version", declared_version);
+        suite.addAnonymousImport("empty_run", .{ .root_source_file = empty_run });
         const suite_group = b.addOptions();
         suite_group.addOption([]const u8, "name", group);
-        library_tests_module.addOptions("suite_group", suite_group);
-        const library_tests = b.addTest(.{ .name = b.fmt("library-{s}", .{group}), .filters = test_filters, .root_module = library_tests_module });
-        test_step.dependOn(&b.addRunArtifact(library_tests).step);
+        suite.addOptions("suite_group", suite_group);
+        test_step.dependOn(own.tests(b.fmt("library-{s}", .{group}), suite));
     }
-
-    const package_tests_module = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-    });
-    configureLibraryModule(package_tests_module, library_kernels, package_options);
-    const package_tests = b.addTest(.{ .filters = test_filters, .root_module = package_tests_module });
-    test_step.dependOn(&b.addRunArtifact(package_tests).step);
+    const package = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize, .strip = own.strip() });
+    configureLibraryModule(package, library_kernels, package_options);
+    test_step.dependOn(own.tests("package", package));
 
     const examples_step = b.step("examples", "Build and install the usage examples");
     const example_test_options = b.addOptions();
     for ([_][]const u8{ "stream", "select", "indexed", "write", "rewrite", "image" }) |name| {
         const executable = b.addExecutable(.{
             .name = b.fmt("{s}-{s}", .{ if (std.mem.eql(u8, name, "image")) "imzml" else "mzml", name }),
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
-                .target = target,
-                .optimize = optimize,
-                .strip = strip,
-                .imports = &.{.{ .name = "zmz", .module = zmz }},
-            }),
+            .root_module = own.module(b.fmt("examples/{s}.zig", .{name})),
         });
         examples_step.dependOn(&b.addInstallArtifact(executable, .{}).step);
         example_test_options.addOptionPath(name, executable.getEmittedBin());
     }
-    const example_tests_module = b.createModule(.{
-        .root_source_file = b.path("tests/mzml/test_examples.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .imports = &.{.{ .name = "zmz", .module = zmz }},
-    });
-    example_tests_module.addOptions("example_test_options", example_test_options);
-    const example_tests = b.addTest(.{ .filters = test_filters, .root_module = example_tests_module });
-    const example_test_run = b.addRunArtifact(example_tests);
-    if (tool_tests) test_step.dependOn(&example_test_run.step);
-    b.step("test-examples", "Run the compiled examples on small fixtures").dependOn(&example_test_run.step);
+    const example_suite = own.module("tests/mzml/test_examples.zig");
+    example_suite.addOptions("example_test_options", example_test_options);
+    const example_tests = own.tests("examples", example_suite);
+    if (tool_tests) test_step.dependOn(example_tests);
+    b.step("test-examples", "Run the compiled examples on small fixtures").dependOn(example_tests);
 
-    const file_check = b.addExecutable(.{
-        .name = "check-mzml",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/check_mzml.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{.{ .name = "zmz", .module = zmz }},
-        }),
-    });
-    const check_file = b.addRunArtifact(file_check);
-    if (b.args) |args| check_file.addArgs(args);
-    const check_step = b.step("check-mzml", "Read, decode, and compare indexed lookups in explicit external files");
-    check_step.dependOn(&check_file.step);
-    check_step.dependOn(&b.addInstallArtifact(file_check, .{}).step);
-    const check_test_options = b.addOptions();
-    check_test_options.addOptionPath("executable", file_check.getEmittedBin());
-    const check_cli_tests = b.addTest(.{ .filters = test_filters, .root_module = b.createModule(.{
-        .root_source_file = b.path("tests/cli/test_check_mzml.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .imports = &.{ .{ .name = "check_test_options", .module = check_test_options.createModule() }, .{ .name = "zmz", .module = zmz } },
-    }) });
-    if (tool_tests) test_step.dependOn(&b.addRunArtifact(check_cli_tests).step);
-
-    const mgf_check = b.addExecutable(.{
-        .name = "check-mgf",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/check_mgf.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{.{ .name = "zmz", .module = zmz }},
-        }),
-    });
-    const check_mgf_file = b.addRunArtifact(mgf_check);
-    if (b.args) |args| check_mgf_file.addArgs(args);
-    const check_mgf_step = b.step("check-mgf", "Read every value, copy, and compare indexed lookups in explicit MGF files");
-    check_mgf_step.dependOn(&check_mgf_file.step);
-    check_mgf_step.dependOn(&b.addInstallArtifact(mgf_check, .{}).step);
-    const check_mgf_options = b.addOptions();
-    check_mgf_options.addOptionPath("executable", mgf_check.getEmittedBin());
-    const check_mgf_tests = b.addTest(.{ .filters = test_filters, .root_module = b.createModule(.{
-        .root_source_file = b.path("tests/cli/test_check_mgf.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .imports = &.{ .{ .name = "check_test_options", .module = check_mgf_options.createModule() }, .{ .name = "zmz", .module = zmz } },
-    }) });
-    if (tool_tests) test_step.dependOn(&b.addRunArtifact(check_mgf_tests).step);
-
-    const imzml_check = b.addExecutable(.{
-        .name = "check-imzml",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/check_imzml.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{.{ .name = "zmz", .module = zmz }},
-        }),
-    });
-    const check_imzml_file = b.addRunArtifact(imzml_check);
-    if (b.args) |args| check_imzml_file.addArgs(args);
-    const check_imzml_step = b.step("check-imzml", "Read every array, compare indexed lookups, and verify checksums in explicit imzML pairs");
-    check_imzml_step.dependOn(&check_imzml_file.step);
-    check_imzml_step.dependOn(&b.addInstallArtifact(imzml_check, .{}).step);
-    const check_imzml_options = b.addOptions();
-    check_imzml_options.addOptionPath("executable", imzml_check.getEmittedBin());
-    const check_imzml_tests = b.addTest(.{ .filters = test_filters, .root_module = b.createModule(.{
-        .root_source_file = b.path("tests/cli/test_check_imzml.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .imports = &.{.{ .name = "check_test_options", .module = check_imzml_options.createModule() }},
-    }) });
-    if (tool_tests) test_step.dependOn(&b.addRunArtifact(check_imzml_tests).step);
+    for ([_][2][]const u8{
+        .{ "mzml", "Read, decode, and compare indexed lookups in explicit external files" },
+        .{ "mgf", "Read every value, copy, and compare indexed lookups in explicit MGF files" },
+        .{ "imzml", "Read every array, compare indexed lookups, and verify checksums in explicit imzML pairs" },
+    }) |checker| {
+        const name = b.fmt("check-{s}", .{checker[0]});
+        const executable = b.addExecutable(.{ .name = name, .root_module = own.module(b.fmt("tools/check_{s}.zig", .{checker[0]})) });
+        const step = own.command(name, checker[1], executable);
+        step.dependOn(&b.addInstallArtifact(executable, .{}).step);
+        const suite = own.commandSuite(b.fmt("tests/cli/test_check_{s}.zig", .{checker[0]}), "check_test_options", executable);
+        if (tool_tests) test_step.dependOn(own.tests(name, suite));
+    }
 
     const bench_zmz = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = .ReleaseFast });
     configureLibraryModule(bench_zmz, buildKernels(b, target, .ReleaseFast, kernel_backend), package_options);
@@ -180,14 +93,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "zmz", .module = bench_zmz }},
         }),
     });
-    const bench_tests = b.addTest(.{ .filters = test_filters, .root_module = b.createModule(.{
-        .root_source_file = b.path("bench/bench.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .imports = &.{.{ .name = "zmz", .module = zmz }},
-    }) });
-    if (tool_tests) test_step.dependOn(&b.addRunArtifact(bench_tests).step);
+    if (tool_tests) test_step.dependOn(own.tests("bench", own.module("bench/bench.zig")));
     const bench_run = b.addRunArtifact(bench);
     bench_run.addArg(b.cache_root.join(b.allocator, &.{"zmz-bench"}) catch @panic("OOM"));
     b.step("bench", "Generate inputs and time reading, decoding, lookup, copying, and writing (ReleaseFast)").dependOn(&bench_run.step);
@@ -197,47 +103,64 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     }) });
-    const libm_data_run = b.addRunArtifact(libm_data);
-    if (b.args) |args| libm_data_run.addArgs(args);
-    b.step("libm-data", "Generate SLOF's exp and log tables from a musl source tree's src/math").dependOn(&libm_data_run.step);
-    if (tool_tests) test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .filters = test_filters, .root_module = b.createModule(.{
-        .root_source_file = b.path("tools/libm_data.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-    }) })).step);
+    _ = own.command("libm-data", "Generate SLOF's exp and log tables from a musl source tree's src/math", libm_data);
+    if (tool_tests) test_step.dependOn(own.tests("libm-data", own.module("tools/libm_data.zig")));
 
-    const vocabulary_module = b.createModule(.{
-        .root_source_file = b.path("tools/vocabulary.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .imports = &.{.{ .name = "zmz", .module = zmz }},
-    });
-    vocabulary_module.addAnonymousImport("pinned_manifest", .{
-        .root_source_file = b.path("vocabularies/manifest.json"),
-    });
+    const manifest = b.path("vocabularies/manifest.json");
+    const vocabulary_module = own.module("tools/vocabulary.zig");
+    vocabulary_module.addAnonymousImport("pinned_manifest", .{ .root_source_file = manifest });
     const vocabulary = b.addExecutable(.{ .name = "vocabulary", .root_module = vocabulary_module });
-    const vocabulary_run = b.addRunArtifact(vocabulary);
-    if (b.args) |args| vocabulary_run.addArgs(args);
-    b.step("vocabulary", "Prepare, review, and generate vocabulary tables and their release history, or scan explicit mzML files, offline").dependOn(&vocabulary_run.step);
-    const vocabulary_tests = b.addTest(.{ .filters = test_filters, .root_module = vocabulary_module });
-    if (tool_tests) test_step.dependOn(&b.addRunArtifact(vocabulary_tests).step);
-
-    const vocabulary_test_options = b.addOptions();
-    vocabulary_test_options.addOptionPath("executable", vocabulary.getEmittedBin());
-    const vocabulary_cli_test_module = b.createModule(.{
-        .root_source_file = b.path("tests/cli/test_vocabulary.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .imports = &.{.{ .name = "vocabulary_test_options", .module = vocabulary_test_options.createModule() }},
-    });
-    vocabulary_cli_test_module.addAnonymousImport("empty_run", .{ .root_source_file = empty_run });
-    vocabulary_cli_test_module.addAnonymousImport("pinned_manifest", .{ .root_source_file = b.path("vocabularies/manifest.json") });
-    const vocabulary_cli_tests = b.addTest(.{ .filters = test_filters, .root_module = vocabulary_cli_test_module });
-    if (tool_tests) test_step.dependOn(&b.addRunArtifact(vocabulary_cli_tests).step);
+    _ = own.command("vocabulary", "Prepare, review, and generate vocabulary tables and their release history, or scan explicit mzML files, offline", vocabulary);
+    const vocabulary_suite = own.commandSuite("tests/cli/test_vocabulary.zig", "vocabulary_test_options", vocabulary);
+    vocabulary_suite.addAnonymousImport("empty_run", .{ .root_source_file = empty_run });
+    vocabulary_suite.addAnonymousImport("pinned_manifest", .{ .root_source_file = manifest });
+    if (tool_tests) {
+        test_step.dependOn(own.tests("vocabulary-tool", vocabulary_module));
+        test_step.dependOn(own.tests("vocabulary", vocabulary_suite));
+    }
 }
+
+const Own = struct {
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    zmz: *std.Build.Module,
+    test_filters: []const []const u8,
+
+    fn strip(self: Own) bool {
+        return self.optimize == .ReleaseFast or self.optimize == .ReleaseSmall;
+    }
+
+    fn module(self: Own, path: []const u8) *std.Build.Module {
+        return self.b.createModule(.{
+            .root_source_file = self.b.path(path),
+            .target = self.target,
+            .optimize = self.optimize,
+            .strip = self.strip(),
+            .imports = &.{.{ .name = "zmz", .module = self.zmz }},
+        });
+    }
+
+    fn tests(self: Own, name: []const u8, suite: *std.Build.Module) *std.Build.Step {
+        return &self.b.addRunArtifact(self.b.addTest(.{ .name = name, .filters = self.test_filters, .root_module = suite })).step;
+    }
+
+    fn command(self: Own, name: []const u8, description: []const u8, executable: *std.Build.Step.Compile) *std.Build.Step {
+        const run = self.b.addRunArtifact(executable);
+        if (self.b.args) |args| run.addArgs(args);
+        const step = self.b.step(name, description);
+        step.dependOn(&run.step);
+        return step;
+    }
+
+    fn commandSuite(self: Own, path: []const u8, options_name: []const u8, executable: *std.Build.Step.Compile) *std.Build.Module {
+        const options = self.b.addOptions();
+        options.addOptionPath("executable", executable.getEmittedBin());
+        const suite = self.module(path);
+        suite.addOptions(options_name, options);
+        return suite;
+    }
+};
 
 const KernelBackend = enum { dispatch, portable };
 const FastZlib = enum { direct, object, absent };
