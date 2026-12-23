@@ -1,7 +1,9 @@
 //! The library suites, built as one test executable per group so the build runs the groups in
 //! parallel; `suite_group` names the group. Each suite keeps its own file and fixtures.
 
+const std = @import("std");
 const group = @import("suite_group").name;
+const zmz = @import("zmz");
 
 comptime {
     if (is("indexing")) {
@@ -24,6 +26,7 @@ comptime {
         _ = @import("binary/test_codecs.zig");
         _ = @import("binary/test_numpress.zig");
         _ = @import("binary/test_zstd.zig");
+        _ = @import("binary/test_gzip.zig");
     } else if (is("building")) {
         _ = @import("mzml/test_construction.zig");
         _ = @import("mzml/test_ownership.zig");
@@ -36,10 +39,6 @@ fn is(comptime name: []const u8) bool {
     return comptime std.mem.eql(u8, group, name);
 }
 
-const std = @import("std");
-const zmz = @import("zmz");
-
-// Package-level tests, in one group only.
 const package = struct {
     test "[unit] - [package]: reports the version build.zig.zon declares" {
         var buffer: [64]u8 = undefined;
@@ -53,7 +52,6 @@ const package = struct {
     }
 
     test "[unit] - [package]: keeps every published diagnostic number" {
-        // The table in the wiki's Errors and diagnostics page; a published number is never reused.
         const published = [_]struct { []const u8, u16 }{
             .{ "out_of_memory", 1 },              .{ "limit_exceeded", 2 },           .{ "xml_encoding_unavailable", 3 },
             .{ "array_encoding_unavailable", 4 }, .{ "missing_attribute", 5 },        .{ "invalid_base64", 6 },
@@ -65,7 +63,7 @@ const package = struct {
             .{ "duplicate_id", 22 },              .{ "ambiguous_id", 23 },            .{ "source_changed", 24 },
             .{ "unsupported_source", 25 },        .{ "truncated_source", 26 },        .{ "io_failed", 27 },
             .{ "canceled", 28 },                  .{ "count_mismatch", 29 },          .{ "source_failed", 31 },
-            .{ "pair_mismatch", 32 },             .{ "checksum_mismatch", 33 },
+            .{ "pair_mismatch", 32 },             .{ "checksum_mismatch", 33 },       .{ "input_decompression_failed", 34 },
         };
         const Id = zmz.mzml.Diagnostic.Id;
         try std.testing.expectEqual(published.len, std.meta.fields(Id).len);
@@ -74,7 +72,6 @@ const package = struct {
             try std.testing.expectEqual(entry[1], @intFromEnum(id));
         }
         try std.testing.expectEqual(null, std.enums.fromInt(Id, 30));
-        // Every format shares the numbers.
         try std.testing.expect(zmz.mzml.Diagnostic.Id == zmz.mgf.Diagnostic.Id);
         try std.testing.expect(zmz.mzml.Diagnostic.Id == zmz.imzml.Diagnostic.Id);
     }

@@ -1,15 +1,11 @@
-//! Copies retained record metadata and binary text to a new indexed mzML file.
-//! With --ms1, filters spectra in one input pass and fills in the surviving count.
-//! Chromatograms are kept. Record IDs and references stay unchanged; only surviving
-//! spectrum indexes are reassigned. Other list attributes stay unchanged.
-//! With --zlib, decodes modeled arrays and reencodes their values losslessly with zlib.
-//! Source metadata and array references are kept through prepared header groups.
-//! --replace-user-param NAME VALUE and --remove-user-param NAME edit all matching
-//! direct user parameters on spectra and chromatograms, without expanding groups.
-//! Parameter replacement keeps units, type, and extra XML; removal deletes the whole
-//! parameter. Other parameters, children, and surrounding XML keep their order.
-//! List counts are copied from the source. When a source count is wrong, the copy is redone
-//! with each count taken from the records actually written, and a note says so.
+//! Copies an mzML file to a new indexed one, with the changes its options ask for, and keeps
+//! everything else in order.
+//!
+//! `--ms1` drops the spectra of other MS levels and numbers the rest again; IDs, references, and
+//! chromatograms stay. `--zlib` decodes the arrays and compresses their values again.
+//! `--replace-user-param NAME VALUE` and `--remove-user-param NAME` edit the matching user
+//! parameters of each record, but not those in groups. When a count in the source is wrong, the
+//! copy is made again with the counts of what was written, and a note says so.
 
 const std = @import("std");
 const mzml = @import("zmz").mzml;
@@ -39,8 +35,6 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
-// With trust_counts, list counts come from the source and a wrong one fails with CountMismatch,
-// leaving no output file; without it, the writer counts the records it writes.
 const Options = struct { ms1: bool, reencode: bool, replace_param: bool, remove_param: bool, trust_counts: bool = true };
 
 fn copy(init: std.process.Init, args: []const [:0]const u8, options: Options) !void {
@@ -53,7 +47,6 @@ fn copy(init: std.process.Init, args: []const [:0]const u8, options: Options) !v
     defer reader.deinit();
     errdefer if (reader.diagnostic()) |report| std.debug.print("{s}: {f}\n", .{ args[1], report });
     const header = try reader.readHeader();
-    // Indexed file output rereads the file for its checksum.
     const destination = try dir.createFile(init.io, args[2], .{ .exclusive = true, .read = true });
     errdefer dir.deleteFile(init.io, args[2]) catch {};
     defer destination.close(init.io);
@@ -61,7 +54,6 @@ fn copy(init: std.process.Init, args: []const [:0]const u8, options: Options) !v
     var output = destination.writer(init.io, &output_buffer);
     var writer = try mzml.Writer.initFile(init.gpa, &output, .{}, .{});
     defer writer.deinit();
-    // A wrong source count is retried, not reported.
     errdefer |err| if (err != error.CountMismatch or !options.trust_counts) if (writer.diagnostic()) |report|
         std.debug.print("{s}: {f}\n", .{ args[2], report });
     var attributes: std.ArrayList(mzml.model.Attribute) = .empty;

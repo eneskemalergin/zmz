@@ -146,7 +146,6 @@ test "[integration] - [mzML ownership]: copies optional text and bounds storage 
     try std.testing.expectEqualStrings("x", copy.value.node.params[1].cv.value.?);
     try std.testing.expectEqualStrings("x", copy.value.node.params[2].group_ref.ref.?);
     try std.testing.expectEqual(null, copy.value.node.children[0].text);
-    // The record node is the first level.
     var chain: [mzml.MAX_DEPTH]mzml.model.Node = undefined;
     var deep = source;
     deep.node.children = &.{support.nest(chain[1..])};
@@ -161,7 +160,6 @@ test "[integration] - [mzML ownership]: copies optional text and bounds storage 
     try std.testing.expectEqualStrings("x", exact.value.id);
 }
 
-// The smallest byte limit that copies `source`, found by halving, and the copy at one byte less.
 fn smallestLimit(comptime Owner: type, source: anytype) !usize {
     var low: usize = 0;
     var high: usize = 1 << 20;
@@ -185,8 +183,6 @@ test "[failure] - [mzML ownership]: a limit one byte short of a nested record or
     defer reader.deinit();
     const header = (try reader.readHeader()).*;
     const record = (try reader.nextRecord()).?;
-    // A record with parameters, groups, attributes, and arrays, and a header with every part:
-    // the limit fails partway through, where the testing allocator would see a leak.
     inline for (.{ .{ mzml.owned.Record, record }, .{ mzml.owned.Header, header } }) |case| {
         const exact = try smallestLimit(case[0], case[1]);
         try std.testing.expect(exact > 0);
@@ -217,7 +213,6 @@ test "[unit] - [mzML ownership]: a record or item copy lists the errors it can r
             return false;
         }
     };
-    // Only a header is checked for the attributes its lists need.
     try std.testing.expect(names.has(mzml.owned.Header, "MissingAttribute"));
     inline for (.{ mzml.owned.Record, mzml.owned.Item }) |Owner| {
         try std.testing.expect(!names.has(Owner, "MissingAttribute"));

@@ -7,7 +7,6 @@ const vectors = @import("../binary/zstd_vectors.zig");
 
 const ZSTD_PIPELINES = [_]mzml.arrays.Pipeline{ .zstd, .shuffle_zstd, .linear_zstd, .pic_zstd, .slof_zstd };
 
-// One spectrum whose first array is `text` in `codec`, declaring `length` 64-bit values.
 fn zstdDocument(allocator: std.mem.Allocator, text: []const u8, length: usize, codec: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, support.HEADER ++
         "<spectrumList count='1' defaultDataProcessingRef='dp'><spectrum id='x' index='0' defaultArrayLength='{d}'>" ++
@@ -23,6 +22,18 @@ fn expectOneTwoThree(values: []const f64) !void {
     for (values, [_]f64{ 1, 2, 3 }) |value, expected| try std.testing.expectApproxEqAbs(expected, value, 0.001);
 }
 
+const Pieces = struct {
+    text: []const u8,
+    step: usize,
+
+    pub fn next(self: *Pieces) error{}!?[]const u8 {
+        if (self.text.len == 0) return null;
+        const piece = self.text[0..@min(self.step, self.text.len)];
+        self.text = self.text[piece.len..];
+        return piece;
+    }
+};
+
 test "[integration] - [mzML zstd arrays]: writes every zstd pipeline and reads it back through each read path" {
     const allocator = std.testing.allocator;
     var bytes: std.Io.Writer.Allocating = .init(allocator);
@@ -30,7 +41,6 @@ test "[integration] - [mzML zstd arrays]: writes every zstd pipeline and reads i
     try support.constructFixture(allocator, &bytes.writer, true, &ZSTD_PIPELINES);
     const document = bytes.written();
     try support.expectEncodedLengths(document);
-    // Forward decoded reads.
     var input = std.Io.Reader.fixed(document);
     var reader = try mzml.StreamReader.init(allocator, &input, .{});
     defer reader.deinit();
@@ -46,7 +56,6 @@ test "[integration] - [mzML zstd arrays]: writes every zstd pipeline and reads i
         }
     }
     try std.testing.expectEqual(2 * ZSTD_PIPELINES.len, records);
-    // Indexed lookups, decoded and retained.
     var index = try mzml.IndexedReader.build(allocator, .{ .bytes = document }, .{});
     defer index.deinit();
     for (0..index.entryCount()) |position| {
@@ -62,23 +71,12 @@ test "[integration] - [mzML zstd arrays]: writes every zstd pipeline and reads i
             var values: [3]f64 = undefined;
             var wire: [256]u8 = undefined;
             var transformed: [256]u8 = undefined;
-            try expectOneTwoThree(try mzml.model.decodeArray(f64, &values, node, 3, index.header().groups, .{ .wire = &wire, .transformed = &transformed }));
+            try expectOneTwoThree(
+                try mzml.model.decodeArray(f64, &values, node, 3, index.header().groups, .{ .wire = &wire, .transformed = &transformed }),
+            );
         }
     }
 }
-
-// Hands out text in pieces of `step` bytes, as events or a caller's reader might.
-const Pieces = struct {
-    text: []const u8,
-    step: usize,
-
-    pub fn next(self: *Pieces) error{}!?[]const u8 {
-        if (self.text.len == 0) return null;
-        const piece = self.text[0..@min(self.step, self.text.len)];
-        self.text = self.text[piece.len..];
-        return piece;
-    }
-};
 
 test "[property] - [mzML zstd arrays]: libzstd payloads decode alike from text in pieces of any size" {
     var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
@@ -128,7 +126,6 @@ test "[integration] - [mzML zstd arrays]: reads libzstd payloads from a document
         try std.testing.expectEqual(mzml.Diagnostic.Stage.array, report.stage);
         try std.testing.expectEqual(@as(?usize, 0), report.array_position);
     }
-    // A payload one value short says how many bytes it held.
     const document = try zstdDocument(allocator, vectors.F64_ZSTD_SHORTER, vectors.F64_VALUES.len, "MS:1003780");
     defer allocator.free(document);
     var input = std.Io.Reader.fixed(document);
@@ -143,7 +140,6 @@ test "[integration] - [mzML zstd arrays]: reads libzstd payloads from a document
 test "[failure] - [mzML zstd arrays]: array_bytes bounds a compressed payload as well as its values" {
     var output = mzml.DecodedArrays.init(std.testing.allocator, .{ .array_bytes = vectors.F64_VALUES.len * 8 });
     defer output.deinit();
-    // Skippable frames make a payload larger than its values.
     var padded: std.ArrayList(u8) = .empty;
     defer padded.deinit(std.testing.allocator);
     var frame: [8 + 1024]u8 = @splat(0);
@@ -154,7 +150,10 @@ test "[failure] - [mzML zstd arrays]: array_bytes bounds a compressed payload as
     try padded.appendSlice(std.testing.allocator, try mzml.base64.decode(&wire, vectors.F64_ZSTD));
     var text: [4096]u8 = undefined;
     var pieces: Pieces = .{ .text = try mzml.base64.encode(&text, padded.items), .step = 100 };
-    try std.testing.expectError(error.LimitExceeded, output.decodeArrayText(.{ .primitive = .float64, .pipeline = .zstd }, vectors.F64_VALUES.len, &pieces));
+    try std.testing.expectError(
+        error.LimitExceeded,
+        output.decodeArrayText(.{ .primitive = .float64, .pipeline = .zstd }, vectors.F64_VALUES.len, &pieces),
+    );
     const limit = output.diagnostic().?.detail.limit;
     try std.testing.expectEqual(mzml.Diagnostic.Limit.array_bytes, limit.name);
 }
@@ -175,8 +174,6 @@ test "[failure] - [mzML zstd arrays]: decoding cleans up after each failed alloc
     try std.testing.checkAllAllocationFailures(std.testing.allocator, decodeZstdDocument, .{bytes.written()});
 }
 
-// One mutated payload, decoded whole by the codec and in pieces by `DecodedArrays`: both give
-// the same values or the same error, and neither crashes or reads past its buffers.
 fn decodeMutated(output: *mzml.DecodedArrays, wire: []const u8, pipeline: mzml.arrays.Pipeline, count: usize, step: usize) !void {
     const allocator = std.testing.allocator;
     const whole = try allocator.alloc(f64, count);
@@ -194,7 +191,7 @@ fn decodeMutated(output: *mzml.DecodedArrays, wire: []const u8, pipeline: mzml.a
     } else |err| try std.testing.expectError(err, actual);
 }
 
-test "[fuzz] - [zstd arrays]: mutated and cut payloads decode alike whole and in pieces, or fail alike" {
+test "[fuzz] - [mzML zstd arrays]: mutated and cut payloads decode alike whole and in pieces, or fail alike" {
     const allocator = std.testing.allocator;
     var output = mzml.DecodedArrays.init(allocator, .{});
     defer output.deinit();
@@ -223,47 +220,76 @@ test "[failure] - [mzML zstd arrays]: a text piece far past array_bytes fails wi
     {
         var output = mzml.DecodedArrays.init(tracker.allocator(), .{ .array_bytes = 4096 });
         defer output.deinit();
-        // 4 MiB of Base64 in one piece, as a retained payload arrives.
         const text = try std.testing.allocator.alloc(u8, 4 << 20);
         defer std.testing.allocator.free(text);
         @memset(text, 'A');
         var pieces: Pieces = .{ .text = text, .step = text.len };
-        try std.testing.expectError(error.LimitExceeded, output.decodeArrayText(.{ .primitive = .float64, .pipeline = .zstd }, 512, &pieces));
+        try std.testing.expectError(
+            error.LimitExceeded,
+            output.decodeArrayText(.{ .primitive = .float64, .pipeline = .zstd }, 512, &pieces),
+        );
         try std.testing.expectEqual(mzml.Diagnostic.Limit.array_bytes, output.diagnostic().?.detail.limit.name);
     }
     try std.testing.expect(tracker.peak < 64 * 1024);
 }
 
-test "[property] - [mzML zstd arrays]: a payload near array_bytes is never allocated past it" {
+test "[property] - [mzML zstd arrays]: no buffer for an array near array_bytes is allocated past it" {
     const limit = 1 << 20;
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
-    // Noise does not compress, so the payload is as large as the array: 960 KiB, under the limit.
     const values = try std.testing.allocator.alloc(f64, 120 * 1024);
     defer std.testing.allocator.free(values);
-    var random = std.Random.DefaultPrng.init(5);
-    random.random().bytes(std.mem.sliceAsBytes(values));
-    for (values) |*value| if (std.math.isNan(value.*)) {
-        value.* = 0;
-    };
-    for ([_]mzml.arrays.Pipeline{ .zstd, .shuffle_zstd }) |pipeline| {
-        encoder.reset();
-        const wire = try encoder.encode(f64, values, .{ .pipeline = pipeline });
-        try std.testing.expect(wire.len < limit);
-        const text = try std.testing.allocator.alloc(u8, try mzml.base64.encodedSize(wire.len));
-        defer std.testing.allocator.free(text);
-        // One piece, as a retained payload arrives: list growth alone would reserve half again
-        // the piece, past the limit.
-        var pieces: Pieces = .{ .text = try mzml.base64.encode(text, wire), .step = text.len };
-        var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
-        {
-            var output = mzml.DecodedArrays.init(tracker.allocator(), .{ .array_bytes = limit });
-            defer output.deinit();
-            const decoded = try output.decodeArrayText(.{ .primitive = .float64, .pipeline = pipeline }, values.len, &pieces);
-            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(values), std.mem.sliceAsBytes(decoded.float64));
+    for ([_]bool{ true, false }) |noise| {
+        if (noise) {
+            var random = std.Random.DefaultPrng.init(5);
+            random.random().bytes(std.mem.sliceAsBytes(values));
+            for (values) |*value| if (std.math.isNan(value.*)) {
+                value.* = 0;
+            };
+        } else for (values, 0..) |*value, i| value.* = @floatFromInt(i);
+        for ([_]mzml.arrays.Pipeline{ .zstd, .shuffle_zstd }) |pipeline| {
+            encoder.reset();
+            const wire = try encoder.encode(f64, values, .{ .pipeline = pipeline });
+            try std.testing.expect(wire.len < limit);
+            const text = try std.testing.allocator.alloc(u8, try mzml.base64.encodedSize(wire.len));
+            defer std.testing.allocator.free(text);
+            var pieces: Pieces = .{ .text = try mzml.base64.encode(text, wire), .step = text.len };
+            var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+            {
+                var output = mzml.DecodedArrays.init(tracker.allocator(), .{ .array_bytes = limit });
+                defer output.deinit();
+                const decoded = try output.decodeArrayText(.{ .primitive = .float64, .pipeline = pipeline }, values.len, &pieces);
+                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(values), std.mem.sliceAsBytes(decoded.float64));
+            }
+            try std.testing.expect(tracker.peak <= limit + 1 + values.len * @sizeOf(f64) + 256 * 1024);
         }
-        // The payload buffer, the values, and fixed state (window and decoding tables).
-        try std.testing.expect(tracker.peak <= limit + 1 + values.len * @sizeOf(f64) + 256 * 1024);
+    }
+}
+
+test "[property] - [mzML zstd arrays]: arrays that keep getting longer do not each move the buffers kept between them" {
+    const count = 600;
+    var values: [count]f64 = undefined;
+    for (&values, 0..) |*value, i| value.* = @floatFromInt(i);
+    var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
+    defer encoder.deinit();
+    for (ZSTD_PIPELINES) |pipeline| {
+        var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+        var output = mzml.DecodedArrays.init(tracker.allocator(), .{});
+        defer output.deinit();
+        for (1..count + 1) |length| {
+            encoder.reset();
+            const fixed_point: ?f64 = switch (pipeline) {
+                .linear_zstd => 1000,
+                .slof_zstd => 3000,
+                else => null,
+            };
+            const wire = try encoder.encode(f64, values[0..length], .{ .pipeline = pipeline, .fixed_point = fixed_point });
+            var text: [count * 12]u8 = undefined;
+            var pieces: Pieces = .{ .text = try mzml.base64.encode(&text, wire), .step = 4096 };
+            const decoded = try output.decodeArrayText(.{ .primitive = .float64, .pipeline = pipeline }, length, &pieces);
+            for (values[0..length], decoded.float64) |value, back| try std.testing.expectApproxEqAbs(value, back, 0.2);
+        }
+        try std.testing.expect(tracker.allocations <= count + 20);
     }
 }
 
@@ -273,7 +299,6 @@ test "[property] - [mzML zstd arrays]: payload buffers that grew for an outlier 
     defer output.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
-    // Noise does not compress, so the payload is as large as the array: 2 MiB.
     const big = try std.testing.allocator.alloc(f64, 256 * 1024);
     defer std.testing.allocator.free(big);
     var random = std.Random.DefaultPrng.init(3);
@@ -289,7 +314,6 @@ test "[property] - [mzML zstd arrays]: payload buffers that grew for an outlier 
         var pieces: Pieces = .{ .text = try mzml.base64.encode(text, wire), .step = 64 * 1024 };
         const values = try output.decodeArrayText(.{ .primitive = .float64, .pipeline = pipeline }, big.len, &pieces);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(big), std.mem.sliceAsBytes(values.float64));
-        // What stays held is the values' storage and fixed state, not the payload buffers too.
         try std.testing.expect(tracker.held < big.len * @sizeOf(f64) + 512 * 1024);
     }
 }

@@ -1,4 +1,6 @@
-//! Verifies binary-array wire boundaries through the public package.
+//! Tests Base64, zlib, SHA-1, and the composed array pipelines through the public package. The
+//! fixed streams come from Python's zlib or were built by hand, never by zmz. `std`'s inflate is a
+//! reference for valid streams only, since it can panic on damaged ones.
 
 const std = @import("std");
 const mzml = @import("zmz").mzml;
@@ -6,8 +8,8 @@ const base64 = mzml.base64;
 const zlib = mzml.zlib;
 const arrays = mzml.arrays;
 const sha1 = mzml.sha1;
+const PeakAllocator = @import("../mzml/support.zig").PeakAllocator;
 
-// Decodes text in one call: the reference for split updates.
 fn decodeWhole(text: []const u8) base64.Decoder.Error!base64.Counts {
     var output: [1536]u8 = undefined;
     var decoder = base64.Decoder.init(&output);
@@ -32,7 +34,11 @@ fn compareBase64Updates(text: []const u8, capacity: usize) !void {
     };
     try std.testing.expectEqual(scalar_error, bulk_error);
     try std.testing.expectEqualDeep(scalar.counts, bulk.counts);
-    if (bulk_error == null) try std.testing.expectEqualSlices(u8, scalar_output[0..scalar.counts.decoded_bytes], bulk_output[0..bulk.counts.decoded_bytes]);
+    if (bulk_error == null) try std.testing.expectEqualSlices(
+        u8,
+        scalar_output[0..scalar.counts.decoded_bytes],
+        bulk_output[0..bulk.counts.decoded_bytes],
+    );
 }
 
 fn decompressReference(output: []u8, source: []const u8) zlib.DecompressError![]u8 {
@@ -153,7 +159,6 @@ test "[failure] - [base64]: rejects malformed tails and remains failed" {
     const cases = .{
         .{ "Z", error.TruncatedInput },
         .{ "Zg=", error.TruncatedInput },
-        // Unpadded tails are refused, as BINARY.md says, whatever their length.
         .{ "Zg", error.TruncatedInput },
         .{ "Zm9vYg", error.TruncatedInput },
         .{ "Zm9vYmE", error.TruncatedInput },
@@ -214,7 +219,6 @@ test "[property] - [base64]: pieces of pieceFor characters always fit a retarget
         var decoder = base64.Decoder.init(&.{});
         var rest: []const u8 = text;
         while (rest.len != 0) {
-            // Shorter pieces leave a partial quartet for the next one.
             const piece = @min(rest.len, 1 + random.random().uintLessThan(usize, base64.Decoder.pieceFor(size)));
             decoder.retarget(window[0..size]);
             try decoder.update(rest[0..piece]);
@@ -232,27 +236,21 @@ test "[edge] - [base64]: a retarget drops the bytes not yet taken and keeps the 
     var first: [8]u8 = undefined;
     var second: [8]u8 = undefined;
     var decoder = base64.Decoder.init(&first);
-    // "Zm9v" is "foo"; "Ym" opens a quartet that the next piece closes as "bar".
     try decoder.update("Zm9vYm");
     try std.testing.expectEqualStrings("foo", first[0..3]);
-    // The three bytes were never taken: the new window starts empty and they are not handed out.
     decoder.retarget(&second);
     try std.testing.expectEqual(@as(usize, 0), decoder.take().len);
     try decoder.update("Fy");
     try std.testing.expectEqualStrings("bar", decoder.take());
     try std.testing.expectEqualStrings("bar", second[0..3]);
-    // The first window is left alone once the decoder has moved off it.
     try std.testing.expectEqualStrings("foo", first[0..3]);
-    // Taking first, then retargeting, loses nothing, and a window may be retargeted onto itself.
     decoder.retarget(&second);
     try decoder.update("YmF6");
     try std.testing.expectEqualStrings("baz", decoder.take());
     const counts = try decoder.finish();
-    // The counts are of the whole text, dropped bytes included.
     try std.testing.expectEqual(@as(usize, 9), counts.decoded_bytes);
     try std.testing.expectEqual(@as(usize, 12), counts.significant_bytes);
 
-    // A window too small for what an update decodes fails as any output does.
     var small: [2]u8 = undefined;
     var short = base64.Decoder.init(&first);
     short.retarget(&small);
@@ -281,7 +279,6 @@ test "[property] - [base64]: checks text far larger than its window with exact c
     random.random().bytes(&source);
     var encoded: [13_336]u8 = undefined;
     const plain = try base64.encode(&encoded, &source);
-    // XML text: the Base64 broken into lines of 76 characters.
     var text_buffer: [13_336 + 13_336 / 76 * 2]u8 = undefined;
     var text_length: usize = 0;
     for (plain, 0..) |byte, i| {
@@ -294,16 +291,17 @@ test "[property] - [base64]: checks text far larger than its window with exact c
     }
     const text = text_buffer[0..text_length];
     var window: [48]u8 = undefined;
-    try std.testing.expectEqual(base64.Counts{ .text_bytes = text.len, .significant_bytes = plain.len, .decoded_bytes = source.len }, try checkWindowed(text, &window, &source));
+    try std.testing.expectEqual(
+        base64.Counts{ .text_bytes = text.len, .significant_bytes = plain.len, .decoded_bytes = source.len },
+        try checkWindowed(text, &window, &source),
+    );
 
-    // Errors far past the first window are found where they are, and stay.
     const bad = try std.testing.allocator.dupe(u8, text);
     defer std.testing.allocator.free(bad);
     bad[9_000] = '*';
     try std.testing.expectError(error.InvalidCharacter, checkWindowed(bad, &window, &source));
     @memcpy(bad, text);
     try std.testing.expectError(error.TruncatedInput, checkWindowed(bad[0 .. bad.len - 1], &window, &source));
-    // 10,000 bytes end in one byte and "==": a set unused bit in the last character is refused.
     try std.testing.expectEqualStrings("==", text[text.len - 2 ..]);
     bad[bad.len - 3] = switch (text[text.len - 3]) {
         'A' => 'B',
@@ -401,9 +399,7 @@ test "[property] - [base64]: bulk input matches quartet decoding at errors, capa
 // --- Zlib ---
 
 test "[unit] - [zlib]: decodes independent stored and fixed Huffman streams" {
-    // RFC 1950 wrapper around a stored DEFLATE block containing ASCII abc.
     const stored = "\x78\x01\x01\x03\x00\xfc\xffabc\x02\x4d\x01\x27";
-    // Python zlib.compress(b"hello") produced this fixed-Huffman stream.
     const fixed = "\x78\x9c\xcb\x48\xcd\xc9\xc9\x07\x00\x06\x2c\x02\x15";
     var output: [16]u8 = undefined;
     try std.testing.expectEqualStrings("abc", try zlib.decompress(&output, stored));
@@ -430,9 +426,6 @@ test "[failure] - [zlib]: rejects truncation, corruption, trailing input, and al
 }
 
 test "[edge] - [zlib]: rejects streams declaring 31 or 32 distance codes, as zlib does" {
-    // One dynamic block holding "a", with literal lengths for 'a' and end of block and one distance
-    // code of length 1 then zeros, so only HDIST differs. Built bit by bit. Only 30 distance codes
-    // exist; zlib, zlib-ng, and GNU gzip reject a header declaring 31 or 32 even when they are unused.
     const thirty = "\x78\x01\x05\xdd\x21\x01\x00\x00\x00\x00\x90\xad\xfe\x9f\x60\x89\x00\x62\x00\x62";
     const thirty_one = "\x78\x01\x05\xde\x21\x01\x00\x00\x00\x00\x90\xad\xfe\x9f\xe0\x89\x00\x62\x00\x62";
     const thirty_two = "\x78\x01\x05\xdf\x21\x01\x00\x00\x00\x00\x90\xad\xfe\x9f\x60\x8a\x00\x62\x00\x62";
@@ -446,7 +439,6 @@ test "[edge] - [zlib]: rejects streams declaring 31 or 32 distance codes, as zli
 test "[edge] - [zlib]: treats empty slices inside the other buffer as disjoint" {
     var buffer: [32]u8 = undefined;
     try std.testing.expectError(error.TruncatedInput, zlib.decompress(buffer[0..16], buffer[4..4]));
-    // Python's zlib.compress(b"") and the stored "abc" stream, each with an empty output inside it.
     const empty = "\x78\x9c\x03\x00\x00\x00\x00\x01";
     @memcpy(buffer[0..empty.len], empty);
     try std.testing.expectEqual(@as(usize, 0), (try zlib.decompress(buffer[4..4], buffer[0..empty.len])).len);
@@ -466,7 +458,6 @@ test "[property] - [zlib]: decodes exact outputs around loop, staging, and windo
     var compressor = try zlib.Compressor.init(std.testing.allocator, .even);
     defer compressor.deinit();
     var random = std.Random.DefaultPrng.init(std.testing.random_seed);
-    // A random window followed by a copy of its start can only be coded with 32,768-byte distances.
     var source: [32768 + 4096]u8 = undefined;
     random.random().bytes(source[0..32768]);
     @memcpy(source[32768..], source[0..4096]);
@@ -476,7 +467,6 @@ test "[property] - [zlib]: decodes exact outputs around loop, staging, and windo
     const far = try compressor.compress(&compressed, &source);
     try std.testing.expect(far.len < 32768 + 2048);
     try expectExactDecode(&source, far, &output, &reference);
-    // A random 251-byte head repeated: literals, then matches running to each output's end.
     for ([_]usize{ 288, 289, 290, 16383, 16384, 16385 }) |len| {
         const plain = source[0..len];
         random.random().bytes(plain[0..251]);
@@ -561,13 +551,11 @@ test "[failure] - [zlib]: streaming calls out of order fail with InvalidState" {
     try std.testing.expectError(error.InvalidState, compressor.finishWriter());
     var output: [64]u8 = undefined;
     const source = try compressor.start(&output);
-    // finishWriter ends a startWriter stream; this one stays open for finish.
     try std.testing.expectError(error.InvalidState, compressor.finishWriter());
     try source.writeAll("abc");
     var plain: [3]u8 = undefined;
     try std.testing.expectEqualStrings("abc", try zlib.decompress(&plain, try compressor.finish()));
     try std.testing.expectError(error.InvalidState, compressor.finish());
-    // finish returns start's output, which a startWriter stream does not have.
     var sink = std.Io.Writer.fixed(&output);
     _ = try compressor.startWriter(&sink);
     try std.testing.expectError(error.InvalidState, compressor.finish());
@@ -578,7 +566,6 @@ test "[failure] - [zlib]: streaming calls out of order fail with InvalidState" {
 test "[failure] - [zlib]: a one-call compression that runs out of output is closed" {
     var compressor = try zlib.Compressor.init(std.testing.allocator, .fast);
     defer compressor.deinit();
-    // Incompressible input fills the output while it is written, before the stream ends.
     const source = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
     defer std.testing.allocator.free(source);
     var random = std.Random.DefaultPrng.init(std.testing.random_seed);
@@ -602,7 +589,6 @@ test "[integration] - [array encoder]: a stream whose source failed is closed" {
     var discard: std.Io.Writer.Discarding = .init(&.{});
     try std.testing.expectError(error.InvalidValue, arrays.Source.of(f64, &bad, options, &encoder).writeTo(&discard.writer));
     try std.testing.expectError(error.InvalidState, compressor.finishWriter());
-    // A failed start leaves no earlier stream open either.
     var output: [64]u8 = undefined;
     _ = try compressor.start(&output);
     try std.testing.expectError(error.OutputTooSmall, compressor.start(output[0..1]));
@@ -644,8 +630,6 @@ test "[property] - [zlib]: matches valid streaming output and bounds corrupt or 
             for ([_]u8{ 0, 1, 0x80, 0xff }) |mask| {
                 wire[position] = original ^ mask;
                 const observed = zlib.decompress(&actual, wire);
-                // HACK: Zig 0.16's std inflate can panic on malformed short-bit tails, so it is the
-                // reference only for successful streams; compare errors too once std is fixed.
                 if (observed) |bytes| {
                     try std.testing.expectEqualSlices(u8, try decompressReference(&reference, wire), bytes);
                 } else |failure| switch (failure) {
@@ -676,7 +660,6 @@ test "[failure] - [zlib]: a byte after the stream is trailing input on every rou
     const wire = compressed[0 .. valid.len + 1];
     var output: [64]u8 = undefined;
     try std.testing.expectError(error.TrailingInput, zlib.decompress(&output, wire));
-    // Streamed from a slice, and from a reader, in every build including the portable one.
     decompressor.start(wire);
     const from_slice = while (true) {
         _ = (decompressor.read(&output) catch |err| break err) orelse break error.NoFailure;
@@ -700,7 +683,6 @@ test "[property] - [zlib]: streamed inflation matches whole-stream results and e
     var source: [3000]u8 = undefined;
     var compressed: [4096]u8 = undefined;
     var whole: [source.len + 64]u8 = undefined;
-    // One byte more than whole, so a stream that outgrows whole shows as OutputTooSmall.
     var streamed: [whole.len + 1]u8 = undefined;
     for (&source, 0..) |*byte, index| byte.* = if (index % 50 < 45) @intCast(index % 7) else random.random().int(u8);
     const valid = try compressor.compress(&compressed, &source);
@@ -717,7 +699,8 @@ test "[property] - [zlib]: streamed inflation matches whole-stream results and e
                 var total: usize = 0;
                 const actual = while (true) {
                     if (total > whole.len) break error.OutputTooSmall;
-                    const piece = (decompressor.read(streamed[total..][0..@min(window, streamed.len - total)]) catch |err| break err) orelse break total;
+                    const rest = streamed[total..];
+                    const piece = (decompressor.read(rest[0..@min(window, rest.len)]) catch |err| break err) orelse break total;
                     total += piece.len;
                 };
                 if (expected) |bytes| {
@@ -755,8 +738,6 @@ test "[property] - [zlib]: split writer input and split reader input match one-c
     }
     var whole: [source.len + 64]u8 = undefined;
     var streamed: [whole.len]u8 = undefined;
-    // The valid stream, cut short at each tested length, and with a bit flipped in the header,
-    // the body, and the checksum.
     for ([_]usize{ valid.len, 0, 1, valid.len / 2, valid.len - 1 }) |length| {
         for ([_]?usize{ null, 0, valid.len / 2, valid.len - 2 }) |flipped| {
             if (flipped != null and length != valid.len) continue;
@@ -790,7 +771,6 @@ test "[property] - [zlib]: split writer input and split reader input match one-c
 // --- Array composition ---
 
 test "[integration] - [arrays]: matches fixed little-endian Base64 vectors" {
-    // Fixed byte vectors are independent of the array encoder and decoder.
     const cases = .{
         .{ f32, [_]f32{1}, "AACAPw==" },
         .{ f64, [_]f64{ 1, -0.0, std.math.inf(f64) }, "AAAAAAAA8D8AAAAAAAAAgAAAAAAAAPB/" },
@@ -824,7 +804,6 @@ test "[integration] - [arrays]: matches fixed little-endian Base64 vectors" {
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&expected), std.mem.sliceAsBytes(&output));
         const borrowed = try arrays.encodeWire(T, &expected, .{}, .{ .wire = &.{}, .transformed = &.{} }, null);
         try std.testing.expectEqual(@intFromPtr(expected[0..].ptr), @intFromPtr(borrowed.ptr));
-        // A zlib envelope can decode into typed output without transformed scratch.
         var compressor = try zlib.Compressor.init(std.testing.allocator, .even);
         defer compressor.deinit();
         const compressed = try arrays.encode(T, &encoded, &expected, .{ .pipeline = .zlib }, scratch, .{ .zlib = &compressor });
@@ -833,16 +812,17 @@ test "[integration] - [arrays]: matches fixed little-endian Base64 vectors" {
     }
 }
 
-test "[failure] - [arrays]: rejects overlap, type, size, and limit errors" {
+test "[failure] - [arrays]: rejects overlapping buffers and values of another type or size" {
     var output: [4]u64 = undefined;
     const bytes = std.mem.sliceAsBytes(&output);
     const source = [_]u8{ 4, 3, 2, 1 };
     var values: [1]i32 = undefined;
     try arrays.decodeWire(i32, &values, &source, .none, &.{});
     try std.testing.expectEqual(@as(i32, 0x01020304), values[0]);
-    try std.testing.expectError(error.OverlappingBuffers, arrays.decodeWire(i64, std.mem.bytesAsSlice(i64, bytes)[0..1], bytes[1..9], .none, &.{}));
-    try std.testing.expectError(error.OverlappingBuffers, arrays.decodeWire(i64, std.mem.bytesAsSlice(i64, bytes)[0..1], bytes[0..8], .zlib, &.{}));
-    try std.testing.expectError(error.OverlappingBuffers, arrays.decodeWire(i64, std.mem.bytesAsSlice(i64, bytes)[0..1], bytes[0..16], .none, bytes[8..16]));
+    const first = std.mem.bytesAsSlice(i64, bytes)[0..1];
+    try std.testing.expectError(error.OverlappingBuffers, arrays.decodeWire(i64, first, bytes[1..9], .none, &.{}));
+    try std.testing.expectError(error.OverlappingBuffers, arrays.decodeWire(i64, first, bytes[0..8], .zlib, &.{}));
+    try std.testing.expectError(error.OverlappingBuffers, arrays.decodeWire(i64, first, bytes[0..16], .none, bytes[8..16]));
     try std.testing.expectError(error.DecodedSizeMismatch, arrays.decodeWire(i32, &values, source[0..3], .none, &.{}));
     try std.testing.expectError(error.TypeMismatch, arrays.decodeWire(i32, &values, &source, .pic, &.{}));
 }
@@ -853,7 +833,6 @@ test "[integration] - [arrays]: decodes a frozen zlib envelope" {
     const scratch: arrays.Scratch = .{ .wire = &wire_buffer, .transformed = &transformed };
     var output: [3]f64 = undefined;
 
-    // Frozen Numpress vector with fixed point 4000, wrapped by Python zlib and Base64.
     try arrays.decode(f64, &output, "eJxzWO/AAAFXuSpUARP4Aqw=", .slof_zlib, scratch);
     try expectSlofBound(&.{ 0, 1, 10 }, &output, 4000);
 }
@@ -955,7 +934,7 @@ test "[failure] - [arrays]: rejects invalid configuration and aliasing" {
     );
 }
 
-test "[failure] - [arrays]: rejects short scratch and mismatched counts" {
+test "[failure] - [arrays]: rejects scratch that is too short" {
     var wire_buffer: [128]u8 = undefined;
     var transformed: [128]u8 = undefined;
     var output: [3]f64 = undefined;
@@ -971,7 +950,6 @@ test "[failure] - [arrays]: rejects short scratch and mismatched counts" {
 }
 
 test "[failure] - [arrays]: returns DecodedSizeMismatch when a stream outgrows its declared values" {
-    // Python's zlib.compress of the little-endian doubles 1 and 2.
     const two = "eJxjYACBD/YMEOAAAAvnAXA=";
     var wire_buffer: [64]u8 = undefined;
     var transformed: [64]u8 = undefined;
@@ -981,9 +959,14 @@ test "[failure] - [arrays]: returns DecodedSizeMismatch when a stream outgrows i
     try std.testing.expectEqualSlices(f64, &.{ 1, 2 }, output[0..2]);
     try std.testing.expectError(error.DecodedSizeMismatch, arrays.decode(f64, output[0..1], two, .zlib, scratch));
     try std.testing.expectError(error.DecodedSizeMismatch, arrays.decode(f64, &output, two, .zlib, scratch));
-    try std.testing.expectError(error.DecodedSizeMismatch, arrays.decodeWire(f64, output[0..1], try base64.decode(&wire_buffer, two), .zlib, &.{}));
-    // Three SLOF values exceed the wire bound of one.
-    try std.testing.expectError(error.DecodedSizeMismatch, arrays.decode(f64, output[0..1], "eJxzWO/AAAFXuSpUARP4Aqw=", .slof_zlib, scratch));
+    try std.testing.expectError(
+        error.DecodedSizeMismatch,
+        arrays.decodeWire(f64, output[0..1], try base64.decode(&wire_buffer, two), .zlib, &.{}),
+    );
+    try std.testing.expectError(
+        error.DecodedSizeMismatch,
+        arrays.decode(f64, output[0..1], "eJxzWO/AAAFXuSpUARP4Aqw=", .slof_zlib, scratch),
+    );
 }
 
 test "[failure] - [array sources]: writeTo checks options before writing a byte" {
@@ -1020,10 +1003,15 @@ test "[failure] - [arrays]: too many Numpress values are the file's fault at any
     const bound = try arrays.wireBound(f64, output.len, .pic);
     var wire_buffer: [64]u8 = undefined;
     for ([_]usize{ bound, bound + 1, wire_buffer.len }) |size| {
-        try std.testing.expectError(error.DecodedSizeMismatch, arrays.decode(f64, &output, text, .pic, .{ .wire = wire_buffer[0..size], .transformed = &.{} }));
+        try std.testing.expectError(
+            error.DecodedSizeMismatch,
+            arrays.decode(f64, &output, text, .pic, .{ .wire = wire_buffer[0..size], .transformed = &.{} }),
+        );
     }
-    // Scratch below the bound is the caller's.
-    try std.testing.expectError(error.OutputTooSmall, arrays.decode(f64, &output, text, .pic, .{ .wire = wire_buffer[0 .. bound - 1], .transformed = &.{} }));
+    try std.testing.expectError(
+        error.OutputTooSmall,
+        arrays.decode(f64, &output, text, .pic, .{ .wire = wire_buffer[0 .. bound - 1], .transformed = &.{} }),
+    );
 }
 
 test "[integration] - [array encoder]: keeps every wire until reset for all pipelines" {
@@ -1045,7 +1033,6 @@ test "[integration] - [array encoder]: keeps every wire until reset for all pipe
         try arrays.decodeWire(f64, &output, wires[i], pipeline, &transformed);
         if (pipeline.transform()) |transform| switch (transform) {
             .pic => try std.testing.expectEqualSlices(f64, &.{ 0, 1, 11, 100 }, &output),
-            // Linear rounds each value to 1/1000.
             .linear => for (values, output) |value, decoded| try std.testing.expectApproxEqAbs(value, decoded, 0.5 / 1000.0),
             .slof => try expectSlofBound(&values, &output, 10000),
         } else try std.testing.expectEqualSlices(f64, &values, &output);
@@ -1057,6 +1044,79 @@ test "[integration] - [array encoder]: keeps every wire until reset for all pipe
         var output: [3]T = undefined;
         try arrays.decodeWire(T, &output, try encoder.encode(T, &typed, .{ .pipeline = .zlib }), .zlib, &.{});
         try std.testing.expectEqualSlices(T, &typed, &output);
+    }
+}
+
+test "[property] - [array encoder]: arrays that keep getting longer do not each move the buffer kept between them" {
+    var values: [3000]f64 = undefined;
+    for (&values, 0..) |*value, i| value.* = @as(f64, @floatFromInt(i * 7919 % 1009)) / 8;
+    for (std.enums.values(arrays.Pipeline)) |pipeline| {
+        var tracker: PeakAllocator = .{ .child = std.testing.allocator };
+        var encoder = arrays.Encoder.init(tracker.allocator(), .fast);
+        defer encoder.deinit();
+        _ = try encoder.encode(f64, values[0..100], .{
+            .pipeline = pipeline,
+            .fixed_point = if (pipeline.isNumpress() and pipeline.transform() != .pic) 1000 else null,
+        });
+        try std.testing.expect(tracker.allocations <= 3);
+        var length: usize = 1;
+        while (length <= values.len) : (length += 5) {
+            encoder.reset();
+            const fixed_point: ?f64 = switch (pipeline) {
+                .linear, .linear_zlib, .linear_zstd => 1000,
+                .slof, .slof_zlib, .slof_zstd => 3000,
+                else => null,
+            };
+            _ = try encoder.encode(f64, values[0..length], .{ .pipeline = pipeline, .fixed_point = fixed_point });
+        }
+        try std.testing.expect(tracker.allocations <= 20);
+    }
+}
+
+test "[property] - [array encoder]: a compressed wire holds its own size, not the most it could have been" {
+    const count = 200_000;
+    const values = try std.testing.allocator.alloc(f64, count);
+    defer std.testing.allocator.free(values);
+    for (values, 0..) |*value, i| value.* = @floatFromInt(i / 5000);
+    inline for (.{ arrays.Pipeline.zlib, arrays.Pipeline.zstd, arrays.Pipeline.shuffle_zstd }) |pipeline| {
+        var held: struct { child: std.mem.Allocator, largest: usize = 0 } = .{ .child = std.testing.allocator };
+        const Largest = @TypeOf(held);
+        const allocator: std.mem.Allocator = .{ .ptr = &held, .vtable = &.{
+            .alloc = struct {
+                fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+                    const self: *Largest = @ptrCast(@alignCast(context));
+                    self.largest = @max(self.largest, len);
+                    return self.child.rawAlloc(len, alignment, ret_addr);
+                }
+            }.alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = struct {
+                fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+                    const self: *Largest = @ptrCast(@alignCast(context));
+                    self.child.rawFree(memory, alignment, ret_addr);
+                }
+            }.free,
+        } };
+        var encoder = arrays.Encoder.init(allocator, .fast);
+        defer encoder.deinit();
+        _ = try encoder.compressorFor(pipeline);
+        held.largest = 0;
+        const wire = try encoder.encode(f64, values, .{ .pipeline = pipeline });
+        try std.testing.expect(wire.len < values.len);
+        try std.testing.expect(held.largest < 2 * wire.len + 32 * 1024);
+        const decoded = try std.testing.allocator.alloc(f64, count);
+        defer std.testing.allocator.free(decoded);
+        const scratch = try std.testing.allocator.alloc(u8, count * @sizeOf(f64));
+        defer std.testing.allocator.free(scratch);
+        try arrays.decodeWire(f64, decoded, wire, pipeline, scratch);
+        try std.testing.expectEqualSlices(f64, values, decoded);
+        const first = try std.testing.allocator.dupe(u8, wire);
+        defer std.testing.allocator.free(first);
+        encoder.reset();
+        _ = try encoder.encode(f64, values[0..10], .{ .pipeline = pipeline });
+        encoder.reset();
+        try std.testing.expectEqualSlices(u8, first, try encoder.encode(f64, values, .{ .pipeline = pipeline }));
     }
 }
 
@@ -1085,7 +1145,13 @@ test "[property] - [array encoder]: streamed zlib matches encoding whole then co
             for ([_]?f64{ null, 1000 }) |fixed_point| {
                 encoder.reset();
                 const actual = encoder.encode(f64, &values, .{ .pipeline = pair[0], .fixed_point = fixed_point });
-                const plain = arrays.encodeWire(f64, &values, .{ .pipeline = pair[1], .fixed_point = fixed_point }, .{ .wire = &.{}, .transformed = transformed }, null);
+                const plain = arrays.encodeWire(
+                    f64,
+                    &values,
+                    .{ .pipeline = pair[1], .fixed_point = fixed_point },
+                    .{ .wire = &.{}, .transformed = transformed },
+                    null,
+                );
                 if (plain) |bytes| {
                     try std.testing.expectEqualSlices(u8, try compressor.compress(wire_buffer, bytes), try actual);
                 } else |err| try std.testing.expectError(err, actual);
@@ -1120,7 +1186,6 @@ test "[property] - [array encoder]: f32 Numpress input matches its f64 copy and 
         try std.testing.expectEqualSlices(u8, from_wide, from_narrow);
         var decoded: [narrow.len]f64 = undefined;
         try arrays.decodeWire(f64, &decoded, from_narrow, pipeline, &transformed);
-        // PIC rounds to integers; the chosen Linear and SLOF fixed points keep far finer steps.
         for (wide, decoded) |value, output| {
             if (pipeline.transform().? == .pic)
                 try std.testing.expectApproxEqAbs(value, output, 0.5)
@@ -1184,10 +1249,13 @@ test "[integration] - [arrays]: reports the first decode error without rescannin
     try std.testing.expectError(error.TruncatedInput, arrays.decode(i32, output[0..1], "BAM", .none, scratch));
     try std.testing.expectError(error.NonCanonicalTail, arrays.decode(i32, output[0..1], "BR==", .none, scratch));
     try std.testing.expectError(error.OverlappingBuffers, arrays.decode(i32, &output, std.mem.sliceAsBytes(&output), .none, scratch));
-    try std.testing.expectError(error.OverlappingBuffers, arrays.decode(i32, &output, "BAMCAQ==", .none, .{ .wire = std.mem.sliceAsBytes(&output), .transformed = &.{} }));
+    try std.testing.expectError(
+        error.OverlappingBuffers,
+        arrays.decode(i32, &output, "BAMCAQ==", .none, .{ .wire = std.mem.sliceAsBytes(&output), .transformed = &.{} }),
+    );
 }
 
-test "[integration] - [arrays]: round trips every established pipeline" {
+test "[edge] - [arrays]: takes an empty array through every pipeline and back" {
     var wire_buffer: [128]u8 = undefined;
     var transformed: [128]u8 = undefined;
     var output: [0]f64 = .{};
@@ -1208,8 +1276,6 @@ test "[integration] - [arrays]: round trips every established pipeline" {
     }
 }
 
-// Without SHA extensions update is std's own, so this checks the extension path where the CPU
-// has it.
 test "[property] - [SHA-1]: matches std across lengths and splits" {
     var source: [1200]u8 = undefined;
     var random = std.Random.DefaultPrng.init(std.testing.random_seed);

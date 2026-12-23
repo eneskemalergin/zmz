@@ -1,6 +1,5 @@
-//! The numbered causes every format's saved `Diagnostic` reports, so `ZMZ0013` means the same thing
-//! in each. Numbers are stable: a published number is never reused for another cause, and a new
-//! cause takes a new number.
+//! The numbered causes that every format's `Diagnostic` reports, so that `ZMZ0013` means the same
+//! in each. A published number is never used for another cause; 30 stays unused.
 
 pub const Id = enum(u16) {
     out_of_memory = 1,
@@ -32,10 +31,10 @@ pub const Id = enum(u16) {
     io_failed = 27,
     canceled = 28,
     count_mismatch = 29,
-    // 30 stays unused: IDs are stable.
     source_failed = 31,
     pair_mismatch = 32,
     checksum_mismatch = 33,
+    input_decompression_failed = 34,
 
     pub fn description(self: Id) []const u8 {
         return switch (self) {
@@ -71,6 +70,7 @@ pub const Id = enum(u16) {
             .count_mismatch => "count differs from the expected count",
             .pair_mismatch => "the two files of a data set do not belong together",
             .checksum_mismatch => "file checksum differs from the declared one",
+            .input_decompression_failed => "compressed input is damaged",
         };
     }
 };

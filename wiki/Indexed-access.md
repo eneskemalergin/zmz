@@ -1,87 +1,158 @@
 # Indexed access
 
-Streaming is great until you want spectrum `scan=48213` and nothing else. `IndexedReader` keeps a compact table of where every record starts and ends, then reads just that byte range on request.
+Reading forward is great until you want spectrum `scan=48213` and nothing else. An indexed mzML file ends with a table of where every record starts, and `IndexedReader` uses it to read just those bytes.
 
-## Opening an index
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/file-layout-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/file-layout-light.png">
+    <img alt="The sample file as a strip of 25,072 bytes: the header, four spectra, two chromatograms, and the index at the end. The record scan=20 is marked, bytes 10,424 to 15,411." src="assets/file-layout-light.png">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 1.</b> The sample file, to scale. Opening reads the header and the index at the end; a lookup then reads one box, however large the file around it is.</sub></p>
 
+## List and look up
+
+<!-- file: lookup.zig -->
 ```zig
-fn lookUp(allocator: std.mem.Allocator, io: std.Io, path: []const u8, id: []const u8) !void {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var index = try mzml.IndexedReader.build(allocator, .{ .file = .{ .handle = file, .io = io } }, .{});
-    defer index.deinit();
-    std.debug.print("{d} records\n", .{index.entryCount()});
+const std = @import("std");
+const mzml = @import("zmz").mzml;
 
-    var arrays = mzml.DecodedArrays.init(allocator, .{});
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const file = try std.Io.Dir.cwd().openFile(init.io, args[1], .{});
+    defer file.close(init.io);
+
+    const source: mzml.IndexedReader.Source = .{ .file = .{ .handle = file, .io = init.io } };
+    var report: ?mzml.Diagnostic = null;
+    var index = mzml.IndexedReader.buildWithDiagnostic(init.gpa, source, .{}, &report) catch |err| {
+        if (report) |found| std.debug.print("{f}\n", .{found});
+        return err;
+    };
+    defer index.deinit();
+
+    if (args.len == 2) {
+        for (0..index.entryCount()) |i| {
+            const entry = index.entryAt(i).?;
+            std.debug.print("{t} {d}: bytes {d} to {d}  {s}\n", .{
+                entry.kind, entry.ordinal, entry.start, entry.end, entry.id,
+            });
+        }
+        return;
+    }
+    var arrays = mzml.DecodedArrays.init(init.gpa, .{});
     defer arrays.deinit();
-    if (try index.byIdDecoded(allocator, id, &arrays)) |found| {
-        var record = found;
-        defer record.deinit();
-        std.debug.print("{s}: {d} arrays\n", .{ record.value.id, arrays.len() });
-    }
-    // Spectra by position: the 0th, 10th, 20th, ...
-    var ordinal: usize = 0;
-    while (try index.at(allocator, .spectrum, ordinal)) |found| : (ordinal += 10) {
-        var record = found;
-        defer record.deinit();
-    }
+    var record = try index.byIdDecoded(init.gpa, args[2], &arrays) orelse {
+        std.debug.print("no record has the ID {s}\n", .{args[2]});
+        return;
+    };
+    defer record.deinit();
+    std.debug.print("{s}: MS{?d}, {d} arrays\n", .{
+        record.value.id, try record.value.msLevel(index.header().groups), arrays.len(),
+    });
 }
 ```
 
-The source is either `.bytes` (a slice you already hold, such as a memory-mapped file) or `.file` (an open regular file, read with positional reads). Both are borrowed until `deinit`.
+```console
+$ lookup tiny.pwiz.1.1.mzML
+spectrum 0: bytes 6883 to 10424  scan=19
+spectrum 1: bytes 10424 to 15411  scan=20
+spectrum 2: bytes 15411 to 16940  scan=21
+spectrum 3: bytes 16940 to 20654  sample=1 period=1 cycle=22 experiment=1
+chromatogram 0: bytes 20654 to 22253  tic
+chromatogram 1: bytes 22253 to 24498  sic
+$ lookup tiny.pwiz.1.1.mzML scan=20
+scan=20: MS2, 2 arrays
+$ lookup tiny.pwiz.1.1.mzML scan=99
+no record has the ID scan=99
+```
 
-## Two ways to get an index
+- **By ID:** `byId(allocator, id)` and `byIdDecoded(allocator, id, &arrays)` match the whole ID exactly.
+- **By position:** `at(allocator, .spectrum, n)` and `atDecoded(...)` count from zero within the spectra, or within the chromatograms. That number is the record's **ordinal**.
+- **The list:** `entryCount()` and `entryAt(i)` go through all entries, spectra first.
+
+A lookup returns null when there is no such record, and otherwise an `owned.Record`. It is yours: it outlives later lookups, and needs its own `deinit`. An [array selector](Reading#decode-only-what-you-need) in `options.reader` applies to the decoding lookups as it does to forward reading.
+
+> [!NOTE]
+> The position is the place in the index, not the record's `index` attribute. They usually agree. In a file that numbers its spectra from 1, or leaves numbers out, they do not.
+
+## Use the file's index, or make one
 
 ```mermaid
 flowchart LR
-    open["build(..., .{})"] --> policy{policy}
-    policy -->|"open_embedded (default)"| emb["read the header,<br/>then the index at the end of the file"]
-    policy -->|rebuild| scan["read the whole file once,<br/>recording every record's span"]
-    emb --> ready[IndexedReader]
-    scan --> ready
-    emb -.->|"no index, or a damaged one"| err["MissingIndex / InvalidIndex / InvalidXml"]
+    b["IndexedReader.build"] == "open_embedded<br/>(the default)" ==> e["reads the header<br/>and the file's index"]
+    b -- "rebuild" --> r["reads the whole file<br/>once, keeps no arrays"]
+    e ==> ok([ready]):::ok
+    r --> ok
+    e -- "no index, or<br/>a broken one" --> x(["MissingIndex,<br/>InvalidIndex,<br/>DuplicateId"]):::fail
+    classDef ok fill:#116329,stroke:#4ac26b,color:#ffffff
+    classDef fail fill:#a40e26,stroke:#ff8182,color:#ffffff
+    linkStyle default stroke:#8b949e
 ```
 
-- **`.open_embedded`** (the default) reads the header and the `indexList` that indexedmzML appends. It looks for `indexListOffset` in the last `tail_bytes` (64 KiB) of the file and reads the header and the index, never the records, so opening costs what the number of records costs, not the size of the file.
-- **`.rebuild`** scans the whole file once, without keeping any binary text, and records every record's exact span. Use it for plain mzML, or when you do not trust an embedded index.
+<p align="center"><sub><b>Figure 2.</b> The two policies. There is no arrow from the red box to the rebuild: zmz never rescans a file on its own.</sub></p>
+
+- **`.open_embedded`** costs what the number of records costs, not the size of the file. The pointer to the index must stand in the last 64 KiB of the file (`tail_bytes`); the index itself may be longer.
+- **`.rebuild`** works for plain mzML and does not trust anything the file says about offsets: `.{ .policy = .rebuild }`.
 
 > [!IMPORTANT]
-> There is no automatic fallback. A missing or broken embedded index is an error, never a silent rescan. Whether a 20-minute rebuild is acceptable is your call, not the library's.
+> A missing or broken index is an error, never a silent rescan. Whether a 20-minute rebuild is acceptable is your call, not the library's.
+
+A program that accepts it can say so:
 
 ```zig
-var index = try mzml.IndexedReader.build(allocator, source, .{ .policy = .rebuild });
+/// The file's own index when it is good, otherwise one made from the records.
+fn openIndex(allocator: std.mem.Allocator, source: mzml.IndexedReader.Source) !mzml.IndexedReader {
+    const options: mzml.IndexedReader.Options = .{};
+    return mzml.IndexedReader.build(allocator, source, options) catch |err| switch (err) {
+        error.MissingIndex, error.InvalidIndex => rebuilt: {
+            std.debug.print("{t}: reading the whole file for its index\n", .{err});
+            break :rebuilt try mzml.IndexedReader.build(allocator, source, .{ .policy = .rebuild });
+        },
+        else => return err,
+    };
+}
 ```
 
-## Lookups
+For a file that you will open more than once, [write it a new index](Recipes#give-a-file-an-index) instead.
 
-- `byId(allocator, id)` and `byIdDecoded(allocator, id, &arrays)` find a record by its exact ID.
-- `at(allocator, kind, ordinal)` and `atDecoded(...)` take a zero-based position within spectra or within chromatograms.
-- `entryCount()` and `entryAt(position)` list the entries, spectra first, with each one's kind, ID, ordinal, and byte span.
+An index breaks easily. Change one word in the sample file's header, and every offset behind it is off by as many bytes:
 
-Every lookup returns an `owned.Record`, or null when the ID or position does not exist. The record is yours: it outlives later lookups and needs its own `deinit`. Decoded numbers go into the `DecodedArrays` you pass, under the usual [rules](Ownership-and-lifetimes#decoded-numbers).
+```console
+$ sed 's/William Pennington/W. Pennington/' tiny.pwiz.1.1.mzML > edited.mzML
+$ lookup edited.mzML scan=20
+[ZMZ0008] open_index: record index or index entry is invalid (InvalidIndex); stage=index; input_event=24498; xml_rule=unexpected_text
+error: InvalidIndex
+$ mzml-indexed edited.mzML scan=20 --rebuild
+spectrum scan=20 arrays=2
+  array=0 type=float64 count=10 first=0
+  array=1 type=float64 count=10 first=20
+```
 
-> [!NOTE]
-> The ordinal is the position in the index, not the record's `index` attribute. They usually agree; in a file that numbers its spectra from 1, or skips numbers, they do not.
+The records are fine, and a rebuilt index finds them. `mzml-indexed` is one of the [example programs](https://github.com/eneskemalergin/zmz/blob/main/examples/README.md).
 
-The array selector you set in `options.reader.array_selector` applies to `byIdDecoded` and `atDecoded`, exactly as in [forward reading](Reading#choosing-what-to-decode). Index building never calls it.
+## What a lookup checks
 
-## What is checked
+An index is a promise about byte offsets, and files break promises.
 
-An index is a promise about byte offsets, and files break promises. zmz checks rather than trusts:
+- **When it opens** the file's index, zmz checks that it is well-formed, that offsets increase and lie inside the file, and that `indexListOffset` leads to it. Two records of one kind with the same ID are `DuplicateId`.
+- **On every lookup,** the element at the offset must be the record the index names, with that kind and that ID. A stale offset is `InvalidIndex`, never the wrong spectrum. `InvalidXml` then means that the record itself is malformed.
+- **The file must not change.** Its size, inode, and modification time are kept at opening and compared on each lookup: a changed file is `StaleSource`.
+- **An ID shared** by a spectrum and a chromatogram is `AmbiguousId` for `byId`. Use `at` with the kind.
 
-- **On opening**, the embedded index must be well-formed: offsets in range and increasing, the first spectrum at the start of the spectrum list, `indexListOffset` pointing at the index. An `indexListOffset` that leads anywhere else, such as into a record's text or to another element, is `InvalidIndex`, reported at that offset. The other offsets are checked when they are looked up. Duplicate IDs within a kind are `DuplicateId`.
-- **On every lookup**, the element at the offset must be the record the index names, with that kind and ID: an offset that points at another record is `InvalidIndex`, and one that points into the middle of the markup fails to parse (`InvalidXml`), so a stale offset never returns the wrong spectrum. With `.open_embedded`, a lookup reads only that record, so it cannot tell whether the element is really a member of its list: an index built to deceive can point at an element of the same name and ID placed elsewhere, such as inside a comment or under another element. Nor can it tell whether the index lists every record: an index that leaves a record out leaves it unreachable, and positions count the index's entries, not the file's records. The lists' `count` attributes do not settle it, since real files get them wrong and zmz does not refuse a file over them. For files you do not trust, use `.rebuild`, which finds every record by reading the whole file.
-- **The file must not change.** For `.file` sources, zmz records the size, inode, and modification time when it opens, and checks them again on each lookup: a changed file is `StaleSource`.
-- An ID used by both a spectrum and a chromatogram is `AmbiguousId` for `byId`; use `at` with the kind instead.
+> [!WARNING]
+> With `.open_embedded`, a lookup reads one record and nothing around it. A file built to deceive can leave records out of its index, or point it at an element of the right name and ID in the wrong place, such as inside a comment. zmz cannot see that without reading the file, so use `.rebuild` for files you do not trust.
 
-The SHA-1 `fileChecksum` is read but not verified, because verifying it means reading the whole file, which is what the index exists to avoid. To check it, hash the file yourself with `mzml.sha1`.
+The SHA-1 `fileChecksum` is not verified, since that means reading the whole file, which is what the index exists to avoid. [Recipes](Recipes#verify-the-checksum-of-an-indexed-file) shows how to do it.
 
-## Memory
+## A source is a file or bytes
 
-IDs that are fixed text around an integer, like `controllerType=0 controllerNumber=1 scan=48213`, are stored as a shared pattern plus the number: about 34 bytes a record. Other IDs cost about their length more. With such IDs, a rebuilt index of four million spectra fits in about 140 MB. `options.records` (4,000,000 by default) and `options.index_bytes` (256 MiB) cap both; when opening an embedded index, `index_bytes` also covers the index's XML text, about 80 bytes a record with such IDs, so a file with more than about three million records needs a larger `index_bytes` to open.
+`.{ .file = .{ .handle = file, .io = io } }` reads an open regular file at the offsets it needs. `.{ .bytes = slice }` uses memory you already hold, such as a mapped file. Both are borrowed until `deinit`.
 
-The header is copied once at opening and lives until `deinit` (`index.header()`). With `.open_embedded`, its observed list counts stay zero, since no records were read; `entryCount()` has the numbers.
+A gzip file is refused with `UnsupportedSource`, since no offset leads into it. [Gzipped files](Gzipped-files#look-records-up) shows the way around.
 
-## Concurrency
+## Memory and threads
 
-A lookup reuses the reader's parsing storage, so one `IndexedReader` serves one thread at a time. For parallel lookups, open one reader per thread over the same file. Opening an embedded index again is cheap; a rebuilt one costs another scan.
+An index takes about 30 bytes a record when the IDs are fixed text around a number, such as `controllerType=0 controllerNumber=1 scan=48213`: the text is kept once, and the numbers in short form. Other IDs cost about their length more. An index of four million spectra holds about 120 MB. `options.records` (4,000,000) and `options.index_bytes` (256 MiB) bound it; opening an embedded index counts its XML too, about 80 bytes a record, so a file with more than about three million records needs a larger `index_bytes`.
+
+An index keeps one lookup's parsing storage and reuses it, so it serves one thread at a time. For parallel lookups, open one per thread over the same file. Opening an embedded index again is cheap; a rebuilt one costs another pass.

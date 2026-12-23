@@ -1,6 +1,6 @@
-//! Reads spectra and chromatograms through EOF, decoding modeled arrays or returning metadata only.
-//! The first record's metadata and header are copied so they can outlive the reader.
-//! Numeric slices belong to `DecodedArrays` and are consumed before its next use.
+//! Reads a file to its end and decodes every array, or returns the metadata only. A gzip file is
+//! read through its decompressor. The header and the first record are copied, so that they outlive
+//! the reader; decoded values belong to `DecodedArrays` and are used before it is used again.
 
 const std = @import("std");
 const mzml = @import("zmz").mzml;
@@ -25,7 +25,11 @@ pub fn main(init: std.process.Init) !void {
         defer file.close(init.io);
         var input_buffer: [64 * 1024]u8 = undefined;
         var input = file.reader(init.io, &input_buffer);
-        var reader = try mzml.StreamReader.init(init.gpa, &input.interface, .{ .payload = .skip });
+        const compressed = std.mem.eql(u8, input.interface.peek(2) catch "", "\x1f\x8b");
+        var gz = try mzml.zlib.gzip.Decompressor.init(init.gpa);
+        defer gz.deinit();
+        const source = if (compressed) gz.startReader(&input.interface, .{}) else &input.interface;
+        var reader = try mzml.StreamReader.init(init.gpa, source, .{ .payload = .skip, .gzip = &gz });
         defer reader.deinit();
         errdefer if (reader.diagnostic()) |diagnostic| {
             std.debug.print("{s}: {f}\n", .{ args[1], diagnostic });

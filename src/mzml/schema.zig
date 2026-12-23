@@ -1,7 +1,7 @@
-//! Defines supported mzML parent/child relationships.
-//!
-//! The module is internal: the readers, the writer, and the builder check structure with it, and
-//! only `MAX_DEPTH` reaches callers, as `mzml.MAX_DEPTH`.
+//! Which children each mzML element may have, which of them once only, and the elements' names,
+//! found through a hash that is perfect for them. The caller checks the namespace. Internal: the
+//! readers, the writer, and the builder check structure with it, and only `MAX_DEPTH` reaches
+//! callers, as `mzml.MAX_DEPTH`.
 
 const std = @import("std");
 const xml = @import("../xml/mzml_adapter.zig");
@@ -29,11 +29,11 @@ pub const MAX_DEPTH = xml.MAX_DEPTH;
 
 pub const Error = error{InvalidStructure};
 
-// The caller checks the namespace.
 pub fn kindOf(local_name: []const u8) ?model.Kind {
     if (local_name.len == 0) return null;
     const slot = KIND_SLOTS[kindSlot(local_name, KIND_MULTIPLIER)] orelse return null;
-    return if (std.mem.eql(u8, local_name, KIND_NAMES[@intFromEnum(slot)])) slot else null;
+    if (!std.mem.eql(u8, local_name, KIND_NAMES[@intFromEnum(slot)])) return null;
+    return slot;
 }
 
 pub fn children(kind: model.Kind) []const Rule {
@@ -112,12 +112,8 @@ pub fn checkHeader(header: model.Header) Error!void {
     if (header.document.text != null or header.run.text != null) return error.InvalidStructure;
 }
 
-// A child kind a parent allows, at most once unless many.
 const Rule = struct { kind: model.Kind, many: bool = false };
 
-// Element names find their kind in a table indexed by a hash of the name's length and its first,
-// middle, and last bytes. The multiplier is found at compile time so that no two names share a
-// slot, so a lookup costs one multiplication and one comparison.
 const KIND_NAMES = blk: {
     const kinds = std.meta.tags(model.Kind);
     var names: [kinds.len][]const u8 = undefined;
@@ -127,7 +123,8 @@ const KIND_NAMES = blk: {
 const KIND_SLOT_BITS = 9;
 
 fn kindSlot(name: []const u8, multiplier: u32) usize {
-    const key = @as(u32, @truncate(name.len)) | @as(u32, name[0]) << 8 | @as(u32, name[name.len / 2]) << 16 | @as(u32, name[name.len - 1]) << 24;
+    const key = @as(u32, @truncate(name.len)) | @as(u32, name[0]) << 8 |
+        @as(u32, name[name.len / 2]) << 16 | @as(u32, name[name.len - 1]) << 24;
     return (key *% multiplier) >> (32 - KIND_SLOT_BITS);
 }
 

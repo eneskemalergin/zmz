@@ -17,9 +17,6 @@ fn run(dir: std.Io.Dir, executable: []const u8, args: []const []const u8) ![]u8 
     return result.stdout;
 }
 
-// A failing example exits with 1, prints nothing to stdout, and names its error on a stderr line.
-// With report_path, stderr starts with the saved diagnostic for that file. Debug builds add an
-// error trace, so the rest of stderr is not compared.
 fn runFailing(dir: std.Io.Dir, executable: []const u8, args: []const []const u8, comptime err: anyerror, report_path: ?[]const u8) !void {
     const result = try runProcess(dir, executable, args);
     defer std.testing.allocator.free(result.stdout);
@@ -111,13 +108,23 @@ test "[cli] - [mzML 1.0 examples]: selects and reencodes through the ordinary AP
 test "[cli] - [mzML examples]: streams all codecs and retains group-based metadata after EOF" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    const source = try std.mem.replaceOwned(u8, std.testing.allocator, @embedFile("data/writer_plain.mzML"), "<spectrumList count=\"8\"", "<spectrumList count=\"1\"");
+    const source = try support.replaced(@embedFile("data/writer_plain.mzML"), "<spectrumList count=\"8\"", "<spectrumList count=\"1\"");
     defer std.testing.allocator.free(source);
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzML", .data = source });
     const decoded = try run(dir.dir, options.stream, &.{"input.mzML"});
     defer std.testing.allocator.free(decoded);
     try std.testing.expect(std.mem.indexOf(u8, decoded, "spectra: declared=1 observed=8\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, decoded, "retained: scan=none ms_level=1\nrecords=16 values=96\n"));
+    var compressed: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer compressed.deinit();
+    var gz = try mzml.zlib.gzip.Compressor.init(std.testing.allocator, .fast);
+    defer gz.deinit();
+    try (try gz.startWriter(&compressed.writer)).writeAll(source);
+    try gz.finishWriter();
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzML.gz", .data = compressed.written() });
+    const from_gzip = try run(dir.dir, options.stream, &.{"input.mzML.gz"});
+    defer std.testing.allocator.free(from_gzip);
+    try std.testing.expectEqualStrings(decoded, from_gzip);
     const metadata = try run(dir.dir, options.stream, &.{ "input.mzML", "--metadata" });
     defer std.testing.allocator.free(metadata);
     try std.testing.expect(std.mem.indexOf(u8, metadata, "  array=") == null);
@@ -133,7 +140,7 @@ test "[cli] - [mzML examples]: streams all codecs and retains group-based metada
     }
 }
 
-test "[cli] - [mzML examples]: selected decoding leaves unrequested codecs uninterpreted" {
+test "[cli] - [mzML examples]: selection leaves other codecs uninterpreted, and streams by leading parameters" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     const source = support.HEADER ++ "<spectrumList count='1' defaultDataProcessingRef='dp'>" ++
@@ -163,7 +170,7 @@ test "[cli] - [mzML examples]: selected decoding leaves unrequested codecs unint
     const late = try run(dir.dir, options.select, &.{ "input.mzML", "MS:1000514", "--stream" });
     defer std.testing.allocator.free(late);
     try std.testing.expectEqualStrings("", late);
-    const leading = try std.mem.replaceOwned(u8, std.testing.allocator, source, "<binary>AAAAAAAA8D8=</binary><cvParam cvRef='MS' accession='MS:1000514' name='m/z array'/>", "<cvParam cvRef='MS' accession='MS:1000514' name='m/z array'/><binary>AAAAAAAA8D8=</binary>");
+    const leading = try support.replaced(source, "<binary>AAAAAAAA8D8=</binary><cvParam cvRef='MS' accession='MS:1000514' name='m/z array'/>", "<cvParam cvRef='MS' accession='MS:1000514' name='m/z array'/><binary>AAAAAAAA8D8=</binary>");
     defer std.testing.allocator.free(leading);
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "leading.mzML", .data = leading });
     const streamed = try run(dir.dir, options.select, &.{ "leading.mzML", "MS:1000514", "--stream" });
@@ -211,7 +218,11 @@ test "[cli] - [mzML examples]: writes mixed primitive arrays and retrieves them 
         defer std.testing.allocator.free(written);
         const file = try dir.dir.openFile(std.testing.io, path, .{});
         defer file.close(std.testing.io);
-        var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .file = .{ .handle = file, .io = std.testing.io } }, .{ .policy = if (indexed) .open_embedded else .rebuild });
+        var index = try mzml.IndexedReader.build(
+            std.testing.allocator,
+            .{ .file = .{ .handle = file, .io = std.testing.io } },
+            .{ .policy = if (indexed) .open_embedded else .rebuild },
+        );
         defer index.deinit();
         var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
         defer decoded.deinit();
@@ -347,7 +358,7 @@ test "[cli] - [mzml-rewrite]: replaces and removes ordered record parameters wit
         var expected = try std.testing.allocator.dupe(u8, source);
         defer std.testing.allocator.free(expected);
         for (targets, case.replacements) |old, new| {
-            const changed = try std.mem.replaceOwned(u8, std.testing.allocator, expected, old, new);
+            const changed = try support.replaced(expected, old, new);
             std.testing.allocator.free(expected);
             expected = changed;
         }
@@ -384,7 +395,6 @@ test "[cli] - [mzml-rewrite]: replaces and removes ordered record parameters wit
 test "[cli] - [mzml-rewrite]: a wrong source count is replaced by the count written" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    // The source declares two spectra and holds one, as some real files miscount.
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzML", .data = support.HEADER ++
         "<spectrumList count='2' defaultDataProcessingRef='dp'><spectrum index='0' id='scan=1' defaultArrayLength='0'>" ++
         "<binaryDataArrayList count='0'/></spectrum></spectrumList></run></mzML>" });
@@ -443,7 +453,7 @@ test "[cli] - [mzml-rewrite]: failed rewrites remove partial output and never ov
 test "[cli] - [mzml-rewrite]: reencodes all codecs without changing values or record metadata" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    const repeated = try std.mem.replaceOwned(u8, std.testing.allocator, support.REFERENCED_DOCUMENT, "<referenceableParamGroupRef ref='encoding'/>", "<referenceableParamGroupRef ref='encoding'/><cvParam accession='MS:1000523' name='source label'/>" ++
+    const repeated = try support.replaced(support.REFERENCED_DOCUMENT, "<referenceableParamGroupRef ref='encoding'/>", "<referenceableParamGroupRef ref='encoding'/><cvParam accession='MS:1000523' name='source label'/>" ++
         "<cvParam accession='MS:1000576' name='source codec label'/>");
     defer std.testing.allocator.free(repeated);
     for ([_][]const u8{
@@ -527,12 +537,12 @@ test "[cli] - [mzml-rewrite]: reencodes all codecs without changing values or re
                 const left = before.get(i).?;
                 const right = after.get(i).?;
                 try std.testing.expectEqual(.zlib, right.encoding.pipeline);
-                try std.testing.expectEqual(std.meta.activeTag(left.values), std.meta.activeTag(right.values));
-                switch (left.values) {
-                    inline else => |values, tag| try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(values), std.mem.sliceAsBytes(@field(right.values, @tagName(tag)))),
-                }
+                try support.expectSameValues(left.values, right.values);
                 var entries: mzml.cv.EffectiveIterator = .{ .entries = record.binaryArrays()[i].params, .groups = header.groups };
-                var changed_entries: mzml.cv.EffectiveIterator = .{ .entries = actual.binaryArrays()[i].params, .groups = index.header().groups };
+                var changed_entries: mzml.cv.EffectiveIterator = .{
+                    .entries = actual.binaryArrays()[i].params,
+                    .groups = index.header().groups,
+                };
                 while (try entries.next()) |entry| {
                     const changed = (try changed_entries.next()).?;
                     if (changed == .cv and changed.cv.accession != null and changed.cv.accession.?.eql(.{ .raw = "MS:1000574" })) {
@@ -573,7 +583,7 @@ test "[cli] - [mzml-rewrite]: filtering assigns missing indexes and retains attr
         "</spectrumList><chromatogramList count='1' defaultDataProcessingRef='' sourceNote=''>" ++
         "<chromatogram id='tic' index='0' defaultArrayLength='1'>" ++ support.ARRAYS ++
         "</chromatogram></chromatogramList></run></mzML>";
-    const source = try std.mem.replaceOwned(u8, std.testing.allocator, indexed_source, " index='2'", "");
+    const source = try support.replaced(indexed_source, " index='2'", "");
     defer std.testing.allocator.free(source);
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzML", .data = source });
     try runFailing(dir.dir, options.rewrite, &.{ "input.mzML", "copy.mzML" }, error.MissingAttribute, "copy.mzML");
@@ -636,8 +646,6 @@ test "[cli] - [mzml-rewrite]: filtering assigns missing indexes and retains attr
     }
 }
 
-// Writes a continuous pair of three pixels into dir as NAME.imzML and NAME.ibd, the last pixel
-// with other intensities, and returns the pair's UUID.
 fn writeImage(dir: std.Io.Dir, comptime name: []const u8) !imzml.Uuid {
     const document = try dir.createFile(std.testing.io, name ++ ".imzML", .{ .read = true });
     defer document.close(std.testing.io);
@@ -689,11 +697,9 @@ test "[cli] - [imzml-image]: prints each pixel's intensity at the nearest m/z an
     defer std.testing.allocator.free(edge);
     try std.testing.expect(std.mem.endsWith(u8, edge, "3 1 300.125 9\n"));
 
-    // The binary file of another image, under this document's name: the UUIDs differ.
     _ = try writeImage(dir.dir, "other");
     try dir.dir.rename("other.ibd", dir.dir, "image.ibd", std.testing.io);
     try runFailing(dir.dir, options.image, &.{ "image.imzML", "210" }, error.PairMismatch, "image.imzML");
-    // A document without its binary file beside it, and a call without an m/z.
     try dir.dir.deleteFile(std.testing.io, "image.ibd");
     try runFailing(dir.dir, options.image, &.{ "image.imzML", "210" }, error.FileNotFound, null);
     try runFailing(dir.dir, options.image, &.{"image.imzML"}, error.InvalidArguments, null);

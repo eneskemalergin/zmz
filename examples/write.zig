@@ -1,8 +1,7 @@
-//! Constructs one example spectrum from numeric values and writes plain or indexed mzML.
-//! The values and the encoder stay borrowed until `writeRecordWithArrays` returns. File output
-//! streams each array through the encoder's compressor into the file and patches its
-//! `encodedLength` afterwards, so no buffer holds a compressed array whole.
-//! Output creation is exclusive; failed writes remove only the new partial file.
+//! Builds one spectrum from numbers and writes it as plain or indexed mzML. The values and the
+//! encoder stay borrowed until `writeRecordWithArrays` returns. File output compresses each array
+//! straight into the file, so none is held compressed. An existing file is refused, and a failed
+//! write removes only the new one.
 
 const std = @import("std");
 const mzml = @import("zmz").mzml;
@@ -15,7 +14,6 @@ pub fn main(init: std.process.Init) !void {
         return error.InvalidArguments;
     }
     const dir = std.Io.Dir.cwd();
-    // Indexed output rereads the file for its checksum.
     const file = try dir.createFile(init.io, args[1], .{ .exclusive = true, .read = indexed });
     errdefer dir.deleteFile(init.io, args[1]) catch {};
     defer file.close(init.io);

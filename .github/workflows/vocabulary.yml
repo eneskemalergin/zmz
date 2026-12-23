@@ -174,13 +174,24 @@ jobs:
             echo "A proposal of these releases was declined; nothing to do"
             exit 0
           fi
+          bot="41898282+github-actions[bot]@users.noreply.github.com"
+          # The review asks for edits on the branch. Once it holds a commit of anyone else's, the
+          # push below would drop it, so newer releases wait until that pull request is closed.
+          if [ -n "${open}" ]; then
+            others="$(gh pr view "${open}" --json commits \
+              | jq --arg bot "${bot}" '[.commits[].authors[] | select(.email != $bot)] | length')"
+            if [ "${others}" -ne 0 ]; then
+              echo "::notice::#${open} holds commits of its own; ${title} waits until it is merged or closed"
+              exit 0
+            fi
+          fi
           gh auth setup-git
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.email "${bot}"
           git switch -c "${branch}"
           git add vocabularies/manifest.json vocabularies/history.json src/cv/generated_data.zig
           git commit -m "${title}"
-          # The branch holds only the latest proposal; newer releases replace it.
+          # The branch holds only the latest proposal, which nobody has edited; this one replaces it.
           git push --force origin "${branch}"
           if [ -n "${open}" ]; then
             gh pr edit "${open}" --title "${title}" --body-file "${WORK}/body.md"

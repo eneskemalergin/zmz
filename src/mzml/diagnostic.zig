@@ -1,14 +1,15 @@
-//! Saved mzML failures contain values only and survive parser/output cleanup. Native Zig errors
-//! still control execution. IDs group related causes and keep explicit numbers; descriptions may
-//! change, but published IDs are not reused. Locations are optional physical byte offsets. Input
-//! events do not identify an exact bad decoded character; output offsets do not imply a successful
-//! flush. Formatting writes to the caller's sink without allocating or changing the report.
+//! What an mzML failure saves: plain values, which outlive the parser and its output. The Zig error
+//! still controls execution, and `Diagnostic` says where and why. A location is a physical byte
+//! offset: that of an input event does not name the exact character that was wrong, and an output
+//! offset does not mean that the bytes were flushed. Formatting allocates nothing.
 //!
-//! `init`, `initAny`, `xmlDetail`, `translate`, and `RecordPosition.of` are internal: the
-//! readers, writer, and `DecodedArrays` build reports with them.
+//! `init`, `initAny`, `ofGzip`, `xmlDetail`, `translate`, and `RecordPosition.of` are internal: the
+//! readers, the writer, and `DecodedArrays` make reports with them.
 
 const std = @import("std");
+const diagnostic_id = @import("../diagnostic_id.zig");
 const cv = @import("../cv/source.zig");
+const Gzip = @import("../binary/zlib.zig").gzip.Decompressor;
 const xml = @import("../xml/mzml_adapter.zig");
 const model = @import("model.zig");
 const StreamReader = @import("stream_reader.zig").StreamReader;
@@ -17,7 +18,7 @@ const Writer = @import("writer.zig");
 
 const Diagnostic = @This();
 
-pub const Id = @import("../diagnostic_id.zig").Id;
+pub const Id = diagnostic_id.Id;
 
 pub const Operation = enum {
     read_event,
@@ -35,13 +36,12 @@ pub const Operation = enum {
     close_list,
     finish,
 };
-pub const Stage = enum { xml, metadata, base64, array, index, output };
+pub const Stage = enum { input, xml, metadata, base64, array, index, output };
 pub const Location = union(enum) { input_event: u64, output_byte: u64 };
 pub const RecordPosition = struct {
     kind: enum { spectrum, chromatogram },
     ordinal: usize,
 
-    // Any kind other than spectrum counts as a chromatogram.
     pub fn of(kind: model.Kind, ordinal: usize) RecordPosition {
         return .{ .kind = if (kind == .spectrum) .spectrum else .chromatogram, .ordinal = ordinal };
     }
@@ -72,6 +72,7 @@ pub const Limit = enum {
     record_bytes,
     nodes,
     list_entries,
+    group_params,
     binary_text_bytes,
     array_bytes,
     record_array_bytes,
@@ -81,8 +82,9 @@ pub const Limit = enum {
     id_bytes,
     text_bytes,
     xml_declaration_bytes,
-    /// The fixed work budget of expanding one array's or node's parameter groups.
     expansion_work,
+    id_search,
+    decompressed_bytes,
 };
 pub const XmlRule = xml.Rule;
 pub const Detail = union(enum) {
@@ -124,8 +126,6 @@ pub fn init(code: Errors, operation: Operation, stage: Stage, detail: Detail) Di
         error.UnsupportedDictionary,
         error.ValueOutOfRange,
         => .array_decode_failed,
-        // A fixed point or an unsupported type is the caller's option when writing and a
-        // payload header or declaration when reading.
         error.InvalidFixedPoint => if (writing(operation)) .invalid_options else .array_decode_failed,
         error.TypeMismatch => if (writing(operation)) .invalid_options else .array_declaration_error,
         error.MissingFixedPoint, error.UnexpectedFixedPoint, error.MissingCompressor => .invalid_options,
@@ -198,7 +198,6 @@ pub fn init(code: Errors, operation: Operation, stage: Stage, detail: Detail) Di
     return .{ .id = id, .code = code, .operation = operation, .stage = stage, .detail = detail };
 }
 
-// An error outside the known sets, such as a text source's own, is reported as an I/O failure.
 pub fn initAny(code: anyerror, operation: Operation, stage: Stage, detail: Detail) Diagnostic {
     inline for (@typeInfo(Errors).error_set.?) |known| {
         if (code == @field(anyerror, known.name)) return init(@field(Errors, known.name), operation, stage, detail);
@@ -206,8 +205,19 @@ pub fn initAny(code: anyerror, operation: Operation, stage: Stage, detail: Detai
     return .{ .id = .io_failed, .code = code, .operation = operation, .stage = stage, .detail = detail };
 }
 
-// The node budget belongs to the caller, which reports it with its own maximum, so it gives no
-// detail here.
+pub fn ofGzip(gzip: ?*const Gzip, err: anyerror, operation: Operation) ?Diagnostic {
+    if (err != error.ReadFailed) return null;
+    const source = gzip orelse return null;
+    const cause = source.failure() orelse return null;
+    return switch (cause) {
+        error.ReadFailed => null,
+        error.LimitExceeded => .{ .id = .limit_exceeded, .code = cause, .operation = operation, .stage = .input, .detail = .{
+            .limit = .{ .name = .decompressed_bytes, .maximum = source.options.?.output_bytes },
+        } },
+        else => .{ .id = .input_decompression_failed, .code = cause, .operation = operation, .stage = .input },
+    };
+}
+
 pub fn xmlDetail(cursor: *const xml.Cursor) Detail {
     if (cursor.xml_rule) |rule| if (cursor.failure) |failure| if (failure == error.InvalidXml) return .{ .xml = rule };
     const limit = cursor.limit_failure orelse return .none;
@@ -220,7 +230,6 @@ pub fn xmlDetail(cursor: *const xml.Cursor) Detail {
     } };
 }
 
-// Only events inside the source portion of an indexed fragment are translated.
 pub fn translate(self: *Diagnostic, start: u64, length: u64, prefix: usize) void {
     const location = self.location orelse return;
     self.location = switch (location) {

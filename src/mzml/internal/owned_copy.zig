@@ -1,27 +1,25 @@
-//! Internal shared copier for owned values and the builder.
+//! The deep copier behind owned values and the builder. A slice of attributes that many nodes
+//! share, as the reader shares a scope's namespace declarations, is copied once.
 
 const std = @import("std");
 const cv = @import("../../cv/source.zig");
 const model = @import("../model.zig");
 const schema = @import("../schema.zig");
+const Arena = @import("arena.zig");
 
 pub const Error = std.mem.Allocator.Error || error{LimitExceeded};
-// A header copy also reads each group's ID.
 pub const HeaderError = Error || error{MissingAttribute};
 
 pub const Copier = struct {
-    allocator: std.mem.Allocator,
+    arena: *Arena,
     remaining: usize,
-    // The reader shares one attribute slice (a scope's namespace declarations) across many
-    // nodes and parameters; the copy reuses its last copy while the same slice repeats, so a
-    // run of them is copied once.
     shared: struct { source: []const model.Attribute = &.{}, copy: []const model.Attribute = &.{} } = .{},
 
     pub fn alloc(self: *Copier, comptime T: type, count: usize) Error![]T {
         const bytes = std.math.mul(usize, @sizeOf(T), count) catch return error.LimitExceeded;
         if (bytes > self.remaining) return error.LimitExceeded;
         self.remaining -= bytes;
-        return self.allocator.alloc(T, count);
+        return self.arena.take(T, count);
     }
 
     pub fn text(self: *Copier, source: []const u8) Error![]const u8 {
@@ -95,8 +93,6 @@ pub const Copier = struct {
         return result;
     }
 
-    // Groups are derived from the copied group definitions, as the reader derives them, so their
-    // entries are stored once; source.groups is not read.
     pub fn header(self: *Copier, source: model.Header) HeaderError!model.Header {
         var result = source;
         result.namespace_uri = try self.text(source.namespace_uri);

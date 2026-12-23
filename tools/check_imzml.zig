@@ -1,23 +1,12 @@
-//! Exercises reading, the index, and the checksums on explicit imzML pairs.
+//! Checks explicit imzML pairs: reads every record with its arrays, builds the index and compares
+//! the first, middle, and last spectrum read through it with the forward read, and verifies the
+//! checksums that the document declares. A document's binary file is the next argument when that
+//! ends in `.ibd`, and otherwise the file of the same name.
 //!
-//! Each argument is a document; its binary file is the next argument when that ends in `.ibd`,
-//! and otherwise the document's path with its extension replaced by `.ibd`. For each pair it
-//! compares the two UUIDs, reads every record with its arrays, builds the index and compares the
-//! first, middle, and last spectrum read through it (by ordinal, by pixel, and its record) with
-//! the forward read, verifies every checksum the document declares, and prints the totals.
-//!
-//! What a reader can get past is counted, not refused: a pair whose UUIDs differ is still read,
-//! a checksum that differs is reported, and the second line counts spectra without a position or
-//! outside the declared pixel counts, positions more than one spectrum has, arrays kept in the
-//! document, arrays without the external data term, uncompressed arrays whose encoded length is
-//! not their count times their size, arrays that overlap without being the same array, and the
-//! bytes of the binary file after its UUID that no array covers.
-//!
-//! A pair fails its own checks when its UUIDs are not equal byte for byte, which includes a
-//! document without one, or when a checksum it declares does not match. Such a pair is still
-//! printed in full, a line on standard error names what failed, the next pair is checked, and
-//! the process exits with status 1 at the end. Anything the library refuses stops at that pair,
-//! prints the pair, its error, and the saved diagnostic, and exits with status 1.
+//! What a reader can get past is counted, not refused, and the second line of the totals has those
+//! counts. A pair whose UUIDs or checksums do not match is still read to its end, and the process
+//! then exits with status 1. Anything that the library refuses stops there, with the pair, its
+//! error, and the saved diagnostic.
 
 const std = @import("std");
 const zmz = @import("zmz");
@@ -96,9 +85,7 @@ const Totals = struct {
     values: u64 = 0,
     lookups: usize = 0,
     uuid: enum { matches, differs, guid_order, absent } = .matches,
-    /// The storage mode the document declares; `both` when it declares the two.
     mode: enum { none, continuous, processed, both } = .none,
-    /// Distinct places of m/z arrays: one in a continuous pair.
     mz_places: usize = 0,
     checksums: struct { md5: ?Verified = null, sha1: ?Verified = null, sha256: ?Verified = null } = .{},
     no_position: usize = 0,
@@ -110,7 +97,6 @@ const Totals = struct {
     overlapping_arrays: usize = 0,
     unused_bytes: u64 = 0,
 
-    /// Whether the UUIDs are equal and every declared checksum matches.
     fn holds(self: Totals) bool {
         if (self.uuid != .matches) return false;
         inline for (.{ "md5", "sha1", "sha256" }) |kind| {
@@ -122,11 +108,8 @@ const Totals = struct {
 
 const Verified = enum { matches, differs, unreadable };
 
-/// The bytes an array takes in the binary file, and whether it is an m/z array.
 const Span = struct { start: u64, end: u64, mz: bool };
 
-// What a spectrum's m/z and intensity arrays in the binary file read as, for comparing two reads
-// of it. `external` says, for each array of the record, whether it lies there; null takes all.
 fn fingerprint(decoded: *const mzml.DecodedArrays, external: ?[]const bool) u64 {
     var hash = std.hash.Wyhash.init(0);
     for ([_]mzml.model.ArrayRole{ .mz, .intensity }) |role| {
@@ -155,7 +138,6 @@ fn checkPair(allocator: std.mem.Allocator, io: std.Io, document_path: []const u8
     var totals: Totals = .{};
     var buffer: [64 * 1024]u8 = undefined;
     var input = document.reader(io, &buffer);
-    // The UUIDs are compared here, so that a pair that fails the comparison is still read.
     var reader = try imzml.Reader.init(allocator, &input.interface, binary_source, .{ .uuid = .ignore });
     defer reader.deinit();
     errdefer if (report.* == null) {
@@ -237,14 +219,12 @@ fn checkPair(allocator: std.mem.Allocator, io: std.Io, document_path: []const u8
     if (index.len() != totals.spectra) return error.IndexMismatch;
     for (0..index.len()) |at| {
         const position = index.position(at) orelse continue;
-        // Counted once for each position that more than one spectrum has: at its first spectrum.
         totals.repeated_positions += @intFromBool(index.count(position) > 1 and index.find(position).? == at);
     }
     if (index.len() != 0) for ([_]usize{ 0, index.len() / 2, index.len() - 1 }) |at| {
         try index.read(at, &decoded);
         if (fingerprint(&decoded, null) != prints.items[at]) return error.IndexMismatch;
         if (index.position(at)) |position| {
-            // The pixel leads back to a spectrum at the same position.
             const found = index.find(position) orelse return error.IndexMismatch;
             if (!std.meta.eql(index.position(found), @as(?imzml.Position, position))) return error.IndexMismatch;
         }
@@ -265,8 +245,6 @@ fn checkPair(allocator: std.mem.Allocator, io: std.Io, document_path: []const u8
     return totals;
 }
 
-// Counts the distinct m/z places, the arrays that share bytes with another without being the
-// same array, and the bytes after the UUID that no array covers.
 fn layout(totals: *Totals, spans: []Span, size: u64) void {
     std.mem.sortUnstable(Span, spans, {}, struct {
         fn less(_: void, a: Span, b: Span) bool {

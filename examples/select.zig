@@ -1,8 +1,7 @@
-//! Decodes one requested array role, leaving unrequested codecs uninterpreted.
-//! The default retains text so selection sees complete metadata, including parameters
-//! after binary. --stream selects from leading parameters and reuses numeric buffers
-//! without retaining text. --ms1 does the same for spectra with MS level 1 available
-//! before the array list.
+//! Decodes the array of one requested role and leaves the others alone. By default the text is kept
+//! until the whole record is read, so the choice sees every parameter, those after the text
+//! included. `--stream` chooses by the leading parameters and keeps no text; `--ms1` does the same
+//! for spectra of MS level 1.
 
 const std = @import("std");
 const mzml = @import("zmz").mzml;

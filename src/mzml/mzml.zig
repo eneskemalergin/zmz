@@ -1,4 +1,4 @@
-//! Exposes the public mzML library API.
+//! The mzML API, with the modules that every format shares.
 
 pub const cv = @import("../cv/cv.zig");
 pub const numpress = @import("../binary/numpress.zig");

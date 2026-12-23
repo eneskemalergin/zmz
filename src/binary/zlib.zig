@@ -1,11 +1,12 @@
-//! Handles independent zlib array streams with zipir. Buffers must be disjoint
-//! (`OverlappingBuffers` otherwise); output after a failure is unspecified but stays within its
-//! buffer.
+//! Handles the zlib streams of arrays and whole gzip files, with zipir. Buffers must not overlap
+//! (`OverlappingBuffers`), and output after a failure is unspecified but stays within its buffer.
 //!
-//! Decoding has two zipir builds. The build compiles this same file a second time for
-//! x86-64-v3 (`kernel_options.as_object`), where the `fast` functions are exported; the module
-//! declares them and calls them on CPUs with those features, and runs its own zipir build
-//! elsewhere. Only C types cross between the two compilations, so no Zig struct layout is shared.
+//! The types with `init` own their storage, serve one stream after another, and must not be copied.
+//! An input or a destination stays borrowed until its stream ends.
+//!
+//! The build compiles this file a second time for x86-64-v3 (`kernel_options.as_object`) and
+//! exports the functions of `fast`, which run on CPUs with those features.
+//! `gzip.Decompressor.behind`, `presetOf`, and `zstdFast` are internal.
 
 const std = @import("std");
 const zipir = @import("zipir");
@@ -24,25 +25,24 @@ pub const DecompressError = error{
 };
 pub const CompressError = error{ OutputTooSmall, OverlappingBuffers };
 
-/// zipir's compression presets, from fastest to smallest output. Compressed bytes may change
-/// between zipir versions; they always decode to the same values.
 pub const Preset = enum { fast, even, dense };
 
-/// Reusable streaming decompression storage with one owner. Do not copy a live instance: a copy and
-/// the original would free the same state on deinit. Each `start` decodes one zlib stream, with the
-/// errors of `decompress`, in caller-sized pieces, so no buffer for the whole decoded stream is
-/// needed.
+pub fn presetOf(preset: Preset) zipir.Preset {
+    return switch (preset) {
+        .fast => .fast,
+        .even => .even,
+        .dense => .dense,
+    };
+}
+
 pub const Decompressor = struct {
-    /// `InvalidState` is a streaming call before `start` or `startReader`.
     pub const Error = DecompressError || error{InvalidState};
 
     allocator: std.mem.Allocator,
-    // The decoder chosen when allocated, kept for every stream.
     state: union(enum) { portable: *zipir.zlib.Decompressor, fast: []align(FAST_STATE_ALIGN) u8 },
     input: std.Io.Reader = undefined,
     source: enum { none, empty, stream } = .none,
 
-    /// Allocates one zipir decompressor, the x86-64-v3 one when it runs here.
     pub fn init(allocator: std.mem.Allocator) std.mem.Allocator.Error!Decompressor {
         return initWith(allocator, useFast());
     }
@@ -55,7 +55,6 @@ pub const Decompressor = struct {
         self.* = undefined;
     }
 
-    /// Starts decoding source, which stays borrowed until the stream ends or fails.
     pub fn start(self: *Decompressor, source: []const u8) void {
         self.source = if (source.len == 0) .empty else .stream;
         switch (self.state) {
@@ -67,9 +66,6 @@ pub const Decompressor = struct {
         }
     }
 
-    /// Starts decoding a stream pulled from input, which stays borrowed until the stream ends
-    /// or fails. A failed read of input is `InvalidData` here; its owner keeps the cause. Input
-    /// must not call this decompressor while it reads.
     pub fn startReader(self: *Decompressor, input: *std.Io.Reader) void {
         self.source = .stream;
         switch (self.state) {
@@ -78,9 +74,6 @@ pub const Decompressor = struct {
         }
     }
 
-    /// Returns up to limit next decoded bytes from the decompressor's own buffer, valid until the
-    /// next call, or null once the stream ended and was checked. A zero limit returns an empty
-    /// slice.
     pub fn next(self: *Decompressor, limit: usize) Error!?[]const u8 {
         try self.check();
         const portable = switch (self.state) {
@@ -104,9 +97,6 @@ pub const Decompressor = struct {
         return available[0..length];
     }
 
-    /// Fills window with the next decoded bytes and returns them, short only at the end; null
-    /// once the stream has ended and its checksum and trailing bytes were checked. An empty
-    /// window returns an empty slice.
     pub fn read(self: *Decompressor, window: []u8) Error!?[]u8 {
         try self.check();
         switch (self.state) {
@@ -139,18 +129,13 @@ pub const Decompressor = struct {
     }
 };
 
-/// Reusable compression storage with one owner. Do not copy a live instance: a copy and the
-/// original would free the same state on deinit. Calls are independent streams; a failed call does
-/// not prevent reuse.
 pub const Compressor = struct {
-    /// `InvalidState` is a `finish` without its `start`.
     pub const Error = CompressError || error{InvalidState};
 
     allocator: std.mem.Allocator,
     state: *zipir.zlib.Compressor,
     preset: Preset,
     destination: std.Io.Writer = undefined,
-    // Which start began the open stream; finish needs start's output.
     open: enum { none, output, writer } = .none,
 
     pub fn init(allocator: std.mem.Allocator, preset: Preset) std.mem.Allocator.Error!Compressor {
@@ -162,7 +147,6 @@ pub const Compressor = struct {
         self.* = undefined;
     }
 
-    /// Writes one zlib stream without allocating.
     pub fn compress(self: *Compressor, output: []u8, source: []const u8) CompressError![]u8 {
         if (overlaps(output, source)) return error.OverlappingBuffers;
         const writer = try self.start(output);
@@ -173,44 +157,29 @@ pub const Compressor = struct {
         return self.finishOutput();
     }
 
-    /// Starts one zlib stream into output and returns the writer for its source; finish
-    /// ends it. A write error on the writer means output is full. output stays borrowed
-    /// until finish.
     pub fn start(self: *Compressor, output: []u8) error{OutputTooSmall}!*std.Io.Writer {
         self.destination = std.Io.Writer.fixed(output);
-        // zipir's only compression error is a full output writer.
         const writer = self.startWriter(&self.destination) catch return error.OutputTooSmall;
         self.open = .output;
         return writer;
     }
 
-    /// Ends the stream begun by start and returns the written prefix of its output.
     pub fn finish(self: *Compressor) error{ OutputTooSmall, InvalidState }![]u8 {
         if (self.open != .output) return error.InvalidState;
         return self.finishOutput();
     }
 
-    /// Starts one zlib stream into destination, which stays borrowed until `finishWriter`, and
-    /// returns the writer for its source. Write errors are destination's. Destination must not
-    /// call this compressor while it writes.
     pub fn startWriter(self: *Compressor, destination: *std.Io.Writer) std.Io.Writer.Error!*std.Io.Writer {
         self.open = .none;
-        try self.state.init(destination, .{ .preset = switch (self.preset) {
-            .fast => .fast,
-            .even => .even,
-            .dense => .dense,
-        } });
+        try self.state.init(destination, .{ .preset = presetOf(self.preset) });
         self.open = .writer;
         return &self.state.writer;
     }
 
-    /// Abandons the open stream after its source failed; the next start begins a new one.
     pub fn cancel(self: *Compressor) void {
         self.open = .none;
     }
 
-    /// Ends the stream begun by `startWriter`. The stream is closed even when a write fails. A
-    /// stream begun by `start` is `InvalidState` and stays open for `finish`.
     pub fn finishWriter(self: *Compressor) (std.Io.Writer.Error || error{InvalidState})!void {
         if (self.open != .writer) return error.InvalidState;
         self.open = .none;
@@ -226,20 +195,99 @@ pub const Compressor = struct {
     }
 };
 
-/// Decodes exactly one zlib stream into output, checking its Adler-32. Trailing bytes, such as
-/// a second stream, are an error, and expanding past output's capacity is `OutputTooSmall`.
+pub const gzip = struct {
+    pub const Error = error{ InvalidData, TruncatedInput, ChecksumMismatch, TrailingInput, LimitExceeded, ReadFailed };
+
+    pub const Options = struct {
+        output_bytes: u64 = std.math.maxInt(u64),
+    };
+
+    pub const Decompressor = struct {
+        allocator: std.mem.Allocator,
+        state: *zipir.gzip.Decompressor,
+        options: ?Options = null,
+
+        const Self = @This();
+
+        pub fn init(allocator: std.mem.Allocator) std.mem.Allocator.Error!Self {
+            return .{ .allocator = allocator, .state = try allocator.create(zipir.gzip.Decompressor) };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.allocator.destroy(self.state);
+            self.* = undefined;
+        }
+
+        pub fn startReader(self: *Self, input: *std.Io.Reader, options: Options) *std.Io.Reader {
+            self.state.init(input, .{ .max_output_bytes = options.output_bytes });
+            self.options = options;
+            return &self.state.reader;
+        }
+
+        pub fn finish(self: *Self) (Error || error{InvalidState})!void {
+            if (self.options == null) return error.InvalidState;
+            _ = self.state.reader.discardRemaining() catch return self.failure().?;
+        }
+
+        pub fn behind(input: *const std.Io.Reader, given: ?*Self) ?*Self {
+            const self = given orelse return null;
+            return if (self.options != null and input == &self.state.reader) self else null;
+        }
+
+        pub fn failure(self: *const Self) ?Error {
+            if (self.options == null) return null;
+            return switch (self.state.err orelse return null) {
+                error.Truncated => error.TruncatedInput,
+                error.CrcMismatch, error.IsizeMismatch, error.HeaderCrcMismatch => error.ChecksumMismatch,
+                error.TrailingData => error.TrailingInput,
+                error.OutputLimitExceeded => error.LimitExceeded,
+                error.ReadFailed => error.ReadFailed,
+                else => error.InvalidData,
+            };
+        }
+    };
+
+    pub const Compressor = struct {
+        allocator: std.mem.Allocator,
+        state: *zipir.gzip.Compressor,
+        preset: Preset,
+        destination: ?*std.Io.Writer = null,
+
+        const Self = @This();
+
+        pub fn init(allocator: std.mem.Allocator, preset: Preset) std.mem.Allocator.Error!Self {
+            return .{ .allocator = allocator, .state = try allocator.create(zipir.gzip.Compressor), .preset = preset };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.allocator.destroy(self.state);
+            self.* = undefined;
+        }
+
+        pub fn startWriter(self: *Self, destination: *std.Io.Writer) std.Io.Writer.Error!*std.Io.Writer {
+            self.destination = null;
+            try self.state.init(destination, .{ .preset = presetOf(self.preset) });
+            self.destination = destination;
+            return &self.state.writer;
+        }
+
+        pub fn finishWriter(self: *Self) (std.Io.Writer.Error || error{InvalidState})!void {
+            const destination = self.destination orelse return error.InvalidState;
+            self.destination = null;
+            _ = try self.state.finish();
+            try destination.flush();
+        }
+    };
+};
+
 pub fn decompress(output: []u8, source: []const u8) DecompressError![]u8 {
     return decompressWith(useFast(), output, source);
 }
 
-/// Returns the largest stream `compress` can write for `source_len` bytes. zipir emits a stored
-/// block whenever compression would not be smaller, so output never exceeds the source plus block
-/// headers, the zlib header, and the Adler-32 trailer.
 pub fn compressBound(source_len: usize) usize {
     return source_len +| source_len / 2048 +| 32;
 }
 
-// A fast call's outcome; errors map one to one onto DecompressError.
 const FastResult = enum(u8) {
     ok,
     end,
@@ -251,8 +299,6 @@ const FastResult = enum(u8) {
     output_too_small,
 };
 
-// Fills buffer[0..capacity] from the caller's input: end when exhausted, invalid_data on a
-// failed read (its owner keeps the cause).
 const ReadFn = *const fn (context: *anyopaque, buffer: [*]u8, capacity: usize, filled: *usize) callconv(.c) FastResult;
 const FAST_STATE_ALIGN = 64;
 
@@ -349,7 +395,6 @@ const fast = if (kernel.as_object) struct {
         return .ok;
     }
 
-    // A whole Zstandard payload, for zstd.zig: its slice decoder, built for x86-64-v3.
     fn zstdDecode(source: [*]const u8, source_len: usize, output: [*]u8, output_len: usize, written: *usize) callconv(.c) FastResult {
         var decoder: zipir.zstd.SliceDecoder = .{};
         written.* = decoder.decode(source[0..source_len], output[0..output_len]) catch |err| return switch (err) {
@@ -358,15 +403,7 @@ const fast = if (kernel.as_object) struct {
             error.ChecksumMismatch => .checksum_mismatch,
             error.TrailingData => .trailing_input,
             error.OutputLimitExceeded => .output_too_small,
-            error.BadHeader,
-            error.WindowTooLarge,
-            error.BadBlock,
-            error.BadLiterals,
-            error.BadHuffman,
-            error.BadSequences,
-            error.BadOffset,
-            error.ContentSizeMismatch,
-            => .invalid_data,
+            else => .invalid_data,
         };
         return .ok;
     }
@@ -399,18 +436,13 @@ comptime {
     }
 }
 
-// Whether the x86-64-v3 decoder object is linked into this build. Every call into it sits
-// behind this constant, so builds without the object never reference its symbols.
 const FAST_LINKED = kernel.zlib_fast == .object;
 
 fn useFast() bool {
     return FAST_LINKED and core.hasX86_64V3();
 }
 
-/// Internal: decodes a whole Zstandard payload with the x86-64-v3 object when this CPU runs it,
-/// for `zstd.zig`; null otherwise. Same results as zstd's own slice decoder.
 pub fn zstdFast(output: []u8, source: []const u8) ?(DecompressError![]u8) {
-    // FAST_LINKED first, at compile time, so builds without the object never reference it.
     if (!FAST_LINKED or !useFast()) return null;
     var written: usize = 0;
     fastResult(fast.zstdDecode(source.ptr, source.len, output.ptr, output.len, &written)) catch |err| return err;
@@ -429,7 +461,6 @@ fn fastResult(code: FastResult) DecompressError!void {
     };
 }
 
-// The fast decoder pulls from a caller's reader through this callback.
 fn readCallback(context: *anyopaque, buffer: [*]u8, capacity: usize, filled: *usize) callconv(.c) FastResult {
     const input: *std.Io.Reader = @ptrCast(@alignCast(context));
     filled.* = input.readSliceShort(buffer[0..capacity]) catch return .invalid_data;
@@ -443,7 +474,6 @@ fn decompressWith(use_fast: bool, output: []u8, source: []const u8) DecompressEr
         try fastResult(fast.decode(source.ptr, source.len, output.ptr, output.len, &written));
         return output[0..written];
     }
-    // zipir's decoding workspace lives on the stack; nothing is allocated.
     var decoder: zipir.zlib.SliceDecoder = .{};
     const length = decoder.decode(source, output) catch |err| return mapped(err);
     return output[0..length];
@@ -464,8 +494,6 @@ fn mapped(err: zipir.zlib.DecompressError) DecompressError {
         error.BadDistance,
         error.BadStored,
         error.BadBlock,
-        // Reader errors are in zipir's set: a failed read of a startReader input is InvalidData
-        // here, and a slice source cannot fail one.
         error.ReadFailed,
         error.InputBufferTooSmall,
         error.PeekTooLarge,
@@ -494,7 +522,6 @@ test "[property] - [zlib dispatch]: both decoders give the same bytes and errors
     defer for (outputs) |output| allocator.free(output);
 
     for ([_]usize{ 0, 1, 100, 70_000, 300_000 }) |length| {
-        // Runs of repeats and noise, so both literal and match paths decode.
         for (plain[0..length], 0..) |*byte, i| byte.* = if (i % 97 < 40) @truncate(i / 97) else random.int(u8);
         const compressed = try compressor.compress(stream, plain[0..length]);
         const damaged = [_][]const u8{ compressed, compressed[0 .. compressed.len / 2], compressed[0..compressed.len -| 1] };
@@ -503,7 +530,6 @@ test "[property] - [zlib dispatch]: both decoders give the same bytes and errors
             var results: [2]Decompressor.Error![]u8 = undefined;
             for (&results, outputs, [_]bool{ false, true }) |*result, output, use_fast| result.* = decompressWith(use_fast, output, source);
             try expectSame(results);
-            // Streaming from a slice, from 1- and 7-byte reads, by next and by read.
             for ([_]usize{ 0, 1, 7 }) |chunk| {
                 var streamed: [2]Decompressor.Error!usize = undefined;
                 for (&decoders, &streamed, outputs) |*decoder, *result, output| {
@@ -521,7 +547,6 @@ test "[property] - [zlib dispatch]: both decoders give the same bytes and errors
             }
         }
     }
-    // A corrupted byte inside the stream fails the same way in both.
     const compressed = try compressor.compress(stream, plain[0..70_000]);
     for (0..64) |_| {
         const position = 2 + random.uintLessThan(usize, compressed.len - 6);

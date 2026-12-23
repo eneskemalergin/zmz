@@ -1,66 +1,67 @@
 # Performance
 
-zmz is built to read a file at close to the speed the disk delivers it, in memory that does not grow with the file. Where that speed comes from decides how your own code keeps it or loses it.
+A pass over an mzML file costs what you ask of it, and the numbers are by far the most expensive thing to ask for:
 
-## Where the time and memory go
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/pass-cost-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/pass-cost-light.png">
+    <img alt="Bars for one pass over a 94 MB file: every array 180 ms, the m/z arrays of MS1 spectra 78 ms, keeping the Base64 text 63 ms, metadata only 60 ms, XML events 55 ms, and one record by its index 4 ms." src="assets/pass-cost-light.png">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 1.</b> One pass over a 94 MB file of 9,003 records with zlib arrays, on one core of a Ryzen 9 3950X. Peak memory was 4.6 MB with every array and about 2 MB for all others.</sub></p>
 
-```mermaid
-flowchart LR
-    file[(mzML file)] --> buf["your read buffer"]
-    buf --> xml["XML cursor<br/>one event at a time"]
-    xml --> rec["record storage<br/>reused every record"]
-    xml --> win["Base64 window<br/>64 KiB, fixed"]
-    win --> inflate["zlib / Numpress<br/>streaming"]
-    inflate --> out["DecodedArrays<br/>reused every record"]
-```
-
-- **One pass, one record.** The reader holds the current record and nothing else. Storage for a record is reused for the next, so after the first few records a read loop stops allocating. Up to 1 MiB of it is kept; an outlier record's larger storage is released after it, so one huge record does not raise the memory held for the rest of the file.
-- **No copies you did not ask for.** Records borrow from the reader's storage; that is the deal described in [Ownership and lifetimes](Ownership-and-lifetimes).
-- **Arrays decode as they stream.** Base64 text goes through a fixed 64 KiB window into zlib or Numpress and straight into the typed output. A 200 MB compressed array never exists in memory as a 200 MB string. Zstandard is the exception: its compressed bytes are kept until the array's text ends, then decoded straight into the values ([Binary arrays](Binary-arrays#zstandard)).
-- **Skipping is cheap.** A skipped array's text is scanned to find its end and nothing else: no Base64, no zlib, no storage.
-
-The result is that peak memory follows the largest record, not the file. In the bundled benchmark, every case stays near 1 to 2 MiB of peak memory, and the inputs four times larger stay there too.
-
-## CPU-specific code
-
-Three hot paths have faster versions for newer CPUs:
-
-- **Base64 decoding** uses AVX2 on x86-64.
-- **XML text scanning**, which finds where long text such as Base64 ends, uses AVX2 on x86-64.
-- **SHA-1**, for indexed output's checksum, uses the x86 SHA extensions.
-- **zlib decoding** goes through [zipir](https://github.com/eneskemalergin/zipir), with zmz's zlib layer also built as a separate x86-64-v3 object that is chosen at run time on a CPU that has it.
-
-zmz builds for the baseline CPU by default and picks these at run time, once, after checking the CPU's features and that the operating system enables them. So one binary runs everywhere and is fast where it can be. Every path produces identical results; CI runs the tests on both.
-
-- `-Dkernel-backend=portable` leaves CPU-specific code out entirely.
-- `-Dcpu=native` builds the whole program for your CPU, which lets the compiler vectorize the rest too.
-
-> [!IMPORTANT]
-> Measure in ReleaseFast. A Debug build is many times slower: it runs every safety check and none of the optimizations, and its self-hosted code generator leaves out the AVX2 and SHA kernels, so it runs the portable code.
+The gap between the first bar and the third is Base64 and zlib. How large it is depends on the file: with many small spectra the XML takes the larger share, with few large ones the arrays do. How zmz compares with other libraries is on the [Benchmarks](Benchmarks) page.
 
 ## Fast code in your own program
 
-Most of the speed is in the library, but a few choices in your loop matter:
+1. **Decode only what you use.** An [array selector](Reading#decode-only-what-you-need) made the second bar out of the first. Without numbers, read with `.payload = .skip`.
+2. **Look single records up** through an [index](Indexed-access) instead of reading up to them.
+3. **Keep one `DecodedArrays`** for the whole file. It reuses its buffers, and so does the reader: after the first few records a loop hardly allocates. In the file above, 14 of 9,003 records still did.
+4. **Copy values, not records.** An `owned.Record` for every record costs more than reading them.
+5. **Give the reader 64 KiB of buffer,** as the programs of this wiki do. A tiny one means a system call every few bytes.
+6. **Write files with `initFile`.** It streams compressed arrays to disk, while `init` must compress each one whole first.
+7. **Use more threads** by opening more readers. zmz starts none of its own, and [this recipe](Recipes#read-one-file-with-several-threads) scales almost with the number of cores.
 
-1. **Decode only what you use.** An [array selector](Reading#choosing-what-to-decode) that keeps the m/z array of MS1 spectra skips most of the binary text in a typical DDA file. If you need no numbers at all, `.payload = .skip`.
-2. **Reuse one `DecodedArrays`** for the whole file, not one per record. It keeps its buffers.
-3. **Do not allocate per record.** Copying every record into an `owned.Record` costs more than reading it. Keep the few values you need.
-4. **Give the reader a real buffer.** 64 KiB, as in the examples, works well; a tiny buffer means a system call every few bytes.
-5. **Write to a file with `initFile`.** It streams zlib arrays straight to disk and patches their lengths afterwards. A plain `init` writer must compress each zlib array whole first to learn its length.
+> [!IMPORTANT]
+> Measure with `-Doptimize=ReleaseFast`. A Debug build is 20 to 40 times slower: it has every safety check and no optimization, and it runs the plain versions of Base64, text scanning, and SHA-1.
 
-## Measuring
+## Why the memory stays flat
+
+```mermaid
+flowchart LR
+    file[(file)]:::other --> xml["your buffer,<br/>64 KiB"]
+    xml -- metadata --> rec["the record,<br/>storage reused"]:::ok
+    xml -- "Base64 text" --> win["a window of 64 KiB,<br/>then zlib or MS-Numpress"] --> out["the numbers,<br/>storage reused"]:::ok
+    classDef other stroke:#2f81f7,stroke-width:2px
+    classDef ok fill:#116329,stroke:#4ac26b,color:#ffffff
+    linkStyle default stroke:#8b949e
+```
+
+<p align="center"><sub><b>Figure 2.</b> The way of a record through the reader. Only the green boxes grow with what a record holds, and nothing grows with the file.</sub></p>
+
+- **One record at a time.** Its storage is used again for the next. After an unusually large record it shrinks back, so one giant does not cost memory for the rest of the file.
+- **A decoded array never exists as text.** Base64 goes through a small window into the decompressor and from there into its final place. A 200 MB array is not held as 270 MB of Base64 first. Zstandard is the exception: its compressed bytes are gathered whole, then decoded. Only `nextRecord` and `nextItem` keep the text, for you to write it back.
+- **Records borrow** from the reader instead of being copied, which is why [lifetimes](Ownership-and-lifetimes) matter.
+- **An index grows,** by about 30 bytes a record when the IDs follow a pattern, and by about their length more when they do not.
+
+## CPU-specific code
+
+Some hot paths have a faster version for newer x86-64 CPUs:
+
+- **Base64** and the search through long **XML text** use AVX2.
+- **SHA-1,** for the checksum of an indexed file, uses the SHA instructions.
+- **zlib and Zstandard** decoding use a second build of their decoders for x86-64-v3.
+
+zmz checks the CPU once at run time and picks them where they work, so one binary runs everywhere. The results are the same bit for bit, and the tests run both ways.
+
+- **`-Dkernel-backend=portable`** leaves this code out. The build option is zmz's own: pass it as `.@"kernel-backend" = .portable` in your `b.dependency` call.
+- **`-Dcpu=native`** builds the whole program for the machine you are on.
+
+## Measure it yourself
 
 ```sh
 zig build bench
 ```
 
-The benchmark needs nothing from outside the repository. It writes mzML of five shapes, an MGF peak list, and an imzML pair in each storage mode, at two sizes, through zmz itself, and times these operations on them:
-
-- **Shapes:** metadata-heavy, centroid, profile, zlib, and MS-Numpress.
-- **Operations:** metadata-only reading, full decoding, raw XML events, indexed lookup of every tenth spectrum, rebuilding the index by scanning, copying to plain and to indexed mzML, writing, and re-encoding every array with zlib or with MS-Numpress (Linear for m/z, SLOF for the others); for MGF, scanning blocks, reading every value, copying, writing, and looking every tenth block up by position and title; for imzML, reading every spectrum forward with its arrays from the binary file, and building the index by pixel and reading every tenth pixel through it.
-
-Every case runs in its own process, so peak memory is per case, and always in ReleaseFast whatever you pass. Each prints a checksum of what it read; when you compare two versions, the checksums must match, or the faster one is reading something different. With `zebrac` on the `PATH` it also counts instructions, which are steadier than wall time on a busy machine.
-
-The generated inputs are kept between runs and reused while the generator is unchanged, so two commits are measured on the same bytes.
-
-How zmz compares with other mzML readers on real instrument files, correctness first and then speed and memory, is on the [Benchmarks](Benchmarks) page.
+In a checkout of zmz, this makes its own inputs and needs nothing else: mzML of five shapes, an MGF file, and imzML pairs, in two sizes. It times reading, decoding, looking up, copying, writing, and re-encoding, each case in a process of its own, always in ReleaseFast. It prints the time, the throughput, the peak memory, and a checksum of what was read. When you compare two versions the checksums must agree, or the faster one read something else.

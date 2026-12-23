@@ -1,6 +1,5 @@
-//! Shared by the binary codecs: cached CPU and OS support for their AVX2 and SHA
-//! extension paths, and the check that caller buffers do not overlap. Codec build options and
-//! compiler restrictions stay with their callers.
+//! What the binary codecs share: whether the CPU and the system support their AVX2, SHA, and
+//! x86-64-v3 paths, found once and cached, and the check that two buffers do not overlap.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -10,18 +9,14 @@ pub fn hasAvx2() bool {
     return cached(&avx2_cached, detectAvx2);
 }
 
-// Also requires SSSE3, whose byte shuffle the SHA message loads need.
 pub fn hasSha() bool {
     return cached(&sha_cached, detectSha);
 }
 
-// Every x86-64-v3 feature and PCLMUL (what the fast zlib decoder object is built for), and the
-// OS state for its vector registers.
 pub fn hasX86_64V3() bool {
     return cached(&v3_cached, detectV3);
 }
 
-// Empty slices overlap nothing.
 pub fn overlaps(a: []const u8, b: []const u8) bool {
     if (a.len == 0 or b.len == 0) return false;
     const start_a = @intFromPtr(a.ptr);
@@ -30,7 +25,6 @@ pub fn overlaps(a: []const u8, b: []const u8) bool {
 }
 
 const AVX_STATE: u32 = (1 << 26) | (1 << 27) | (1 << 28);
-// Zero until detected, then 1 for absent and 2 for present.
 var avx2_cached = std.atomic.Value(u8).init(0);
 var sha_cached = std.atomic.Value(u8).init(0);
 var v3_cached = std.atomic.Value(u8).init(0);
@@ -47,19 +41,9 @@ fn cached(cache: *std.atomic.Value(u8), comptime detect: fn () bool) bool {
 fn detectAvx2() bool {
     if (cpuid(0, 0).eax < 7) return false;
     const leaf1 = cpuid(1, 0).ecx;
-    if (leaf1 & AVX_STATE != AVX_STATE) return false;
-    const leaf7 = cpuid(7, 0).ebx;
-    const xcr0 = asm volatile (
-        \\xgetbv
-        : [_] "={eax}" (-> u32),
-        : [_] "{ecx}" (@as(u32, 0)),
-        : .{ .edx = true });
-    return avx2Usable(leaf1, leaf7, xcr0);
+    return leaf1 & AVX_STATE == AVX_STATE and avx2Usable(leaf1, cpuid(7, 0).ebx, readXcr0());
 }
 
-// x86-64-v3 bits, plus PCLMUL the object is also built with. Leaf 1 ECX: SSE3, PCLMUL, SSSE3,
-// FMA, CX16, SSE4.1, SSE4.2, MOVBE, POPCNT, XSAVE, OSXSAVE, AVX, F16C. Leaf 7 EBX: BMI1, AVX2,
-// BMI2. Leaf 0x80000001 ECX: LAHF, LZCNT.
 const V3_LEAF1: u32 = (1 << 0) | (1 << 1) | (1 << 9) | (1 << 12) | (1 << 13) | (1 << 19) | (1 << 20) |
     (1 << 22) | (1 << 23) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
 const V3_LEAF7: u32 = (1 << 3) | (1 << 5) | (1 << 8);
@@ -68,13 +52,7 @@ const V3_EXTENDED: u32 = (1 << 0) | (1 << 5);
 fn detectV3() bool {
     if (cpuid(0, 0).eax < 7 or cpuid(0x80000000, 0).eax < 0x80000001) return false;
     const leaf1 = cpuid(1, 0).ecx;
-    if (leaf1 & AVX_STATE != AVX_STATE) return false;
-    const xcr0 = asm volatile (
-        \\xgetbv
-        : [_] "={eax}" (-> u32),
-        : [_] "{ecx}" (@as(u32, 0)),
-        : .{ .edx = true });
-    return v3Usable(leaf1, cpuid(7, 0).ebx, cpuid(0x80000001, 0).ecx, xcr0);
+    return leaf1 & AVX_STATE == AVX_STATE and v3Usable(leaf1, cpuid(7, 0).ebx, cpuid(0x80000001, 0).ecx, readXcr0());
 }
 
 fn v3Usable(leaf1: u32, leaf7: u32, extended: u32, xcr0: u32) bool {
@@ -88,6 +66,14 @@ fn detectSha() bool {
 
 fn avx2Usable(leaf1: u32, leaf7: u32, xcr0: u32) bool {
     return leaf1 & AVX_STATE == AVX_STATE and leaf7 & (1 << 5) != 0 and xcr0 & 6 == 6;
+}
+
+fn readXcr0() u32 {
+    return asm volatile (
+        \\xgetbv
+        : [_] "={eax}" (-> u32),
+        : [_] "{ecx}" (@as(u32, 0)),
+        : .{ .edx = true });
 }
 
 fn cpuid(leaf: u32, subleaf: u32) struct { eax: u32, ebx: u32, ecx: u32 } {

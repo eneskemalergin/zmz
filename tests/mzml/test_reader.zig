@@ -32,20 +32,6 @@ fn selectSecond(_: ?*anyopaque, view: mzml.StreamReader.Selection) mzml.model.Me
     return if (view.position == 1) .retain else .skip;
 }
 
-fn expectSelectedNode(expected: mzml.model.Node, actual: mzml.model.Node) !void {
-    try std.testing.expectEqual(expected.kind, actual.kind);
-    try std.testing.expectEqualDeep(expected.attributes, actual.attributes);
-    try std.testing.expectEqualDeep(expected.params, actual.params);
-    try std.testing.expectEqualDeep(expected.content, actual.content);
-    try std.testing.expectEqual(expected.start_offset, actual.start_offset);
-    try std.testing.expectEqual(expected.content_offset, actual.content_offset);
-    try std.testing.expectEqual(expected.end_offset, actual.end_offset);
-    if (expected.kind != .binary or actual.text != null)
-        try std.testing.expectEqualDeep(expected.text, actual.text);
-    try std.testing.expectEqual(expected.children.len, actual.children.len);
-    for (expected.children, actual.children) |left, right| try expectSelectedNode(left, right);
-}
-
 fn readDecoded(allocator: std.mem.Allocator, source: []const u8, limits: mzml.DecodedArrays.Options) !void {
     var input = std.Io.Reader.fixed(source);
     var reader = try mzml.StreamReader.init(allocator, &input, .{});
@@ -97,34 +83,29 @@ fn compareDecodedWithSelection(source: []const u8, chunk: usize, selected: bool)
     defer output.deinit();
     while (try a.nextRecord()) |record| {
         const other = (try b.nextDecodedRecord(&output)).?;
-        try expectSelectedNode(record.node, other.node);
+        try support.expectDecodedNode(record.node, other.node, .dropped);
         try std.testing.expectEqual(if (selected) @intFromBool(record.binaryArrays().len > 1) else record.binaryArrays().len, output.len());
         var arrays = record.arrays(header.groups);
         var position: usize = 0;
         while (try arrays.next()) |array| : (position += 1) {
             if (selected and position != 1) continue;
-            const actual = output.get(if (selected) 0 else position).?;
-            try std.testing.expectEqual(position, actual.source_position);
-            try std.testing.expectEqualDeep(array.encoding, actual.encoding);
-            switch (actual.values) {
-                inline else => |values| {
-                    const T = @typeInfo(@TypeOf(values)).pointer.child;
-                    try std.testing.expectEqual(array.length, values.len);
-                    const expected = try std.testing.allocator.alloc(T, values.len);
-                    defer std.testing.allocator.free(expected);
-                    const wire_buffer = try std.testing.allocator.alloc(u8, array.node.child(.binary).?.text.?.len);
-                    defer std.testing.allocator.free(wire_buffer);
-                    const transformed = try std.testing.allocator.alloc(u8, try mzml.arrays.wireBound(T, values.len, array.encoding.pipeline));
-                    defer std.testing.allocator.free(transformed);
-                    _ = try array.decode(T, expected, .{ .wire = wire_buffer, .transformed = transformed });
-                    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(values));
-                },
-            }
+            try support.expectDecodedArray(array, position, output.get(if (selected) 0 else position).?);
         }
-        for (other.binaryArrays()) |array| try std.testing.expectEqual(null, array.child(.binary).?.text);
     }
     try std.testing.expectEqual(null, try b.nextDecodedRecord(&output));
     try std.testing.expectEqual(@as(usize, 0), output.len());
+}
+
+fn readThroughIndex(source: []const u8) !mzml.owned.Record {
+    var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .policy = .rebuild });
+    defer index.deinit();
+    var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
+    defer output.deinit();
+    var record = (try index.atDecoded(std.testing.allocator, .spectrum, 0, &output)).?;
+    errdefer record.deinit();
+    try std.testing.expectEqual(@as(usize, 2), output.len());
+    for (0..output.len()) |i| try std.testing.expectEqualSlices(f64, &.{1}, output.get(i).?.values.float64);
+    return record;
 }
 
 fn decodedDocument(allocator: std.mem.Allocator, text: []const u8, encoded: usize, length: usize, codec: []const u8) ![]u8 {
@@ -137,7 +118,6 @@ fn decodedDocument(allocator: std.mem.Allocator, text: []const u8, encoded: usiz
         "</binaryDataArrayList></spectrum></spectrumList></run></mzML>", .{ length, encoded, codec, text });
 }
 
-// The first array's Base64 counts, read through the reader.
 fn decodedTextCounts(source: []const u8) !mzml.base64.Counts {
     var input = std.Io.Reader.fixed(source);
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
@@ -148,8 +128,6 @@ fn decodedTextCounts(source: []const u8) !mzml.base64.Counts {
     return output.get(0).?.text;
 }
 
-// The counts the text should give: its bytes as XML reads them (a CR LF line end is one byte),
-// the bytes that are not XML whitespace, and the bytes they decode to.
 fn expectedTextCounts(text: []const u8) mzml.base64.Counts {
     var counts: mzml.base64.Counts = .{};
     var padding: usize = 0;
@@ -167,7 +145,10 @@ fn expectedTextCounts(text: []const u8) mzml.base64.Counts {
 test "[unit] - [mzML decoded arrays]: reports equal text and significant bytes for unwrapped text" {
     const source = try decodedDocument(std.testing.allocator, "AAAAAAAA8D8=", 12, 1, "MS:1000576");
     defer std.testing.allocator.free(source);
-    try std.testing.expectEqualDeep(mzml.base64.Counts{ .text_bytes = 12, .significant_bytes = 12, .decoded_bytes = 8 }, try decodedTextCounts(source));
+    try std.testing.expectEqualDeep(
+        mzml.base64.Counts{ .text_bytes = 12, .significant_bytes = 12, .decoded_bytes = 8 },
+        try decodedTextCounts(source),
+    );
 }
 
 test "[edge] - [mzML decoded arrays]: counts wrapped and padded whitespace in the text bytes" {
@@ -183,7 +164,10 @@ test "[edge] - [mzML decoded arrays]: counts a CR LF line end as one byte" {
     const text = "AAAA\r\nAAAA8D8=\r\n";
     const source = try decodedDocument(std.testing.allocator, text, 14, 1, "MS:1000576");
     defer std.testing.allocator.free(source);
-    try std.testing.expectEqualDeep(mzml.base64.Counts{ .text_bytes = 14, .significant_bytes = 12, .decoded_bytes = 8 }, try decodedTextCounts(source));
+    try std.testing.expectEqualDeep(
+        mzml.base64.Counts{ .text_bytes = 14, .significant_bytes = 12, .decoded_bytes = 8 },
+        try decodedTextCounts(source),
+    );
 }
 
 test "[integration] - [mzML decoded arrays]: gives the same counts on every decoding route" {
@@ -192,8 +176,6 @@ test "[integration] - [mzML decoded arrays]: gives the same counts on every deco
     var values: [20_000]f64 = undefined;
     var random = std.Random.DefaultPrng.init(109);
     for (&values) |*value| value.* = random.random().float(f64) * 2000;
-    // zlib small enough for the whole-window route and large enough for the streaming one;
-    // Numpress with zlib, always streamed; Numpress alone, finished after Base64.
     const routes = .{
         .{ 16, mzml.arrays.Pipeline.zlib, "MS:1000574" },
         .{ values.len, mzml.arrays.Pipeline.zlib, "MS:1000574" },
@@ -207,11 +189,12 @@ test "[integration] - [mzML decoded arrays]: gives the same counts on every deco
         const encoded = try std.testing.allocator.alloc(u8, std.base64.standard.Encoder.calcSize(wire.len));
         defer std.testing.allocator.free(encoded);
         _ = std.base64.standard.Encoder.encode(encoded, wire);
-        // Wrapped at 76 columns with CR LF, as some writers do.
         var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer text.deinit();
         var position: usize = 0;
-        while (position < encoded.len) : (position += 76) try text.writer.print("{s}\r\n", .{encoded[position..@min(position + 76, encoded.len)]});
+        while (position < encoded.len) : (position += 76) {
+            try text.writer.print("{s}\r\n", .{encoded[position..@min(position + 76, encoded.len)]});
+        }
         const source = try decodedDocument(std.testing.allocator, text.written(), text.written().len, route[0], route[2]);
         defer std.testing.allocator.free(source);
         try std.testing.expectEqualDeep(expectedTextCounts(text.written()), try decodedTextCounts(source));
@@ -219,7 +202,6 @@ test "[integration] - [mzML decoded arrays]: gives the same counts on every deco
 }
 
 test "[integration] - [mzML decoded arrays]: gives the same counts for arrays decoded from events" {
-    // Text runs as Events gives them: whitespace and Base64 split anywhere, line ends already one byte.
     const Runs = struct {
         parts: []const []const u8,
         pub fn next(self: *@This()) !?[]const u8 {
@@ -249,9 +231,6 @@ fn readSelectedDecoded(allocator: std.mem.Allocator, source: []const u8) !void {
     }
 }
 
-// Payload, encodedLength, defaultArrayLength, compression term, and the expected error.
-// A PIC zlib stream of one value, then valid Base64 past the first decoded window, then an invalid
-// character: the zlib stream ends first, and the rest of the text is still checked.
 const LATE_INVALID = "eJwrBAAAcgBy" ++ "AAAA" ** 25_000 ++ "!AAA";
 
 const DECODING_FAILURES = .{
@@ -268,7 +247,7 @@ const DECODING_FAILURES = .{
 };
 
 test "[failure] - [mzML diagnostics]: retains selected source positions and physical event offsets" {
-    const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "<binary>AAAAAAAA8D8=</binary>", "<binary>&#33;AAAAAAA8D8=</binary>");
+    const source = try support.replaced(support.DOCUMENT, "<binary>AAAAAAAA8D8=</binary>", "<binary>&#33;AAAAAAA8D8=</binary>");
     defer std.testing.allocator.free(source);
     const payload = std.mem.indexOf(u8, source, "&#33;").?;
     const utf16 = try std.testing.allocator.alloc(u8, source.len * 2 + 2);
@@ -283,7 +262,11 @@ test "[failure] - [mzML diagnostics]: retains selected source positions and phys
                 var buffer: [31]u8 = undefined;
                 var input: std.testing.Reader = .init(buffer[0..chunk], &.{.{ .buffer = bytes }});
                 input.artificial_limit = .limited(chunk);
-                var reader = try mzml.StreamReader.init(std.testing.allocator, &input.interface, .{ .array_selector = .{ .select = selectSecond } });
+                var reader = try mzml.StreamReader.init(
+                    std.testing.allocator,
+                    &input.interface,
+                    .{ .array_selector = .{ .select = selectSecond } },
+                );
                 defer reader.deinit();
                 var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
                 defer output.deinit();
@@ -316,7 +299,6 @@ test "[failure] - [mzML diagnostics]: retains selected source positions and phys
 }
 
 test "[failure] - [mzML diagnostics]: bounds the decoded bytes of a record's arrays together" {
-    // The fixture's spectrum has two one-value f64 arrays: 16 decoded bytes in all.
     var fits_input = std.Io.Reader.fixed(support.DOCUMENT);
     var fits_reader = try mzml.StreamReader.init(std.testing.allocator, &fits_input, .{});
     defer fits_reader.deinit();
@@ -340,8 +322,6 @@ test "[failure] - [mzML diagnostics]: bounds the decoded bytes of a record's arr
 
 test "[regression] - [mzML decoded arrays]: holds about one record's arrays when large arrays move between positions" {
     const allocator = std.testing.allocator;
-    // Record k holds k empty arrays, then one 64 KiB array, so the large array sits at a new
-    // position in every record while each record stays within the record limit.
     const values = 8192;
     const zeros = try allocator.alloc(u8, values * 8);
     defer allocator.free(zeros);
@@ -372,12 +352,9 @@ test "[regression] - [mzML decoded arrays]: holds about one record's arrays when
     var read: usize = 0;
     while (try reader.nextDecodedRecord(&output)) |_| : (read += 1) try std.testing.expectEqual(read + 1, output.len());
     try std.testing.expectEqual(@as(usize, records), read);
-    // Without a bound on reused capacity the 16 slots would hold 16 times 64 KiB.
     try std.testing.expect(tracker.held <= limit);
 }
 
-// A document whose record r holds one uncompressed f64 array of zeros for each count in
-// records[r], each with its own arrayLength.
 fn zeroArrays(allocator: std.mem.Allocator, records: []const []const usize) ![]u8 {
     var document: std.Io.Writer.Allocating = .init(allocator);
     errdefer document.deinit();
@@ -389,7 +366,6 @@ fn zeroArrays(allocator: std.mem.Allocator, records: []const []const usize) ![]u
         for (arrays) |values| {
             const bytes = values * 8;
             try out.print("<binaryDataArray encodedLength='{d}' arrayLength='{d}'><referenceableParamGroupRef ref='encoding'/><binary>", .{ try mzml.base64.encodedSize(bytes), values });
-            // Base64 of zero bytes: AAAA per three bytes, then the padded tail.
             try out.splatByteAll('A', bytes / 3 * 4);
             try out.writeAll(switch (bytes % 3) {
                 0 => "",
@@ -404,9 +380,6 @@ fn zeroArrays(allocator: std.mem.Allocator, records: []const []const usize) ![]u
     return document.toOwnedSlice();
 }
 
-// Arrays of almost 32 KiB against a 64 KiB record limit: one or two large arrays in every order
-// across three slots, so slots shrink, grow, and change places. The slot list itself is the
-// fixed state.
 const SLOT_LIMIT = 64 * 1024;
 const SLOT_FIXED = 1024;
 const SLOT_RECORDS = [_][]const usize{
@@ -415,7 +388,7 @@ const SLOT_RECORDS = [_][]const usize{
     &.{ 4080, 4080, 16 },
 };
 
-test "[regression] - [mzML decoded arrays]: keeps the sum of slot capacities within record_array_bytes when a slot shrinks and another grows" {
+test "[regression] - [mzML decoded arrays]: keeps peak heap within record_array_bytes plus fixed state when the allocator cannot remap" {
     const allocator = std.testing.allocator;
     const document = try zeroArrays(allocator, &SLOT_RECORDS);
     defer allocator.free(document);
@@ -428,29 +401,13 @@ test "[regression] - [mzML decoded arrays]: keeps the sum of slot capacities wit
     for (SLOT_RECORDS) |arrays| {
         _ = (try reader.nextDecodedRecord(&output)).?;
         try std.testing.expectEqual(arrays.len, output.len());
-        try std.testing.expect(tracker.held <= SLOT_LIMIT + SLOT_FIXED);
     }
-}
-
-test "[regression] - [mzML decoded arrays]: keeps peak heap within record_array_bytes plus fixed state when the allocator cannot remap" {
-    const allocator = std.testing.allocator;
-    const document = try zeroArrays(allocator, &SLOT_RECORDS);
-    defer allocator.free(document);
-    // PeakAllocator never resizes or remaps, so every change of size allocates anew.
-    var tracker: support.PeakAllocator = .{ .child = allocator };
-    var input = std.Io.Reader.fixed(document);
-    var reader = try mzml.StreamReader.init(allocator, &input, .{});
-    defer reader.deinit();
-    var output = mzml.DecodedArrays.init(tracker.allocator(), .{ .record_array_bytes = SLOT_LIMIT });
-    defer output.deinit();
-    while (try reader.nextDecodedRecord(&output)) |_| {}
     try std.testing.expect(tracker.peak <= SLOT_LIMIT + SLOT_FIXED);
 }
 
 test "[edge] - [mzML decoded arrays]: counts whole words against record_array_bytes" {
     const int32 = "<binaryDataArray encodedLength='8' arrayLength='1'><cvParam cvRef='MS' accession='MS:1000519' name='32-bit integer'/>" ++
         "<cvParam cvRef='MS' accession='MS:1000576' name='no compression'/><binary>AAAAAA==</binary></binaryDataArray>";
-    // Two 4-byte arrays take two 8-byte words and fit 16 bytes; three take 24.
     const document = support.HEADER ++ "<spectrumList count='2' defaultDataProcessingRef='dp'>" ++
         "<spectrum id='s0' index='0' defaultArrayLength='1'><binaryDataArrayList count='2'>" ++ int32 ++ int32 ++ "</binaryDataArrayList></spectrum>" ++
         "<spectrum id='s1' index='1' defaultArrayLength='1'><binaryDataArrayList count='3'>" ++ int32 ++ int32 ++ int32 ++ "</binaryDataArrayList></spectrum>" ++
@@ -482,7 +439,6 @@ test "[failure] - [mzML decoded arrays]: publishes no values when an allocation 
     var output = mzml.DecodedArrays.init(failing.allocator(), .{});
     defer output.deinit();
     _ = (try reader.nextDecodedRecord(&output)).?;
-    // The second record's array is larger, so its slot is freed and allocated again: fail that.
     failing.fail_index = failing.alloc_index;
     try std.testing.expectError(error.OutOfMemory, reader.nextDecodedRecord(&output));
     try std.testing.expectEqual(@as(usize, 0), output.len());
@@ -494,7 +450,7 @@ test "[failure] - [mzML diagnostics]: names selected array attributes, limits, a
         .{ "arrayLength='bad'", error.InvalidValue, mzml.Diagnostic.Id.invalid_value },
         .{ "arrayLength='1'", error.LimitExceeded, mzml.Diagnostic.Id.limit_exceeded },
     }) |case| {
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "arrayLength='1'", case[0]);
+        const source = try support.replaced(support.DOCUMENT, "arrayLength='1'", case[0]);
         defer std.testing.allocator.free(source);
         var input = std.Io.Reader.fixed(source);
         var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{ .array_selector = .{ .select = selectSecond } });
@@ -537,8 +493,13 @@ test "[failure] - [mzML diagnostics]: names selected array attributes, limits, a
 }
 
 test "[failure] - [mzML diagnostics]: identifies configured storage and XML limits" {
-    // Byte budgets know how much the failed request needed; count limits do not.
-    const Case = struct { limits: mzml.StreamReader.Limits, name: mzml.Diagnostic.Limit, maximum: u64, needed: bool, stage: mzml.Diagnostic.Stage = .metadata };
+    const Case = struct {
+        limits: mzml.StreamReader.Limits,
+        name: mzml.Diagnostic.Limit,
+        maximum: u64,
+        needed: bool,
+        stage: mzml.Diagnostic.Stage = .metadata,
+    };
     for ([_]Case{
         .{ .limits = .{ .header_bytes = 0 }, .name = .header_bytes, .maximum = 0, .needed = true },
         .{ .limits = .{ .record_bytes = 0 }, .name = .record_bytes, .maximum = 0, .needed = true },
@@ -546,6 +507,7 @@ test "[failure] - [mzML diagnostics]: identifies configured storage and XML limi
         .{ .limits = .{ .attribute_bytes = 1 }, .name = .attribute_bytes, .maximum = 1, .needed = true, .stage = .xml },
         .{ .limits = .{ .nodes = 1 }, .name = .nodes, .maximum = 1, .needed = false },
         .{ .limits = .{ .list_entries = 1 }, .name = .list_entries, .maximum = 1, .needed = false },
+        .{ .limits = .{ .group_params = 1 }, .name = .group_params, .maximum = 1, .needed = false },
         .{ .limits = .{ .binary_text_bytes = 1 }, .name = .binary_text_bytes, .maximum = 1, .needed = true, .stage = .array },
     }) |case| {
         var input = std.Io.Reader.fixed(support.DOCUMENT);
@@ -620,7 +582,10 @@ test "[failure] - [mzML diagnostics]: reports a known decoded size without guess
         var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
         defer output.deinit();
         const uncompressed = std.mem.eql(u8, codec, "MS:1000576");
-        try std.testing.expectError(if (uncompressed) error.DecodedSizeMismatch else error.TruncatedInput, reader.nextDecodedRecord(&output));
+        try std.testing.expectError(
+            if (uncompressed) error.DecodedSizeMismatch else error.TruncatedInput,
+            reader.nextDecodedRecord(&output),
+        );
         const report = reader.diagnostic().?;
         try std.testing.expectEqual(.array, report.stage);
         if (uncompressed) {
@@ -633,7 +598,6 @@ test "[failure] - [mzML diagnostics]: reports a known decoded size without guess
 }
 
 test "[failure] - [mzML diagnostics]: reports a zlib array longer than declared as a size mismatch" {
-    // Python's zlib.compress of two doubles, declared as one.
     const source = try decodedDocument(std.testing.allocator, "eJxjYACBD/YMEOAAAAvnAXA=", 24, 1, "MS:1000574");
     defer std.testing.allocator.free(source);
     var input = std.Io.Reader.fixed(source);
@@ -664,7 +628,6 @@ test "[failure] - [mzML decoded arrays]: retained decoding reports what decoded 
         var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
         defer reader.deinit();
         const header = try reader.readHeader();
-        // Broken XML after the payload fails the plain read itself; only the decoding is compared.
         if (reader.nextRecord()) |found| {
             const record = found.?;
             try std.testing.expectError(case[4], output.decodeRecord(record, header.groups));
@@ -712,7 +675,6 @@ test "[regression] - [parameter namespaces]: parameters share their scope's decl
     const allocator = std.testing.allocator;
     var source: std.Io.Writer.Allocating = .init(allocator);
     defer source.deinit();
-    // 60 prefixes with 16,000-byte URIs on the root: about 1 MB of declarations in scope.
     try source.writer.writeAll("<mzML xmlns='http://psi.hupo.org/ms/mzml'");
     for (0..60) |k| {
         try source.writer.print(" xmlns:p{d}='urn:", .{k});
@@ -733,7 +695,6 @@ test "[regression] - [parameter namespaces]: parameters share their scope's decl
     const first = record.node.params[0].cv.xml.?.attributes;
     try std.testing.expectEqual(@as(usize, 60 + 1), first.len);
     for (record.node.params) |param| try std.testing.expectEqual(first.ptr, param.cv.xml.?.attributes.ptr);
-    // An owned copy keeps them shared, so it stays within the default copy limit.
     var copy = try mzml.owned.Record.init(allocator, record, .{});
     defer copy.deinit();
     const copied = copy.value.node.params[0].cv.xml.?.attributes;
@@ -751,12 +712,10 @@ test "[regression] - [mzML parameters]: group references resolve without searchi
     try source.writer.writeAll(support.HEADER[list_start..]);
     try source.writer.writeAll("<spectrumList count='1' defaultDataProcessingRef='dp'><spectrum id='s' index='0' defaultArrayLength='1'>" ++
         "<binaryDataArrayList count='1'><binaryDataArray encodedLength='12'><referenceableParamGroupRef ref='encoding'/>");
-    // 500 references to the last group: without the cached group positions, R * (G + 3)
-    // comparisons would exceed the expansion budget.
     comptime std.debug.assert(500 * (groups + 3) > mzml.cv.EXPANSION_WORK);
     for (0..500) |_| try source.writer.writeAll("<referenceableParamGroupRef ref=' g1999 '/>");
     try source.writer.writeAll("<binary>AAAAAAAA8D8=</binary></binaryDataArray></binaryDataArrayList></spectrum></spectrumList></run></mzML>");
-    const document = try std.mem.replaceOwned(u8, allocator, source.written(), "referenceableParamGroupList count='1'", "referenceableParamGroupList count='2001'");
+    const document = try support.replaced(source.written(), "referenceableParamGroupList count='1'", "referenceableParamGroupList count='2001'");
     defer allocator.free(document);
 
     var input = std.Io.Reader.fixed(document);
@@ -769,20 +728,12 @@ test "[regression] - [mzML parameters]: group references resolve without searchi
     try std.testing.expectEqualSlices(f64, &.{1}, output.get(0).?.values.float64);
     try std.testing.expectEqual(@as(?usize, groups - 1), record.binaryArrays()[0].params[1].group_ref.position);
 
-    // A repeated ID gets no position, so referencing it still reports the duplicate.
-    const repeated = try std.mem.replaceOwned(u8, allocator, document, "id='g1998'", "id='g1999'");
+    const repeated = try support.replaced(document, "id='g1998'", "id='g1999'");
     defer allocator.free(repeated);
     var repeated_input = std.Io.Reader.fixed(repeated);
     var repeated_reader = try mzml.StreamReader.init(allocator, &repeated_input, .{});
     defer repeated_reader.deinit();
     try std.testing.expectError(error.DuplicateGroup, repeated_reader.nextDecodedRecord(&output));
-}
-
-fn expectSameValues(expected: mzml.DecodedArrays.Values, actual: mzml.DecodedArrays.Values) !void {
-    try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
-    switch (expected) {
-        inline else => |values, tag| try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(values), std.mem.sliceAsBytes(@field(actual, @tagName(tag)))),
-    }
 }
 
 test "[integration] - [mzML decoded arrays]: decodes retained records exactly like streamed decoding" {
@@ -809,11 +760,11 @@ test "[integration] - [mzML decoded arrays]: decodes retained records exactly li
             const actual = from_text.get(i).?;
             try std.testing.expectEqual(expected.source_position, actual.source_position);
             try std.testing.expectEqual(expected.encoding, actual.encoding);
-            try expectSameValues(expected.values, actual.values);
+            try support.expectSameValues(expected.values, actual.values);
         }
         const single = try from_text.decodeArray(record.binaryArrays()[1], record.default_array_length, header.groups);
         try std.testing.expectEqual(@as(usize, 1), from_text.len());
-        try expectSameValues(from_stream.get(1).?.values, single);
+        try support.expectSameValues(from_stream.get(1).?.values, single);
         records += 1;
     }
     try std.testing.expectEqual(@as(usize, 16), records);
@@ -864,12 +815,18 @@ test "[integration] - [mzML decoded arrays]: reports roles and narrows Numpress 
         try writer.beginList(.spectrum_list, 1, "dp");
         const mz = [_]f32{ 100.123456, 200.654321, 300.5 };
         const intensity = [_]f32{ 1234.5678, 0.25, 98765.43 };
-        // Written as f64, then declared a 32-bit integer below; the writer refuses integer
-        // Numpress.
         const charge = [_]f64{ 1, 2, 3 };
         const Role = struct { accession: []const u8, name: []const u8 };
-        const roles = [_]Role{ .{ .accession = "MS:1000514", .name = "m/z array" }, .{ .accession = "MS:1000515", .name = "intensity array" }, .{ .accession = "X:charge", .name = "charge" } };
-        const pipelines = [_]mzml.arrays.EncodeOptions{ .{ .pipeline = .linear, .fixed_point = 100000 }, .{ .pipeline = .slof_zlib, .fixed_point = 5000 }, .{ .pipeline = .pic } };
+        const roles = [_]Role{
+            .{ .accession = "MS:1000514", .name = "m/z array" },
+            .{ .accession = "MS:1000515", .name = "intensity array" },
+            .{ .accession = "X:charge", .name = "charge" },
+        };
+        const pipelines = [_]mzml.arrays.EncodeOptions{
+            .{ .pipeline = .linear, .fixed_point = 100000 },
+            .{ .pipeline = .slof_zlib, .fixed_point = 5000 },
+            .{ .pipeline = .pic },
+        };
         var nodes: [3]mzml.Builder.Array = undefined;
         var payloads: [3]mzml.Writer.ArrayPayload = undefined;
         inline for (.{ &mz, &intensity, &charge }, 0..) |values, i| {
@@ -886,10 +843,13 @@ test "[integration] - [mzML decoded arrays]: reports roles and narrows Numpress 
         try writer.endList();
         try writer.finish();
     }
-    // The last 64-bit float declaration is the third array's.
     const written = sink.buffered();
     const at = std.mem.lastIndexOf(u8, written, "MS:1000523\" name=\"64-bit float").?;
-    const source = try std.mem.concat(std.testing.allocator, u8, &.{ written[0..at], "MS:1000519\" name=\"32-bit integer", written[at + 30 ..] });
+    const source = try std.mem.concat(std.testing.allocator, u8, &.{
+        written[0..at],
+        "MS:1000519\" name=\"32-bit integer",
+        written[at + 30 ..],
+    });
     defer std.testing.allocator.free(source);
     var wide: [3][3]f64 = undefined;
     inline for (.{ .decoded, .declared }) |precision| {
@@ -907,7 +867,6 @@ test "[integration] - [mzML decoded arrays]: reports roles and narrows Numpress 
             if (precision == .decoded) {
                 @memcpy(&wide[i], array.values.float64);
             } else if (i == 2) {
-                // An integer declaration keeps the decoded f64 values.
                 try std.testing.expectEqual(mzml.model.Primitive.int32, array.encoding.primitive);
                 try std.testing.expectEqualSlices(f64, &wide[i], array.values.float64);
             } else {
@@ -1058,8 +1017,10 @@ test "[failure] - [mzML items]: bounds each XML item and stops at truncated inpu
         }
     };
     try Check.read(std.testing.allocator, prefix ++ "<future/>" ** 100 ++ suffix, .{ .limits = .{ .record_bytes = 128, .nodes = 3 } });
-    try std.testing.expectError(error.LimitExceeded, Check.read(std.testing.allocator, prefix ++ "<future>" ++ "x" ** 129 ++ "</future>" ++ suffix, .{ .limits = .{ .record_bytes = 128 } }));
-    try std.testing.expectError(error.LimitExceeded, Check.read(std.testing.allocator, prefix ++ "<future><a/><b/><c/></future>" ++ suffix, .{ .limits = .{ .nodes = 3 } }));
+    const text = prefix ++ "<future>" ++ "x" ** 129 ++ "</future>" ++ suffix;
+    try std.testing.expectError(error.LimitExceeded, Check.read(std.testing.allocator, text, .{ .limits = .{ .record_bytes = 128 } }));
+    const nodes = prefix ++ "<future><a/><b/><c/></future>" ++ suffix;
+    try std.testing.expectError(error.LimitExceeded, Check.read(std.testing.allocator, nodes, .{ .limits = .{ .nodes = 3 } }));
     inline for (.{ "<future><nested>", "<future></other>", "<future>&missing;</future>" }) |fragment| {
         var input = std.Io.Reader.fixed(prefix ++ fragment);
         var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
@@ -1089,7 +1050,11 @@ test "[integration] - [mzML extensions]: selected decoding keeps unfamiliar meta
         try compareDecoded(support.EXTENSIONS, chunk);
         try compareDecodedWithSelection(support.EXTENSIONS, chunk, true);
     }
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, readDecodedRecord, .{ support.EXTENSIONS, mzml.DecodedArrays.Options{} });
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        readDecodedRecord,
+        .{ support.EXTENSIONS, mzml.DecodedArrays.Options{} },
+    );
 }
 
 test "[integration] - [mzML children]: keeps misplaced known names out of metadata and decoding" {
@@ -1127,7 +1092,11 @@ test "[integration] - [mzML children]: keeps misplaced known names out of metada
         try compareDecoded(support.KNOWN_CHILDREN, chunk);
         try compareDecodedWithSelection(support.KNOWN_CHILDREN, chunk, true);
     }
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, readDecodedRecord, .{ support.KNOWN_CHILDREN, mzml.DecodedArrays.Options{} });
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        readDecodedRecord,
+        .{ support.KNOWN_CHILDREN, mzml.DecodedArrays.Options{} },
+    );
 }
 
 test "[integration] - [mzML containers]: retains later occurrences without merging their contents" {
@@ -1157,7 +1126,8 @@ test "[integration] - [mzML containers]: retains later occurrences without mergi
     try std.testing.expectEqual(@as(usize, 2), decoded.len());
     for (0..2) |i| try std.testing.expectEqualSlices(f64, &.{@floatFromInt(i + 1)}, decoded.get(i).?.values.float64);
     try std.testing.expectEqual(record.binaryArrays()[0], (try record.arrayByRole(header.groups, mzml.model.Terms.MZ_ARRAY)).?);
-    try std.testing.expect(std.mem.indexOf(u8, record.node.content.?.items[record.node.content.?.items.len - 1].xml, "AAAAAAAACEA=") != null);
+    const items = record.node.content.?.items;
+    try std.testing.expect(std.mem.indexOf(u8, items[items.len - 1].xml, "AAAAAAAACEA=") != null);
     const chrom = (try reader.nextDecodedRecord(&decoded)).?;
     try std.testing.expectEqual(@as(usize, 1), chrom.precursors().len);
     try std.testing.expectEqual(@as(usize, 1), chrom.products().len);
@@ -1168,7 +1138,11 @@ test "[integration] - [mzML containers]: retains later occurrences without mergi
         try compareDecoded(support.REPEATED_CONTAINERS, chunk);
         try compareDecodedWithSelection(support.REPEATED_CONTAINERS, chunk, true);
     }
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, readDecodedRecord, .{ support.REPEATED_CONTAINERS, mzml.DecodedArrays.Options{} });
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        readDecodedRecord,
+        .{ support.REPEATED_CONTAINERS, mzml.DecodedArrays.Options{} },
+    );
 }
 
 test "[failure] - [mzML containers]: bounds extra XML and leaves extra group definitions unexpanded" {
@@ -1177,7 +1151,9 @@ test "[failure] - [mzML containers]: bounds extra XML and leaves extra group def
     const nodes = prefix ++ "<scanList><scan/><scan/></scanList>" ++ suffix;
     try support.readAll(std.testing.allocator, nodes, .{ .limits = .{ .nodes = 5 } });
     try std.testing.expectError(error.LimitExceeded, support.readAll(std.testing.allocator, nodes, .{ .limits = .{ .nodes = 4 } }));
-    try std.testing.expectError(error.LimitExceeded, support.readAll(std.testing.allocator, prefix ++ "<scanList>" ++ "x" ** 2048 ++ "</scanList>" ++ suffix, .{ .limits = .{ .record_bytes = 2048 } }));
+    const text = prefix ++ "<scanList>" ++ "x" ** 2048 ++ "</scanList>" ++ suffix;
+    const limits: mzml.StreamReader.Limits = .{ .record_bytes = 2048 };
+    try std.testing.expectError(error.LimitExceeded, support.readAll(std.testing.allocator, text, .{ .limits = limits }));
     inline for (.{ "<scanList></other>", "<scanList><scan>", "<scanList>&missing;</scanList>" }) |body| {
         var input = std.Io.Reader.fixed(prefix ++ body ++ suffix);
         var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
@@ -1185,7 +1161,7 @@ test "[failure] - [mzML containers]: bounds extra XML and leaves extra group def
         try std.testing.expectError(error.InvalidXml, reader.nextRecord());
         try std.testing.expectError(error.FailedState, reader.nextRecord());
     }
-    const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.REPEATED_CONTAINERS, "ref=\"encoding\"", "ref=\"zmz-reencoded-0\"");
+    const source = try support.replaced(support.REPEATED_CONTAINERS, "ref=\"encoding\"", "ref=\"zmz-reencoded-0\"");
     defer std.testing.allocator.free(source);
     try support.readAll(std.testing.allocator, source, .{});
     try std.testing.expectError(error.MissingGroup, readDecoded(std.testing.allocator, source, .{}));
@@ -1207,7 +1183,9 @@ test "[failure] - [mzML extensions]: bounds retained XML and stops on malformed 
         const nodes = minimal ++ opening ++ "<a/><b/>" ++ closing ++ suffix;
         try support.readAll(std.testing.allocator, nodes, .{ .limits = .{ .nodes = 4 } });
         try std.testing.expectError(error.LimitExceeded, support.readAll(std.testing.allocator, nodes, .{ .limits = .{ .nodes = 3 } }));
-        try std.testing.expectError(error.LimitExceeded, support.readAll(std.testing.allocator, minimal ++ opening ++ "x" ** 4096 ++ closing ++ suffix, .{ .limits = .{ .record_bytes = 2048 } }));
+        const text = minimal ++ opening ++ "x" ** 4096 ++ closing ++ suffix;
+        const limits: mzml.StreamReader.Limits = .{ .record_bytes = 2048 };
+        try std.testing.expectError(error.LimitExceeded, support.readAll(std.testing.allocator, text, .{ .limits = limits }));
         inline for (.{ opening ++ "<nested>", opening ++ "</other>", opening ++ "&missing;" ++ closing }) |fragment| {
             var input = std.Io.Reader.fixed(prefix ++ fragment);
             var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
@@ -1238,7 +1216,11 @@ test "[integration] - [mzML 1.0 reading]: streams exact values and selections ac
     _ = (try reader.nextDecodedRecord(&output)).?;
     try std.testing.expectEqualSlices(f64, &.{ 1, 2 }, output.get(0).?.values.float64);
     try std.testing.expectEqual(null, try reader.nextDecodedRecord(&output));
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, support.readAll, .{ support.HISTORICAL, mzml.StreamReader.Options{} });
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        support.readAll,
+        .{ support.HISTORICAL, mzml.StreamReader.Options{} },
+    );
 }
 
 test "[failure] - [mzML 1.0 reading]: stops at truncated historical metadata or payload" {
@@ -1280,7 +1262,6 @@ test "[integration] - [mzML parameters]: preserves source order and absent field
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
     defer reader.deinit();
     const header = try reader.readHeader();
-    // References read before the group list have no recorded group position.
     var header_expected = expected;
     header_expected[2].group_ref.position = null;
     try std.testing.expectEqualDeep(&header_expected, header.run.params);
@@ -1298,6 +1279,98 @@ test "[integration] - [mzML parameters]: preserves source order and absent field
     try std.testing.expectEqualDeep(&expected, fetched.value.node.params);
     try std.testing.expectEqual(@as(usize, 2), output.len());
     for (0..output.len()) |i| try std.testing.expectEqualSlices(f64, &.{1}, output.get(i).?.values.float64);
+}
+
+test "[property] - [mzML parameters]: read the same, with the same failure, at every input buffer size" {
+    const Case = struct { params: []const u8, root: []const u8 = "", limits: mzml.StreamReader.Limits = .{} };
+    const full = "<cvParam cvRef='MS' accession='MS:1' name='a' value='1' unitCvRef='UO' unitAccession='UO:1' unitName='u'/>";
+    for ([_]Case{
+        .{ .params = full ++ "<userParam name='n' value='v' type='xsd:int' unitCvRef='UO' unitAccession='UO:1' unitName='u'/>" },
+        .{ .params = "<cvParam unitName=\"u\" value='' name='it\"s' accession='MS:1' />\r\n  <referenceableParamGroupRef ref='g' />\n<cvParam/>" },
+        .{ .params = full ++ "<cvParam accession='MS:2' type='x'/>" ++ full },
+        .{ .params = full ++ "<userParam name='n' ref='g' other='1'/>" ++ full },
+        .{ .params = full ++ "<cvParam name='a&lt;b&#x41;' value='\xc2\xb5'/><userParam name='two\nlines'/>" ++ full },
+        .{ .params = full ++ "<cvParam name='a'></cvParam><userParam name='b'>text<x/></userParam>" ++ full },
+        .{ .params = full ++ "<!-- between --><cvParams name='a'/><cvParam name = 'a'/>" ++ full },
+        .{ .params = full ++ "<cvParam xmlns:x='urn:x' x:name='a'/>" ++ full },
+        .{ .params = full ++ "<other xmlns='urn:x'><cvParam name='a'/></other>" ++ full },
+        .{ .params = full ++ "<m:cvParam name='a'/>" ++ full, .root = "xmlns:m='http://psi.hupo.org/ms/mzml'" },
+        .{ .params = full, .root = "xmlns:x='urn:x'" },
+        .{ .params = full, .root = "xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance' xsi:schemaLocation='a b'" },
+        .{ .params = full ++ "<cvParam name='a' name='b'/>" },
+        .{ .params = full ++ "<cvParam name='a'value='b'/>" },
+        .{ .params = full ++ "<cvParam name='a<b'/>" },
+        .{ .params = full ++ "<cvParam name='\x01'/>" },
+        .{ .params = full ++ "<cvParam name='a'" },
+        .{ .params = full ++ "<x:cvParam name='a'/>" },
+        .{ .params = full ++ full, .limits = .{ .attributes = 6 } },
+        .{ .params = "<cvParam name='" ++ "x" ** 60 ++ "'/>", .limits = .{ .attribute_bytes = 70 } },
+        .{ .params = "<cvParam name='" ++ "x" ** 60 ++ "'/>", .limits = .{ .attribute_bytes = 71 } },
+        .{ .params = full ++ full, .limits = .{ .list_entries = 1 } },
+        .{ .params = full ++ full, .limits = .{ .list_entries = 2 } },
+        .{ .params = full ++ full, .limits = .{ .record_bytes = 700 } },
+    }) |case| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{
+            "<mzML xmlns='http://psi.hupo.org/ms/mzml' ",                                      case.root,
+            "><referenceableParamGroupList count='1'><referenceableParamGroup id='g'>",        case.params,
+            "</referenceableParamGroup></referenceableParamGroupList><run id='r'>",            case.params,
+            "<spectrumList count='1'><spectrum id='s' index='0' defaultArrayLength='0'>",      case.params,
+            "<scanList count='1'><scan>",                                                      case.params,
+            "</scan></scanList><precursorList count='1'><precursor><activation/></precursor>", case.params,
+            "</precursorList></spectrum></spectrumList></run></mzML>",
+        });
+        defer std.testing.allocator.free(source);
+        const buffer = try std.testing.allocator.alloc(u8, source.len);
+        defer std.testing.allocator.free(buffer);
+        for ("'\"") |quote| {
+            std.mem.replaceScalar(u8, source, '\'', quote);
+            var whole = std.Io.Reader.fixed(source);
+            var expected = try mzml.StreamReader.init(std.testing.allocator, &whole, .{ .limits = case.limits });
+            defer expected.deinit();
+            const header: ?mzml.model.Header = if (expected.readHeader()) |value| value.* else |_| null;
+            const record: ?mzml.model.Record = if (expected.nextRecord()) |value| value.? else |_| null;
+            for ([_]usize{ 1, 15, 32, 33, 64, 150, 400 }) |size| {
+                var input: std.testing.Reader = .init(buffer[0..size], &.{.{ .buffer = source }});
+                input.artificial_limit = .limited(size);
+                var reader = try mzml.StreamReader.init(std.testing.allocator, &input.interface, .{ .limits = case.limits });
+                defer reader.deinit();
+                if (reader.readHeader()) |value| {
+                    try std.testing.expectEqualDeep(header.?, value.*);
+                } else |_| try std.testing.expect(header == null);
+                if (reader.nextRecord()) |value| {
+                    try std.testing.expectEqualDeep(record.?, value.?);
+                } else |_| try std.testing.expect(record == null);
+                try std.testing.expectEqualDeep(expected.diagnostic(), reader.diagnostic());
+            }
+        }
+    }
+}
+
+test "[integration] - [mzML parameters]: an attribute of another kind of parameter is kept as the parameter's own XML" {
+    var source = ("<mzML xmlns='http://psi.hupo.org/ms/mzml'><run id='r'><spectrumList count='1'><spectrum id='s'>" ++
+        "<cvParam cvRef='MS' accession='MS:1' name='n' value='v' type='t' ref='r'/>" ++
+        "<userParam name='n' value='v' type='t' cvRef='MS' accession='MS:1' ref='r'/>" ++
+        "<referenceableParamGroupRef ref='r' name='n' value='v' type='t' unitName='u'/>" ++
+        "</spectrum></spectrumList></run></mzML>").*;
+    for ("'\"") |quote| {
+        std.mem.replaceScalar(u8, &source, '\'', quote);
+        var input = std.Io.Reader.fixed(&source);
+        var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+        defer reader.deinit();
+        const params = (try reader.nextRecord()).?.node.params;
+        const kept = [_][]const []const u8{
+            &.{ "type", "ref" },
+            &.{ "cvRef", "accession", "ref" },
+            &.{ "name", "value", "type", "unitName" },
+        };
+        const extras = [_]*const mzml.cv.ParameterXml{ params[0].cv.xml.?, params[1].user.xml.?, params[2].group_ref.xml.? };
+        for (kept, extras) |names, extra| {
+            try std.testing.expectEqual(names.len + 1, extra.attributes.len);
+            for (names, extra.attributes[1..]) |name, attribute| try std.testing.expectEqualStrings(name, attribute.name);
+        }
+        try std.testing.expectEqualStrings("t", params[1].user.value_type.?);
+        try std.testing.expectEqualStrings("r", params[2].group_ref.ref.?);
+    }
 }
 
 test "[integration] - [mzML parameters]: preserves parent parameters between child elements" {
@@ -1324,19 +1397,14 @@ test "[integration] - [mzML parameters]: preserves parent parameters between chi
     try std.testing.expectEqualStrings("ion", (try record.precursors()[0].selectedIons())[0].params[0].user.name.?);
     try std.testing.expectEqual(@as(usize, 3), record.node.children.len);
     try compareDecoded(source, 1);
-    var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .policy = .rebuild });
-    defer index.deinit();
-    var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
-    defer output.deinit();
-    var fetched = (try index.atDecoded(std.testing.allocator, .spectrum, 0, &output)).?;
+    var fetched = try readThroughIndex(source);
     defer fetched.deinit();
-    try expectSelectedNode(record.node, fetched.value.node);
-    try std.testing.expectEqual(@as(usize, 2), output.len());
-    for (0..output.len()) |i| try std.testing.expectEqualSlices(f64, &.{1}, output.get(i).?.values.float64);
+    try support.expectDecodedNode(record.node, fetched.value.node, .dropped);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, readDecodedRecord, .{ source, mzml.DecodedArrays.Options{} });
     try support.readAll(std.testing.allocator, source, .{ .limits = .{ .list_entries = 4 } });
     try std.testing.expectError(error.LimitExceeded, support.readAll(std.testing.allocator, source, .{ .limits = .{ .list_entries = 3 } }));
-    try std.testing.expectError(error.LimitExceeded, mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .policy = .rebuild, .reader = .{ .limits = .{ .list_entries = 3 } } }));
+    const options: mzml.IndexedReader.Options = .{ .policy = .rebuild, .reader = .{ .limits = .{ .list_entries = 3 } } };
+    try support.expectBuildLimit(.{ .bytes = source }, options, .list_entries);
 }
 
 test "[integration] - [mzML parameters]: retains late array declarations without streaming guessed values" {
@@ -1361,7 +1429,7 @@ test "[integration] - [mzML parameters]: retains late array declarations without
     defer output.deinit();
     var decoded = (try index.atDecoded(std.testing.allocator, .spectrum, 0, &output)).?;
     defer decoded.deinit();
-    try expectSelectedNode(record.node, decoded.value.node);
+    try support.expectDecodedNode(record.node, decoded.value.node, .dropped);
     try std.testing.expectEqual(@as(usize, 1), output.len());
     try std.testing.expectEqualSlices(f64, &.{1}, output.get(0).?.values.float64);
     var fetched = (try index.at(std.testing.allocator, .spectrum, 0)).?;
@@ -1371,7 +1439,7 @@ test "[integration] - [mzML parameters]: retains late array declarations without
         .{ "MS:1000521", error.ConflictingPrimitive },
         .{ "MS:1000574", error.ConflictingCompression },
     }) |case| {
-        const conflicting = try std.mem.replaceOwned(u8, std.testing.allocator, source, "X:role", case[0]);
+        const conflicting = try support.replaced(source, "X:role", case[0]);
         defer std.testing.allocator.free(conflicting);
         try support.readAll(std.testing.allocator, conflicting, .{});
         try std.testing.expectError(case[1], readDecoded(std.testing.allocator, conflicting, .{}));
@@ -1398,8 +1466,7 @@ test "[integration] - [mzML parameters]: checks every run of late declarations a
     defer reader.deinit();
     _ = (try reader.nextDecodedRecord(&output)).?;
     try std.testing.expectEqualSlices(f64, &.{1}, output.get(0).?.values.float64);
-    // A conflict in the third run is found as when every run is classified again.
-    const conflicting = try std.mem.replaceOwned(u8, std.testing.allocator, source, "<cvParam accession='X:end'/>", "<cvParam accession='MS:1000574'/>");
+    const conflicting = try support.replaced(source, "<cvParam accession='X:end'/>", "<cvParam accession='MS:1000574'/>");
     defer std.testing.allocator.free(conflicting);
     var conflicting_input = std.Io.Reader.fixed(conflicting);
     var conflicting_reader = try mzml.StreamReader.init(std.testing.allocator, &conflicting_input, .{});
@@ -1420,7 +1487,7 @@ test "[integration] - [mzML arrays]: retains repeated encoding terms across nume
         .{ "</referenceableParamGroup>", declarations ++ "</referenceableParamGroup>" },
         .{ "</binary>", "</binary>" ++ declarations },
     }) |case| {
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, case[0], case[1]);
+        const source = try support.replaced(support.DOCUMENT, case[0], case[1]);
         defer std.testing.allocator.free(source);
         try compareDecoded(source, 1);
         try compareDecodedWithSelection(source, 7, true);
@@ -1440,7 +1507,7 @@ test "[integration] - [mzML arrays]: retains repeated encoding terms across nume
             }
             var fetched = (try index.byIdDecoded(std.testing.allocator, record.id, &decoded)).?;
             defer fetched.deinit();
-            try expectSelectedNode(record.node, fetched.value.node);
+            try support.expectDecodedNode(record.node, fetched.value.node, .dropped);
             try std.testing.expectEqual(@as(usize, 2), decoded.len());
             for (0..decoded.len()) |i| try std.testing.expectEqualSlices(f64, &.{1}, decoded.get(i).?.values.float64);
         }
@@ -1454,7 +1521,7 @@ test "[integration] - [mzML parameters]: defers group and encoding errors until 
         .{ "accession='MS:1000523'", "", error.MissingPrimitive },
     };
     inline for (cases) |case| {
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, case[0], case[1]);
+        const source = try support.replaced(support.DOCUMENT, case[0], case[1]);
         defer std.testing.allocator.free(source);
         try support.readAll(std.testing.allocator, source, .{});
         try std.testing.expectError(case[2], readDecoded(std.testing.allocator, source, .{}));
@@ -1517,7 +1584,7 @@ test "[integration] - [mzML array selection]: selects MS1 from record parameters
             return if (view.position == 1) .retain else .skip;
         }
     };
-    const header = try std.mem.replaceOwned(u8, std.testing.allocator, support.HEADER, "</referenceableParamGroup>", "<cvParam accession='MS:1000511' value='1'/></referenceableParamGroup>");
+    const header = try support.replaced(support.HEADER, "</referenceableParamGroup>", "<cvParam accession='MS:1000511' value='1'/></referenceableParamGroup>");
     defer std.testing.allocator.free(header);
     const source = try std.mem.concat(std.testing.allocator, u8, &.{
         header,
@@ -1564,8 +1631,6 @@ test "[integration] - [mzML array selection]: selects MS1 from record parameters
     }
 }
 
-// Records the precursor m/z each record selection sees, the isolation window target or else the
-// first selected ion's m/z, and keeps the arrays of records at 500 or with no precursor.
 const PrecursorSelection = struct {
     seen: [4]?f64 = @splat(null),
     calls: usize = 0,
@@ -1582,7 +1647,6 @@ const PrecursorSelection = struct {
         return .retain;
     }
 
-    // mzML 1.0 nests precursorList in spectrumDescription; mzML 1.1 has it in the spectrum.
     fn precursorMz(view: mzml.StreamReader.Selection) !?f64 {
         const description = view.node.child(.spectrum_description) orelse view.node;
         const list = description.child(.precursor_list) orelse return null;
@@ -1594,8 +1658,6 @@ const PrecursorSelection = struct {
     }
 };
 
-// A document of MS2 spectra with these isolation targets; the precursors come before the array
-// list unless `arrays_first`.
 fn precursorDocument(allocator: std.mem.Allocator, targets: []const []const u8, arrays_first: bool) ![]u8 {
     var document: std.Io.Writer.Allocating = .init(allocator);
     errdefer document.deinit();
@@ -1611,8 +1673,6 @@ fn precursorDocument(allocator: std.mem.Allocator, targets: []const []const u8, 
     return document.toOwnedSlice();
 }
 
-// Reads every record with the selector, by record, decoded record, or item, and returns what
-// the selector saw and, per record, whether its arrays were kept.
 fn readWithPrecursorSelection(source: []const u8, method: enum { record, decoded, item }, kept: []bool) !PrecursorSelection {
     var selection: PrecursorSelection = .{};
     var input = std.Io.Reader.fixed(source);
@@ -1666,7 +1726,6 @@ test "[integration] - [mzML record selection]: reads the mzML 1.0 precursor thro
     });
     defer reader.deinit();
     while (try reader.nextRecord()) |_| {}
-    // S19 has no precursor; S20's selected ion is in its spectrumDescription.
     try std.testing.expect(selection.calls >= 2);
     try std.testing.expectEqual(@as(?f64, null), selection.seen[0]);
     try std.testing.expectEqual(@as(?f64, 445.34), selection.seen[1]);
@@ -1691,7 +1750,7 @@ test "[failure] - [mzML array selection]: fails the read with a diagnostic when 
         }
     };
     const level = "<cvParam cvRef='MS' accession='MS:1000511' name='ms level' value='1'/>";
-    const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "defaultArrayLength='1'><scanList", "defaultArrayLength='1'>" ++ level ++ level ++ "<scanList");
+    const source = try support.replaced(support.DOCUMENT, "defaultArrayLength='1'><scanList", "defaultArrayLength='1'>" ++ level ++ level ++ "<scanList");
     defer std.testing.allocator.free(source);
     for ([_]bool{ false, true }) |numeric| {
         var input = std.Io.Reader.fixed(source);
@@ -1721,11 +1780,11 @@ test "[failure] - [mzML array selection]: interprets only selected bytes and cle
         "<binary>!</binary><cvParam accession='MS:1000521'/>",
         "<referenceableParamGroupRef ref='missing'/>",
     }) |replacement| {
-        const skipped = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "<binary>AAAA<![CDATA[AAAA]]>8D8&#61;</binary>", replacement);
+        const skipped = try support.replaced(support.DOCUMENT, "<binary>AAAA<![CDATA[AAAA]]>8D8&#61;</binary>", replacement);
         defer std.testing.allocator.free(skipped);
         try readSelectedDecoded(std.testing.allocator, skipped);
     }
-    const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "<binary>AAAAAAAA8D8=</binary>", "<binary>!AAAAAAA8D8=</binary>");
+    const source = try support.replaced(support.DOCUMENT, "<binary>AAAAAAAA8D8=</binary>", "<binary>!AAAAAAA8D8=</binary>");
     defer std.testing.allocator.free(source);
     var input = std.Io.Reader.fixed(source);
     var selection: Selection = .{ .mode = .all };
@@ -1803,7 +1862,7 @@ test "[failure] - [mzML decoded reading]: stops at the first error and clears fa
     }
     const initial = try decodedDocument(std.testing.allocator, "AAAAAAAA8D8=", 12, 1, "MS:1000574");
     defer std.testing.allocator.free(initial);
-    const source = try std.mem.replaceOwned(u8, std.testing.allocator, initial, "encodedLength='0' arrayLength='0'><referenceableParamGroupRef ref='encoding'/><binary/>", "encodedLength='1' arrayLength='0'><referenceableParamGroupRef ref='encoding'/><binary>!</binary>");
+    const source = try support.replaced(initial, "encodedLength='0' arrayLength='0'><referenceableParamGroupRef ref='encoding'/><binary/>", "encodedLength='1' arrayLength='0'><referenceableParamGroupRef ref='encoding'/><binary>!</binary>");
     defer std.testing.allocator.free(source);
     try std.testing.expectError(error.InvalidData, readDecoded(std.testing.allocator, source, .{}));
 }
@@ -1813,7 +1872,11 @@ test "[failure] - [mzML decoded reading]: bounds storage and releases failed all
     var storage: [32768]u8 = undefined;
     var compressed = std.Io.Writer.fixed(&storage);
     try support.constructFixture(std.testing.allocator, &compressed, false, std.meta.tags(mzml.arrays.Pipeline));
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, readDecoded, .{ compressed.buffered(), mzml.DecodedArrays.Options{} });
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        readDecoded,
+        .{ compressed.buffered(), mzml.DecodedArrays.Options{} },
+    );
     try std.testing.expectError(error.LimitExceeded, readDecoded(std.testing.allocator, support.DOCUMENT, .{ .array_bytes = 7 }));
     const text = "!" ++ "A" ** 70000;
     const source = try decodedDocument(std.testing.allocator, text, text.len, 1, "MS:1000576");
@@ -1835,13 +1898,11 @@ test "[integration] - [mzML decoded reading]: preserves encoded length hints wit
             else
                 try std.testing.allocator.dupe(u8, "");
             defer std.testing.allocator.free(attribute);
-            const source = try std.mem.replaceOwned(u8, std.testing.allocator, original, "encodedLength='0'", attribute);
+            const source = try support.replaced(original, "encodedLength='0'", attribute);
             defer std.testing.allocator.free(source);
             var input = std.Io.Reader.fixed(source);
             var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
             defer reader.deinit();
-            // Room for the fixed streaming state (window and zlib decompressor), far below the
-            // largest hint, which would not fit if it sized anything.
             const backing = try std.testing.allocator.alloc(u8, 256 * 1024);
             defer std.testing.allocator.free(backing);
             var allocator = std.heap.FixedBufferAllocator.init(backing);
@@ -1881,7 +1942,6 @@ test "[integration] - [mzML decoded reading]: decodes zlib text across fragments
     defer std.testing.allocator.free(source);
     try compareDecoded(source, 7);
     const limits: mzml.DecodedArrays.Options = .{ .array_bytes = @sizeOf(@TypeOf(values)) };
-    // EOF can attempt optional arena consolidation, whose allocation failure is recoverable.
     try std.testing.checkAllAllocationFailures(std.testing.allocator, readDecodedRecord, .{ source, limits });
     for ([_]mzml.Diagnostic.Limit{ .array_bytes, .binary_text_bytes }) |name| {
         var input = std.Io.Reader.fixed(source);
@@ -2001,7 +2061,10 @@ test "[regression] - [mzML arrays]: reads empty producer arrays with zlib declar
     var one: [1]f64 = undefined;
     var nonempty = node;
     nonempty.attributes = &.{.{ .name = "encodedLength", .value = "0" }};
-    try std.testing.expectError(error.TruncatedInput, mzml.model.decodeArray(f64, &one, nonempty, 1, &.{}, .{ .wire = &scratch, .transformed = &.{} }));
+    try std.testing.expectError(
+        error.TruncatedInput,
+        mzml.model.decodeArray(f64, &one, nonempty, 1, &.{}, .{ .wire = &scratch, .transformed = &.{} }),
+    );
     try std.testing.expectEqual(null, try reader.nextRecord());
 }
 
@@ -2017,7 +2080,7 @@ test "[regression] - [mzML reader]: oversized count hints do not exhaust bounded
         for ([_][]const u8{ "0", "100000", "bad", "18446744073709551616" }) |count| {
             const after = try std.fmt.allocPrint(std.testing.allocator, "<{s} count='{s}'>", .{ name, count });
             defer std.testing.allocator.free(after);
-            const changed = try std.mem.replaceOwned(u8, std.testing.allocator, source, before, after);
+            const changed = try support.replaced(source, before, after);
             defer std.testing.allocator.free(changed);
             var fixed = std.heap.FixedBufferAllocator.init(backing);
             var input = std.Io.Reader.fixed(changed);
@@ -2057,7 +2120,8 @@ test "[property] - [mzML binary text]: retains or skips text without interpretin
             try std.testing.expectEqual(@as(usize, 2), record.binaryArrays().len);
             for (record.binaryArrays()) |array| {
                 try std.testing.expectEqualStrings("unused", array.attribute("encodedLength").?);
-                try std.testing.expectEqualDeep(if (payload == .retain) @as(?[]const u8, text[0..length]) else null, array.child(.binary).?.text);
+                const kept: ?[]const u8 = if (payload == .retain) text[0..length] else null;
+                try std.testing.expectEqualDeep(kept, array.child(.binary).?.text);
             }
             try std.testing.expectEqual(null, try reader.nextRecord());
         }
@@ -2099,7 +2163,10 @@ test "[integration] - [mzML reader]: reuses storage across growing and shrinking
         for (record.binaryArrays()) |array| {
             const text = try mzml.base64.encode(&encoded, zeros[0 .. length * 8]);
             try std.testing.expectEqualStrings(text, array.child(.binary).?.text.?);
-            _ = try mzml.model.decodeArray(f64, output[0..length], array, length, header.groups, .{ .wire = &wire_buffer, .transformed = &.{} });
+            _ = try mzml.model.decodeArray(f64, output[0..length], array, length, header.groups, .{
+                .wire = &wire_buffer,
+                .transformed = &.{},
+            });
             try std.testing.expectEqualSlices(u8, zeros[0 .. length * 8], std.mem.sliceAsBytes(output[0..length]));
         }
     }
@@ -2147,15 +2214,9 @@ test "[integration] - [mzML children]: reads present metadata without schema ord
     try std.testing.expectEqual(@as(usize, 0), chrom.binaryArrays().len);
     try std.testing.expectEqual(null, try reader.nextRecord());
     try compareDecoded(source, 1);
-    var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .policy = .rebuild });
-    defer index.deinit();
-    var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
-    defer output.deinit();
-    var fetched = (try index.atDecoded(std.testing.allocator, .spectrum, 0, &output)).?;
+    var fetched = try readThroughIndex(source);
     defer fetched.deinit();
     try std.testing.expectEqual(@as(usize, 2), fetched.value.scans().len);
-    try std.testing.expectEqual(@as(usize, 2), output.len());
-    for (0..output.len()) |i| try std.testing.expectEqualSlices(f64, &.{1}, output.get(i).?.values.float64);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, readDecodedRecord, .{ source, mzml.DecodedArrays.Options{} });
 }
 
@@ -2172,7 +2233,9 @@ test "[integration] - [mzML children]: distinguishes missing payloads from repea
         try std.testing.expectEqual(@as(usize, 1), record.binaryArrays().len);
         var values: [1]f64 = undefined;
         var wire_buffer: [8]u8 = undefined;
-        const result = mzml.model.decodeArray(f64, &values, record.binaryArrays()[0], 1, (try reader.readHeader()).groups, .{ .wire = &wire_buffer, .transformed = &.{} });
+        const groups = (try reader.readHeader()).groups;
+        const scratch: mzml.arrays.Scratch = .{ .wire = &wire_buffer, .transformed = &.{} };
+        const result = mzml.model.decodeArray(f64, &values, record.binaryArrays()[0], 1, groups, scratch);
         if (binary.len == 0) {
             try std.testing.expectError(error.PayloadNotRetained, result);
             try std.testing.expectError(error.PayloadNotRetained, readDecoded(std.testing.allocator, source, .{}));
@@ -2194,7 +2257,7 @@ test "[integration] - [mzML children]: distinguishes missing payloads from repea
         "<binary>AAAAAAAA8D8=</binary><binary/></binaryDataArray></binaryDataArrayList>" ++ suffix;
     try std.testing.expectError(error.InvalidStructure, support.readAll(std.testing.allocator, ambiguous, .{}));
     try std.testing.expectError(error.InvalidStructure, readDecoded(std.testing.allocator, ambiguous, .{}));
-    try std.testing.expectError(error.InvalidStructure, mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = ambiguous }, .{ .policy = .rebuild }));
+    _ = try support.refusedBuild(error.InvalidStructure, .{ .bytes = ambiguous }, .{ .policy = .rebuild });
 }
 
 test "[integration] - [mzML header]: preserves present sections without requiring schema order" {
@@ -2222,15 +2285,9 @@ test "[integration] - [mzML header]: preserves present sections without requirin
         try std.testing.expectEqual(@as(usize, 2), record.binaryArrays().len);
         try std.testing.expectEqual(null, try reader.nextRecord());
         try compareDecoded(source, 1);
-        var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .policy = .rebuild });
-        defer index.deinit();
-        var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
-        defer output.deinit();
-        var fetched = (try index.atDecoded(std.testing.allocator, .spectrum, 0, &output)).?;
+        var fetched = try readThroughIndex(source);
         defer fetched.deinit();
         try std.testing.expectEqualStrings("native=a&b", fetched.value.id);
-        try std.testing.expectEqual(@as(usize, 2), output.len());
-        for (0..output.len()) |i| try std.testing.expectEqualSlices(f64, &.{1}, output.get(i).?.values.float64);
         try std.testing.checkAllAllocationFailures(std.testing.allocator, readDecodedRecord, .{ source, mzml.DecodedArrays.Options{} });
     }
     const opening = "<mzML xmlns='http://psi.hupo.org/ms/mzml' version='1.1.0'>";
@@ -2343,21 +2400,15 @@ test "[integration] - [mzML attributes]: preserves extras without requiring unus
     try std.testing.expectEqual(@as(usize, 2), record.binaryArrays().len);
     try std.testing.expectEqual(null, try reader.nextRecord());
     try compareDecoded(source, 1);
-    var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .policy = .rebuild });
-    defer index.deinit();
-    var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
-    defer output.deinit();
-    var fetched = (try index.atDecoded(std.testing.allocator, .spectrum, 0, &output)).?;
+    var fetched = try readThroughIndex(source);
     defer fetched.deinit();
     try std.testing.expectEqualStrings("record", fetched.value.node.attribute("extra").?);
     try std.testing.expectEqualStrings("scans", fetched.value.node.child(.scan_list).?.attribute("extra").?);
-    try std.testing.expectEqual(@as(usize, 2), output.len());
-    for (0..output.len()) |i| try std.testing.expectEqualSlices(f64, &.{1}, output.get(i).?.values.float64);
 }
 
 test "[integration] - [mzML numeric attributes]: retains absent source numbers without inventing values" {
     inline for (.{ "index='0'", "defaultArrayLength='1'", "count='1'" }) |removed| {
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, removed, "");
+        const source = try support.replaced(support.DOCUMENT, removed, "");
         defer std.testing.allocator.free(source);
         for ([_]mzml.StreamReader.Payload{ .retain, .skip }) |payload| {
             var input = std.Io.Reader.fixed(source);
@@ -2367,12 +2418,15 @@ test "[integration] - [mzML numeric attributes]: retains absent source numbers w
             var records: usize = 0;
             while (try reader.nextItem()) |item| switch (item) {
                 .list_start => |start| {
-                    try std.testing.expectEqual(if (std.mem.startsWith(u8, removed, "count")) @as(?usize, null) else 1, start.list.declared_count);
+                    const declared: ?usize = if (std.mem.startsWith(u8, removed, "count")) null else 1;
+                    try std.testing.expectEqual(declared, start.list.declared_count);
                     try std.testing.expectEqual(@as(usize, 0), start.list.observed_count);
                 },
                 .record => |record| {
-                    try std.testing.expectEqual(if (std.mem.startsWith(u8, removed, "index")) @as(?usize, null) else 0, record.index);
-                    try std.testing.expectEqual(if (std.mem.startsWith(u8, removed, "default")) @as(?usize, null) else 1, record.default_array_length);
+                    const index: ?usize = if (std.mem.startsWith(u8, removed, "index")) null else 0;
+                    try std.testing.expectEqual(index, record.index);
+                    const length: ?usize = if (std.mem.startsWith(u8, removed, "default")) null else 1;
+                    try std.testing.expectEqual(length, record.default_array_length);
                     var retained = try mzml.owned.Record.init(std.testing.allocator, record, .{});
                     defer retained.deinit();
                     try std.testing.expectEqualDeep(record, retained.value);
@@ -2391,7 +2445,7 @@ test "[integration] - [mzML numeric attributes]: retains absent source numbers w
 }
 
 test "[integration] - [mzML numeric attributes]: requires a length only for requested arrays" {
-    const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "defaultArrayLength='1'", "");
+    const source = try support.replaced(support.DOCUMENT, "defaultArrayLength='1'", "");
     defer std.testing.allocator.free(source);
     var input = std.Io.Reader.fixed(source);
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
@@ -2403,13 +2457,13 @@ test "[integration] - [mzML numeric attributes]: requires a length only for requ
         try std.testing.expectError(error.MissingAttribute, descriptors.next());
         var value: [1]f64 = undefined;
         const nodes = record.binaryArrays();
-        try std.testing.expectError(error.MissingAttribute, mzml.model.decodeArray(f64, &value, nodes[0], record.default_array_length, header.groups, .{ .wire = &.{}, .transformed = &.{} }));
-        // The absent length comes before the wrong output type.
-        try std.testing.expectError(error.MissingAttribute, mzml.model.decodeArray(f32, &.{}, nodes[0], record.default_array_length, header.groups, .{ .wire = &.{}, .transformed = &.{} }));
-        _ = try mzml.model.decodeArray(f64, &value, nodes[1], record.default_array_length, header.groups, .{ .wire = &.{}, .transformed = &.{} });
+        const length = record.default_array_length;
+        const none: mzml.arrays.Scratch = .{ .wire = &.{}, .transformed = &.{} };
+        try std.testing.expectError(error.MissingAttribute, mzml.model.decodeArray(f64, &value, nodes[0], length, header.groups, none));
+        try std.testing.expectError(error.MissingAttribute, mzml.model.decodeArray(f32, &.{}, nodes[0], length, header.groups, none));
+        _ = try mzml.model.decodeArray(f64, &value, nodes[1], length, header.groups, none);
         try std.testing.expectEqualSlices(f64, &.{1}, &value);
     }
-    // The absent length is reported as the attribute it is, whichever read finds it.
     var unsized_input = std.Io.Reader.fixed(source);
     var unsized_reader = try mzml.StreamReader.init(std.testing.allocator, &unsized_input, .{});
     defer unsized_reader.deinit();
@@ -2433,7 +2487,7 @@ test "[integration] - [mzML numeric attributes]: requires a length only for requ
         records += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), records);
-    const explicit = try std.mem.replaceOwned(u8, std.testing.allocator, source, "<binaryDataArray encodedLength='12'>", "<binaryDataArray encodedLength='12' arrayLength='1'>");
+    const explicit = try support.replaced(source, "<binaryDataArray encodedLength='12'>", "<binaryDataArray encodedLength='12' arrayLength='1'>");
     defer std.testing.allocator.free(explicit);
     try compareDecoded(explicit, 1);
     inline for (.{ "", " index='0' defaultArrayLength='0'" }) |attributes| {
@@ -2451,19 +2505,19 @@ test "[integration] - [mzML numeric attributes]: requires a length only for requ
 
 test "[failure] - [mzML attributes]: requires identifiers and requested groups" {
     for ([_][]const u8{ "id='encoding'", "id='native=a&amp;b'" }) |attribute| {
-        const removed = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, attribute, "");
+        const removed = try support.replaced(support.DOCUMENT, attribute, "");
         defer std.testing.allocator.free(removed);
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, removed, "<binary>AAAA", "<binary>&missing;AAA");
+        const source = try support.replaced(removed, "<binary>AAAA", "<binary>&missing;AAA");
         defer std.testing.allocator.free(source);
         try std.testing.expectError(error.MissingAttribute, support.readAll(std.testing.allocator, source, .{}));
         try std.testing.expectError(error.MissingAttribute, readDecoded(std.testing.allocator, source, .{}));
-        try std.testing.expectError(error.MissingAttribute, mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .policy = .rebuild }));
+        _ = try support.refusedBuild(error.MissingAttribute, .{ .bytes = source }, .{ .policy = .rebuild });
     }
     const incomplete = support.HEADER ++ "<spectrumList><broken";
     try std.testing.expectError(error.InvalidXml, support.readAll(std.testing.allocator, incomplete, .{}));
-    const unexpected_start = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "<referenceableParamGroup id='encoding'>", "<sourceFile>");
+    const unexpected_start = try support.replaced(support.DOCUMENT, "<referenceableParamGroup id='encoding'>", "<sourceFile>");
     defer std.testing.allocator.free(unexpected_start);
-    const unexpected_group = try std.mem.replaceOwned(u8, std.testing.allocator, unexpected_start, "</referenceableParamGroup>", "</sourceFile>");
+    const unexpected_group = try support.replaced(unexpected_start, "</referenceableParamGroup>", "</sourceFile>");
     defer std.testing.allocator.free(unexpected_group);
     try support.readAll(std.testing.allocator, unexpected_group, .{});
     try std.testing.expectError(error.MissingGroup, readDecoded(std.testing.allocator, unexpected_group, .{}));
@@ -2474,7 +2528,7 @@ test "[integration] - [mzML numeric attributes]: reads source text and checks nu
     var builder = mzml.Builder.init(std.testing.allocator, .{});
     defer builder.deinit();
     inline for (cases) |case| {
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "order='0'", "order='" ++ case ++ "'");
+        const source = try support.replaced(support.DOCUMENT, "order='0'", "order='" ++ case ++ "'");
         defer std.testing.allocator.free(source);
         var input = std.Io.Reader.fixed(source);
         var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
@@ -2488,12 +2542,13 @@ test "[integration] - [mzML numeric attributes]: reads source text and checks nu
         const components = "<instrumentConfiguration id='ic'><componentList count='3'>" ++
             "<source order='" ++ value ++ "'/><analyzer order='1'/><detector order='2'/>" ++
             "</componentList></instrumentConfiguration>";
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "<instrumentConfiguration id='ic'/>", components);
+        const source = try support.replaced(support.DOCUMENT, "<instrumentConfiguration id='ic'/>", components);
         defer std.testing.allocator.free(source);
         var input = std.Io.Reader.fixed(source);
         var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
         defer reader.deinit();
-        const component = (try reader.readHeader()).document.child(.instrument_configuration_list).?.children[0].child(.component_list).?.children[0];
+        const configurations = (try reader.readHeader()).document.child(.instrument_configuration_list).?;
+        const component = configurations.children[0].child(.component_list).?.children[0];
         try std.testing.expectEqualStrings(value, component.attribute("order").?);
         while (try reader.nextRecord()) |_| {}
         try support.expectNode(component, try builder.node(component));
@@ -2505,7 +2560,7 @@ test "[integration] - [mzML numeric attributes]: reads source text and checks nu
         .{ "defaultArrayLength='1'", "defaultArrayLength='2147483648'" },
         .{ "<scanWindowList count='1'>", "<scanWindowList count='2147483648'>" },
     }) |case| {
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, case[0], case[1]);
+        const source = try support.replaced(support.DOCUMENT, case[0], case[1]);
         defer std.testing.allocator.free(source);
         try support.readAll(std.testing.allocator, source, .{
             .limits = .{ .list_entries = std.math.maxInt(usize), .header_bytes = 8192, .record_bytes = 8192 },
@@ -2542,7 +2597,7 @@ test "[integration] - [mzML numeric attributes]: reads source text and checks nu
         }
         try support.expectNode(node, try builder.node(node));
     }
-    const bad_length = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "arrayLength='1'", "arrayLength='bad'");
+    const bad_length = try support.replaced(support.DOCUMENT, "arrayLength='1'", "arrayLength='bad'");
     defer std.testing.allocator.free(bad_length);
     var input = std.Io.Reader.fixed(bad_length);
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
@@ -2623,7 +2678,7 @@ test "[failure] - [mzML reader]: rejects a byte above seven bits or a UTF-8 mark
         .{ "\xef\xbb\xbf" ++ declaration ++ support.DOCUMENT, "value=''", "value=''" },
     };
     inline for (cases) |case| {
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], case[1], case[2]);
+        const source = try support.replaced(case[0], case[1], case[2]);
         defer std.testing.allocator.free(source);
         try std.testing.expectError(error.InvalidEncoding, support.readAll(std.testing.allocator, source, .{}));
     }
@@ -2662,7 +2717,6 @@ test "[integration] - [mzML reader]: retains hierarchy parameters and decodes gr
         .transformed = &transformed,
     });
     try std.testing.expectEqual(@as(f64, 1), values[0]);
-    // The buffer is the caller's: short is OutputTooSmall, long decodes into its start.
     try std.testing.expectError(error.OutputTooSmall, mzml.model.decodeArray(
         f64,
         &values,
@@ -2672,7 +2726,11 @@ test "[integration] - [mzML reader]: retains hierarchy parameters and decodes gr
         .{ .wire = &wire_buffer, .transformed = &transformed },
     ));
     var longer: [3]f64 = undefined;
-    try std.testing.expectEqualSlices(f64, &.{1}, try mzml.model.decodeArray(f64, &longer, spectrum.binaryArrays()[0], 1, header.groups, .{ .wire = &wire_buffer, .transformed = &transformed }));
+    const decoded = try mzml.model.decodeArray(f64, &longer, spectrum.binaryArrays()[0], 1, header.groups, .{
+        .wire = &wire_buffer,
+        .transformed = &transformed,
+    });
+    try std.testing.expectEqualSlices(f64, &.{1}, decoded);
     var typed_arrays = spectrum.arrays(header.groups);
     const typed_array = (try typed_arrays.next()).?;
     try std.testing.expectEqual(spectrum.binaryArrays()[0], typed_array.node);
@@ -2730,7 +2788,14 @@ test "[integration] - [mzML reader]: preserves complete metadata across fragment
     const prefixed = support.HEADER ++ "<spectrumList xmlns:p='http://psi.hupo.org/ms/mzml' count='1' defaultDataProcessingRef='dp'>" ++
         "<p:spectrum xmlns:q='http://www.w3.org/2001/XMLSchema-instance' q:schemaLocation='unchanged' id='scan=1' index='0' defaultArrayLength='0'>" ++
         "<p:userParam name='note' value='e&#x301;&#x9;&amp;'/></p:spectrum></spectrumList></run></mzML>";
-    const sources = [_][]const u8{ support.DOCUMENT, support.EXTENSIONS, prefixed, @embedFile("data/scientific_metadata.mzML"), @embedFile("data/writer_indexed.mzML"), @embedFile("empty_run") };
+    const sources = [_][]const u8{
+        support.DOCUMENT,
+        support.EXTENSIONS,
+        prefixed,
+        @embedFile("data/scientific_metadata.mzML"),
+        @embedFile("data/writer_indexed.mzML"),
+        @embedFile("empty_run"),
+    };
     for (sources) |source| {
         for (std.enums.values(mzml.StreamReader.Payload)) |payload| try expectFragmentedRead(source, payload);
     }
@@ -2756,11 +2821,11 @@ test "[integration] - [mzML reader]: rejects unreadable metadata without decodin
         .{ "index='0'", "index='0' index='1'", error.InvalidXml },
     };
     inline for (retained) |case| {
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, case[0], case[1]);
+        const source = try support.replaced(support.DOCUMENT, case[0], case[1]);
         defer std.testing.allocator.free(source);
         try std.testing.expectError(case[2], support.readAll(std.testing.allocator, source, .{}));
     }
-    const invalid_payload = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "<binary>AAAA", "<binary>!AAA");
+    const invalid_payload = try support.replaced(support.DOCUMENT, "<binary>AAAA", "<binary>!AAA");
     defer std.testing.allocator.free(invalid_payload);
     var invalid_input = std.Io.Reader.fixed(invalid_payload);
     var invalid = try mzml.StreamReader.init(std.testing.allocator, &invalid_input, .{});
@@ -2768,7 +2833,10 @@ test "[integration] - [mzML reader]: rejects unreadable metadata without decodin
     const record = (try invalid.nextRecord()).?;
     var values: [1]f64 = undefined;
     var wire_buffer: [32]u8 = undefined;
-    try std.testing.expectError(error.InvalidCharacter, mzml.model.decodeArray(f64, &values, record.binaryArrays()[0], record.default_array_length, (try invalid.readHeader()).groups, .{ .wire = &wire_buffer, .transformed = &.{} }));
+    const groups = (try invalid.readHeader()).groups;
+    const scratch: mzml.arrays.Scratch = .{ .wire = &wire_buffer, .transformed = &.{} };
+    const decoded = mzml.model.decodeArray(f64, &values, record.binaryArrays()[0], record.default_array_length, groups, scratch);
+    try std.testing.expectError(error.InvalidCharacter, decoded);
 }
 
 test "[failure] - [mzML reader]: rejects unsafe XML, wrong namespaces, and malformed structure" {
@@ -2802,7 +2870,7 @@ test "[edge] - [mzML reader]: skips payload storage without dropping array descr
 }
 
 test "[integration] - [mzML array selection]: preserves metadata and selected values across fragmented encodings" {
-    const document = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "arrayLength='1'><referenceableParamGroupRef ref='encoding'/>", "arrayLength='1'><referenceableParamGroupRef ref='encoding'/><cvParam cvRef='MS' accession='X:unknown-role' name='future array' value='other'/>");
+    const document = try support.replaced(support.DOCUMENT, "arrayLength='1'><referenceableParamGroupRef ref='encoding'/>", "arrayLength='1'><referenceableParamGroupRef ref='encoding'/><cvParam cvRef='MS' accession='X:unknown-role' name='future array' value='other'/>");
     defer std.testing.allocator.free(document);
     const utf16 = try std.testing.allocator.alloc(u8, document.len * 2 + 2);
     defer std.testing.allocator.free(utf16);
@@ -2832,7 +2900,7 @@ test "[integration] - [mzML array selection]: preserves metadata and selected va
                 defer output.deinit();
                 while (if (numeric) try reader.nextDecodedRecord(&output) else try reader.nextRecord()) |record| {
                     const expected = (try reference.nextRecord()).?;
-                    try expectSelectedNode(expected.node, record.node);
+                    try support.expectDecodedNode(expected.node, record.node, .selected);
                     var selected_count: usize = 0;
                     for (record.binaryArrays(), 0..) |array, position| {
                         const keep = switch (mode) {
@@ -2880,7 +2948,7 @@ test "[failure] - [mzML array selection]: preserves skipped XML errors and diagn
         .{ "</binary>", "</broken>", error.InvalidXml },
     };
     inline for (cases) |case| {
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, case[0], case[1]);
+        const source = try support.replaced(support.DOCUMENT, case[0], case[1]);
         defer std.testing.allocator.free(source);
         var expected: ?mzml.Diagnostic = null;
         for (0..3) |mode| {
@@ -2903,7 +2971,7 @@ test "[failure] - [mzML array selection]: preserves skipped XML errors and diagn
 }
 
 test "[edge] - [mzML array selection]: keeps deferred errors and ignores selectors when all text is skipped" {
-    const repeated = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "<referenceableParamGroupRef ref='encoding'/>", "<referenceableParamGroupRef ref='encoding'/><cvParam cvRef='MS' accession='MS:1000514' name='m/z array'/>");
+    const repeated = try support.replaced(support.DOCUMENT, "<referenceableParamGroupRef ref='encoding'/>", "<referenceableParamGroupRef ref='encoding'/><cvParam cvRef='MS' accession='MS:1000514' name='m/z array'/>");
     defer std.testing.allocator.free(repeated);
     var input = std.Io.Reader.fixed(repeated);
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{ .array_selector = .{ .select = selectSecond } });
@@ -2914,12 +2982,12 @@ test "[edge] - [mzML array selection]: keeps deferred errors and ignores selecto
     while (try reader.nextRecord()) |_| {}
 
     inline for (.{ "missing", "encoding" }) |group| {
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "<referenceableParamGroupRef ref='encoding'/>", "<referenceableParamGroupRef ref='" ++ group ++ "'/><cvParam cvRef='MS' accession='X:future-codec' name='future codec'/>");
+        const source = try support.replaced(support.DOCUMENT, "<referenceableParamGroupRef ref='encoding'/>", "<referenceableParamGroupRef ref='" ++ group ++ "'/><cvParam cvRef='MS' accession='X:future-codec' name='future codec'/>");
         defer std.testing.allocator.free(source);
         try support.readAll(std.testing.allocator, source, .{ .array_selector = .{ .select = selectSecond } });
     }
     inline for (.{ "MS:1000523", "MS:1000576" }) |accession| {
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, accession, "X:future-encoding");
+        const source = try support.replaced(support.DOCUMENT, accession, "X:future-encoding");
         defer std.testing.allocator.free(source);
         try support.readAll(std.testing.allocator, source, .{ .array_selector = .{ .select = selectSecond } });
     }
@@ -2978,7 +3046,6 @@ test "[failure] - [mzML array selection]: releases allocations and bounds skippe
 
 test "[failure] - [mzML reader]: releases partial allocations and enforces retention limits" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, support.readAll, .{ support.DOCUMENT, mzml.StreamReader.Options{} });
-    // The fixture's binary texts are 12 bytes each.
     try std.testing.expectError(error.LimitExceeded, support.readAll(std.testing.allocator, support.DOCUMENT, .{
         .limits = .{ .binary_text_bytes = 11 },
     }));
@@ -2989,8 +3056,6 @@ test "[failure] - [mzML reader]: releases partial allocations and enforces reten
     }));
 }
 
-// One spectrum whose only array is `binary` as uncompressed 64-bit floats, with `attribute`
-// written into the binaryDataArray start tag.
 fn arrayTextDocument(allocator: std.mem.Allocator, binary: []const u8, attribute: []const u8, length: usize) ![]u8 {
     return std.fmt.allocPrint(allocator, support.HEADER ++
         "<spectrumList count='1' defaultDataProcessingRef='dp'><spectrum id='x' index='0' defaultArrayLength='{d}'>" ++
@@ -3002,7 +3067,6 @@ fn arrayTextDocument(allocator: std.mem.Allocator, binary: []const u8, attribute
 
 const TextPath = enum { retain, skip, decode };
 
-// The first record's verdict, and a hash of the retained text or decoded values.
 const TextOutcome = struct {
     err: ?anyerror = null,
     limit: ?mzml.Diagnostic.Limit = null,
@@ -3010,8 +3074,6 @@ const TextOutcome = struct {
     hash: u64 = 0,
 };
 
-// Reads the first record through a reader buffer of `buffer_len` bytes, or the whole source in
-// one buffer when null.
 fn readArrayText(source: []const u8, buffer_len: ?usize, path: TextPath, limits: mzml.StreamReader.Limits) !TextOutcome {
     const storage = try std.testing.allocator.alloc(u8, buffer_len orelse 1);
     defer std.testing.allocator.free(storage);
@@ -3045,7 +3107,6 @@ fn readArrayTextFrom(input: *std.Io.Reader, path: TextPath, limits: mzml.StreamR
     } };
 }
 
-// 70,016 Base64 characters of zeros: one full 64 KiB chunk, then a chunk of 4,480.
 const TEXT_LENGTH = 70_016;
 const TEXT_VALUES = TEXT_LENGTH / 4 * 3 / 8;
 const TEXT_BUFFERS = [_]?usize{ null, 1024, 4096, 64 * 1024 };
@@ -3054,7 +3115,6 @@ test "[failure] - [mzML reader]: refuses an array past binary_text_bytes with th
     const text = try std.testing.allocator.alloc(u8, TEXT_LENGTH);
     defer std.testing.allocator.free(text);
     @memset(text, 'A');
-    // Inside the chunk that crosses the limit, so the limit is found before the character.
     text[66_000] = '!';
     const source = try arrayTextDocument(std.testing.allocator, text, "", TEXT_VALUES);
     defer std.testing.allocator.free(source);
@@ -3085,8 +3145,6 @@ test "[edge] - [mzML reader]: accepts text of exactly binary_text_bytes and refu
 }
 
 test "[property] - [mzML reader]: reports the same needed for a skipped text run at every reader buffer size" {
-    // Logical chunks end at an entity, a comment, a CDATA section, and the chunk size, with
-    // line ends and tabs between; the invalid variant ends with a bracket pair before '>'.
     var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer text.deinit();
     try text.writer.splatByteAll('A', 40_000);
@@ -3106,14 +3164,11 @@ test "[property] - [mzML reader]: reports the same needed for a skipped text run
         for (limits) |limit| {
             const expected = try readArrayText(source, null, .skip, .{ .binary_text_bytes = limit });
             if (expected.limit != null) refused += 1;
-            // Tiny buffers are covered by the short text below, split at every offset.
             for ([_]usize{ 1000, 4096, 65_536, 70_001 }) |buffer_len|
                 try std.testing.expectEqualDeep(expected, try readArrayText(source, buffer_len, .skip, .{ .binary_text_bytes = limit }));
         }
         try std.testing.expect(refused >= 6);
     }
-    // A short text read in two parts split at every offset, against every limit, so each kind
-    // of chunk end falls where the buffered input ends.
     const short = "AAAA&#65;AAAA<!--c-->AAAA\r\nAA<![CDATA[AA]]>AAAA\tA";
     const source = try arrayTextDocument(std.testing.allocator, short, "", 0);
     defer std.testing.allocator.free(source);
@@ -3152,10 +3207,8 @@ test "[edge] - [mzML reader]: gives the same values and errors for encodedLength
     for (declarations, 0..) |declaration, d| {
         const source = try arrayTextDocument(std.testing.allocator, text, declaration, TEXT_VALUES);
         defer std.testing.allocator.free(source);
-        // Buffer splits are the other tests' subject; one whole read and one split read suffice here.
         for (cases, 0..) |limits, c| for (std.enums.values(TextPath), 0..) |path, p| for ([_]?usize{ null, 1024 }) |buffer_len| {
             const outcome = try readArrayText(source, buffer_len, path, limits);
-            // The record_bytes count includes the attribute itself, so it compares per declaration.
             if (buffer_len == null and (d == 0 or limits.record_bytes != default_limits.record_bytes)) expected[c][p] = outcome;
             try std.testing.expectEqualDeep(expected[c][p], outcome);
         };
@@ -3175,14 +3228,11 @@ test "[edge] - [mzML reader]: reserves no more than 2 MiB or the record's room f
             peaks[d][r] = tracker.peak;
         }
     }
-    // The record arena sizes a new chunk at half again the request, plus its bookkeeping.
     try std.testing.expect(peaks[1][0] <= peaks[0][0] + 2 * 1024 * 1024 * 3 / 2 + 4096);
     try std.testing.expect(peaks[1][1] <= peaks[0][1] + 64 * 1024 * 3 / 2 + 4096);
 }
 
 test "[edge] - [mzML reader]: arrays that declare more text than they hold reserve no more than the record's room in all" {
-    // Forty arrays each declaring 2 MiB of text and holding twelve characters: each would reserve
-    // 2 MiB if the reservations left unused were not counted against the record's room.
     var arrays: std.ArrayList(u8) = .empty;
     defer arrays.deinit(std.testing.allocator);
     for (0..40) |_| try arrays.appendSlice(std.testing.allocator, "<binaryDataArray encodedLength='2097152'>" ++
@@ -3194,17 +3244,13 @@ test "[edge] - [mzML reader]: arrays that declare more text than they hold reser
     defer std.testing.allocator.free(source);
     const record_bytes = 4 * 1024 * 1024;
     var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
-    // The verdict counts stored bytes, so the record still reads.
     try support.readAll(tracker.allocator(), source, .{ .limits = .{ .record_bytes = record_bytes } });
-    // Reservations stay within the record's room; the arena's chunks, each half again the larger
-    // of the previous chunk and the request, hold at most about twice that, plus the reader's own
-    // state. Without the count the forty reservations take 80 MiB.
     try std.testing.expect(tracker.peak <= record_bytes * 2 + 1024 * 1024);
 }
 
 test "[integration] - [mzML reader]: keeps declared and observed counts separate" {
     for ([_][]const u8{ "count='0'", "count='2'" }, [_]usize{ 0, 2 }) |replacement, declared| {
-        const document = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "count='1'", replacement);
+        const document = try support.replaced(support.DOCUMENT, "count='1'", replacement);
         defer std.testing.allocator.free(document);
         var input = std.Io.Reader.fixed(document);
         var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
@@ -3254,7 +3300,8 @@ test "[integration] - [mzML reader]: reads indexed trailers only when requested"
                 }
                 try std.testing.expectEqual(@as(usize, 2), count);
                 try std.testing.expectEqual(@as(usize, 0), output.len());
-                try std.testing.expectEqual(@as(u64, if (encoding != null) document.len * 2 + 2 else document.len), header.document.end_offset);
+                const end: u64 = if (encoding != null) document.len * 2 + 2 else document.len;
+                try std.testing.expectEqual(end, header.document.end_offset);
                 try std.testing.expectEqual(null, reader.indexTrailer());
                 try std.testing.expectEqual(null, reader.diagnostic());
                 try std.testing.expectEqual(null, try reader.nextRecord());
@@ -3468,7 +3515,6 @@ fn expectStreamedMatchesWhole(
     }
 }
 
-// Text fragments of random sizes, as the reader hands them over.
 const Fragments = struct {
     rest: []const u8,
     source: std.Random,
@@ -3495,7 +3541,6 @@ test "[property] - [mzML decoded arrays]: streamed decoding matches whole-payloa
     defer encoder.deinit();
     var decoded = mzml.DecodedArrays.init(allocator, .{});
     defer decoded.deinit();
-    // 20,000 values compress past the 64 KiB window, so zlib arrays take both routes.
     const values = try allocator.alloc(f64, 20_000);
     defer allocator.free(values);
     var current: f64 = 100;
@@ -3521,8 +3566,6 @@ test "[property] - [mzML decoded arrays]: streamed decoding matches whole-payloa
                 const damaged = try allocator.dupe(u8, wire);
                 defer allocator.free(damaged);
                 for (0..16) |variant| {
-                    // Variants 1-5 flip a payload byte, 6-8 cut the payload, 9-11 misstate the
-                    // length, 12-13 put an invalid character in the text, 14-15 cut the text.
                     @memcpy(damaged, wire);
                     var payload: []const u8 = damaged;
                     if (variant >= 1 and variant <= 5 and damaged.len != 0) {
@@ -3583,7 +3626,6 @@ test "[failure] - [mzML array selection]: callbacks cannot reenter the reader or
                 self.refuse(index.atDecoded(std.testing.allocator, .spectrum, 1, self.output));
             }
             self.refuse(self.output.decodeArray(view.node, 1, view.groups));
-            // A reset during the read does nothing; the read's arrays stay intact.
             self.output.reset();
             return .retain;
         }
@@ -3593,7 +3635,11 @@ test "[failure] - [mzML array selection]: callbacks cannot reenter the reader or
 
     var state: Reentry = .{ .output = &output };
     var input = std.Io.Reader.fixed(support.DOCUMENT);
-    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{ .array_selector = .{ .user_data = &state, .select = Reentry.select } });
+    var reader = try mzml.StreamReader.init(
+        std.testing.allocator,
+        &input,
+        .{ .array_selector = .{ .user_data = &state, .select = Reentry.select } },
+    );
     defer reader.deinit();
     state.reader = &reader;
     _ = (try reader.nextDecodedRecord(&output)).?;
@@ -3618,31 +3664,21 @@ test "[failure] - [mzML array selection]: callbacks cannot reenter the reader or
 }
 
 test "[failure] - [mzML reader]: an input reader cannot reenter the reader it feeds" {
-    const Reentrant = struct {
-        interface: std.Io.Reader,
-        rest: []const u8,
-        target: ?*mzml.StreamReader = null,
-        refused: usize = 0,
+    const Hook = struct {
+        target: *mzml.StreamReader,
+        calls: support.Refusals = .{},
 
-        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
-            const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
-            if (self.target) |target| {
-                if (target.nextRecord()) |_| {} else |err| {
-                    if (err == error.InvalidState) self.refused += 1;
-                }
-            }
-            if (self.rest.len == 0) return error.EndOfStream;
-            const length = limit.minInt(@min(self.rest.len, 7));
-            try w.writeAll(self.rest[0..length]);
-            self.rest = self.rest[length..];
-            return length;
+        fn call(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls.tally(self.target.nextRecord());
         }
     };
     var buffer: [64]u8 = undefined;
-    var input: Reentrant = .{ .interface = .{ .vtable = &.{ .stream = Reentrant.stream }, .buffer = &buffer, .seek = 0, .end = 0 }, .rest = support.DOCUMENT };
+    var input: support.CallingReader = .init(&buffer, support.DOCUMENT, Hook.call);
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input.interface, .{});
     defer reader.deinit();
-    input.target = &reader;
+    var hook: Hook = .{ .target = &reader };
+    input.context = &hook;
     var expected_input = std.Io.Reader.fixed(support.DOCUMENT);
     var expected = try mzml.StreamReader.init(std.testing.allocator, &expected_input, .{});
     defer expected.deinit();
@@ -3650,7 +3686,7 @@ test "[failure] - [mzML reader]: an input reader cannot reenter the reader it fe
     _ = try expected.readHeader();
     while (try expected.nextRecord()) |record| try support.expectNode(record.node, (try reader.nextRecord()).?.node);
     try std.testing.expectEqual(null, try reader.nextRecord());
-    try std.testing.expect(input.refused != 0);
+    try hook.calls.expectAll();
 }
 
 test "[failure] - [mzML decoded arrays]: refuses text that lies in the owner's own storage" {
@@ -3658,16 +3694,22 @@ test "[failure] - [mzML decoded arrays]: refuses text that lies in the owner's o
     const plain = mzml.cv.Entry{ .cv = .{ .accession = .{ .raw = "MS:1000576" }, .name = "no compression" } };
     var output = mzml.DecodedArrays.init(std.testing.allocator, .{ .array_bytes = 64 });
     defer output.deinit();
-    // "QUFB" twice decodes to the int32 values whose bytes spell "AAAAAA" and so on.
-    const first: mzml.model.Node = .{ .kind = .binary_data_array, .params = &.{ int32, plain }, .children = &.{.{ .kind = .binary, .text = "QUFBQUFBQUE=" }} };
+    const first: mzml.model.Node = .{
+        .kind = .binary_data_array,
+        .params = &.{ int32, plain },
+        .children = &.{.{ .kind = .binary, .text = "QUFBQUFBQUE=" }},
+    };
     const values = (try output.decodeArray(first, 2, &.{})).int32;
     const text = std.mem.sliceAsBytes(values);
-    const aliased: mzml.model.Node = .{ .kind = .binary_data_array, .params = &.{ int32, plain }, .children = &.{.{ .kind = .binary, .text = text }} };
+    const aliased: mzml.model.Node = .{
+        .kind = .binary_data_array,
+        .params = &.{ int32, plain },
+        .children = &.{.{ .kind = .binary, .text = text }},
+    };
     try std.testing.expectError(error.OverlappingBuffers, output.decodeArray(aliased, 16, &.{}));
 }
 
 test "[failure] - [mzML diagnostics]: a valid zlib stream that ends short reports both sizes" {
-    // Whole-window streams and streams past the 64 KiB window take different paths.
     for ([_]usize{ 1, 10_000 }) |count| {
         const values = try std.testing.allocator.alloc(f64, count);
         defer std.testing.allocator.free(values);
@@ -3697,11 +3739,8 @@ test "[failure] - [mzML diagnostics]: a valid zlib stream that ends short report
 }
 
 test "[unit] - [mzML diagnostics]: names option, encoding, and work-cap errors for what they are" {
-    // A fixed point is the caller's option when writing and a payload header when reading.
     try std.testing.expectEqual(.invalid_options, mzml.Diagnostic.init(error.InvalidFixedPoint, .write_record, .array, .none).id);
     try std.testing.expectEqual(.array_decode_failed, mzml.Diagnostic.init(error.InvalidFixedPoint, .read_record, .array, .none).id);
-    // A type the transform cannot take is the caller's option when writing and a declaration when
-    // reading.
     try std.testing.expectEqual(.invalid_options, mzml.Diagnostic.init(error.TypeMismatch, .write_record, .array, .none).id);
     try std.testing.expectEqual(.array_declaration_error, mzml.Diagnostic.init(error.TypeMismatch, .read_record, .array, .none).id);
     for ([_]mzml.Diagnostic.Operation{ .write_record, .read_record }) |operation| {
@@ -3765,8 +3804,6 @@ test "[unit] - [mzML diagnostics]: formats limit and size details in full" {
     }
 }
 
-// Writes each record's kind, ID, and decoded values, then the failure if any, so two reads of the
-// same bytes compare exactly.
 fn summarizeDecoded(input: *std.Io.Reader, out: *std.Io.Writer) !void {
     var reader = try mzml.StreamReader.init(std.testing.allocator, input, .{});
     defer reader.deinit();
@@ -3786,7 +3823,6 @@ fn summarizeDecoded(input: *std.Io.Reader, out: *std.Io.Writer) !void {
     }
 }
 
-// Bytes fuzzed documents are drawn from: markup and Base64 most often, any byte sometimes.
 const DOCUMENT_BYTES = [_]std.testing.Smith.Weight{
     .rangeAtMost(u8, 0x00, 0xff, 1), .rangeAtMost(u8, 'a', 'z', 4), .rangeAtMost(u8, 'A', 'Z', 2),
     .rangeAtMost(u8, '0', '9', 3),   .value(u8, '<', 6),            .value(u8, '>', 6),
@@ -3824,14 +3860,12 @@ test "[fuzz] - [mzML reader]: any bytes decode to the same records and failure a
     try support.fuzzSeeded({}, readingAtAnySplit, &READING_CORPUS, 300);
 }
 
-// Bytes fuzzed array text is drawn from: the Base64 alphabet most often, any byte sometimes.
 const BASE64_BYTES = [_]std.testing.Smith.Weight{
     .rangeAtMost(u8, 0x00, 0xff, 1), .rangeAtMost(u8, 'A', 'Z', 8), .rangeAtMost(u8, 'a', 'z', 8),
     .rangeAtMost(u8, '0', '9', 4),   .value(u8, '+', 2),            .value(u8, '/', 2),
     .value(u8, '=', 3),              .value(u8, ' ', 1),            .value(u8, '\n', 1),
 };
 
-// Writes the decoded values or the failure.
 fn decodeText(encoding: mzml.model.Encoding, length: usize, runs: []const []const u8, out: *std.Io.Writer) !void {
     var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
     defer output.deinit();
@@ -3867,7 +3901,6 @@ fn arrayTextInAnyRuns(_: void, draws: support.Draws) !void {
     var whole: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer whole.deinit();
     try decodeText(encoding, length, &.{bytes}, &whole.writer);
-    // The same text cut into runs at chosen places.
     var runs: [16][]const u8 = undefined;
     var count: usize = 0;
     var rest = bytes;
@@ -3890,7 +3923,6 @@ test "[fuzz] - [mzML decoded arrays]: any array text decodes to the same values 
     try support.fuzzSeeded({}, arrayTextInAnyRuns, &ARRAY_TEXT_CORPUS, 400);
 }
 
-// A document of `count` spectra shaped like support's, each with its own ID and index.
 fn repeatedSpectra(allocator: std.mem.Allocator, count: usize) ![]u8 {
     var document: std.Io.Writer.Allocating = .init(allocator);
     errdefer document.deinit();
@@ -3901,7 +3933,6 @@ fn repeatedSpectra(allocator: std.mem.Allocator, count: usize) ![]u8 {
     return document.toOwnedSlice();
 }
 
-// Spectra shaped like support's, the first with `params` extra user parameters.
 fn spectraWithLargeFirst(allocator: std.mem.Allocator, params: usize) ![]u8 {
     var document: std.Io.Writer.Allocating = .init(allocator);
     errdefer document.deinit();
@@ -3916,7 +3947,6 @@ fn spectraWithLargeFirst(allocator: std.mem.Allocator, params: usize) ![]u8 {
     return document.toOwnedSlice();
 }
 
-// The bytes the reader still holds after its last record.
 fn heldAfterRecords(source: []const u8) !usize {
     var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
     var input = std.Io.Reader.fixed(source);
@@ -3934,8 +3964,6 @@ test "[regression] - [mzML reader]: returns to the small footprint after one lar
     const large = try spectraWithLargeFirst(std.testing.allocator, 90_000);
     defer std.testing.allocator.free(large);
     const baseline = try heldAfterRecords(small);
-    // The record arena keeps at most 1 MiB, and scratch lists above 1 MiB are freed; the
-    // large record alone needs several MiB.
     try std.testing.expect(try heldAfterRecords(large) <= baseline + 1024 * 1024 + 64 * 1024);
 }
 
@@ -3959,13 +3987,10 @@ test "[property] - [mzML reader]: holds no more memory for ten times the records
         try std.testing.expectEqual(@as(usize, 0), tracker.held);
         peak.* = tracker.peak;
     }
-    // Longer IDs may round one buffer up; nothing grows with the record count.
     try std.testing.expect(peaks[1] <= peaks[0] + 256);
 }
 
 test "[failure] - [mzML arrays]: refuses to decode an array whose values are in another file" {
-    // An imzML document: the array's values are at an offset of a binary file, the mzML lengths
-    // say zero, and the binary element is empty.
     const source = support.HEADER ++ "<spectrumList count='1' defaultDataProcessingRef='dp'>" ++
         "<spectrum id='s' index='0' defaultArrayLength='0'><binaryDataArrayList count='1'>" ++
         "<binaryDataArray encodedLength='0'><referenceableParamGroupRef ref='encoding'/>" ++
@@ -3974,7 +3999,6 @@ test "[failure] - [mzML arrays]: refuses to decode an array whose values are in 
         "<binary/></binaryDataArray></binaryDataArrayList></spectrum></spectrumList></run></mzML>";
     const offset: mzml.cv.Accession = .{ .raw = "IMS:1000102" };
 
-    // Reading without decoding keeps the document as it is.
     var input = std.Io.Reader.fixed(source);
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
     defer reader.deinit();
@@ -3983,14 +4007,15 @@ test "[failure] - [mzML arrays]: refuses to decode an array whose values are in 
     const array = record.binaryArrays()[0];
     try std.testing.expectEqualStrings("16", (try array.parameter(header.groups, offset)).?.value.?);
 
-    // Every way to the values says the document does not hold them.
     try std.testing.expectError(error.UnsupportedEncoding, mzml.model.arrayEncoding(array, header.groups));
     var arrays = record.arrays(header.groups);
     try std.testing.expectError(error.UnsupportedEncoding, arrays.next());
     var buffer: [4]f64 = undefined;
     var wire: [1]u8 = undefined;
     var transformed: [1]u8 = undefined;
-    try std.testing.expectError(error.UnsupportedEncoding, mzml.model.decodeArray(f64, &buffer, array, record.default_array_length, header.groups, .{ .wire = &wire, .transformed = &transformed }));
+    const scratch: mzml.arrays.Scratch = .{ .wire = &wire, .transformed = &transformed };
+    const decoded = mzml.model.decodeArray(f64, &buffer, array, record.default_array_length, header.groups, scratch);
+    try std.testing.expectError(error.UnsupportedEncoding, decoded);
     var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
     defer output.deinit();
     try std.testing.expectError(error.UnsupportedEncoding, output.decodeRecord(record, header.groups));
@@ -4006,14 +4031,16 @@ test "[failure] - [mzML arrays]: refuses to decode an array whose values are in 
     try std.testing.expectEqual(.array, report.stage);
     try std.testing.expectEqual(@as(usize, 0), report.array_position.?);
 
-    // An array the selector skips is never classified, so the record still reads.
     var skipping_input = std.Io.Reader.fixed(source);
-    var skipping_reader = try mzml.StreamReader.init(std.testing.allocator, &skipping_input, .{ .array_selector = .{ .select = selectSecond } });
+    var skipping_reader = try mzml.StreamReader.init(
+        std.testing.allocator,
+        &skipping_input,
+        .{ .array_selector = .{ .select = selectSecond } },
+    );
     defer skipping_reader.deinit();
     try std.testing.expect(try skipping_reader.nextDecodedRecord(&output) != null);
     try std.testing.expectEqual(@as(usize, 0), output.len());
 
-    // Re-encoding values under such an array's metadata would keep the offset beside Base64 text.
     var builder = mzml.Builder.init(std.testing.allocator, .{});
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
@@ -4026,24 +4053,21 @@ test "[failure] - [mzML arrays]: refuses to decode an array whose values are in 
     var kept = (try index.at(std.testing.allocator, .spectrum, 0)).?;
     defer kept.deinit();
 
-    // The term counts wherever it sits: through a group, and after the type and compression.
     const groups = [_]mzml.cv.Group{.{ .id = "placed", .entries = &.{.{ .cv = .{ .accession = offset, .value = "16" } }} }};
     try std.testing.expectError(error.UnsupportedEncoding, mzml.model.arrayEncoding(.{ .kind = .binary_data_array, .params = &.{
         .{ .cv = .{ .accession = .{ .raw = "MS:1000523" } } },
         .{ .cv = .{ .accession = .{ .raw = "MS:1000576" } } },
         .{ .group_ref = .{ .ref = "placed" } },
     } }, &groups));
-    // Another imaging term alone changes nothing: only an offset moves the values.
-    try std.testing.expectEqual(mzml.model.Encoding{ .primitive = .float64, .pipeline = .none }, try mzml.model.arrayEncoding(.{ .kind = .binary_data_array, .params = &.{
+    const plain = try mzml.model.arrayEncoding(.{ .kind = .binary_data_array, .params = &.{
         .{ .cv = .{ .accession = .{ .raw = "MS:1000523" } } },
         .{ .cv = .{ .accession = .{ .raw = "MS:1000576" } } },
         .{ .cv = .{ .accession = .{ .raw = "IMS:1000101" }, .value = "true" } },
-    } }, &.{}));
+    } }, &.{});
+    try std.testing.expectEqual(mzml.model.Encoding{ .primitive = .float64, .pipeline = .none }, plain);
 }
 
 test "[regression] - [mzML decoded arrays]: gives an array its role from parameters after the binary element too" {
-    // The schema puts an array's parameters before its binary element; a file that puts the
-    // array type after it is read the same by every route.
     const source = support.HEADER ++ "<spectrumList count='1'><spectrum id='s' index='0' defaultArrayLength='1'>" ++
         "<binaryDataArrayList>" ++
         "<binaryDataArray><referenceableParamGroupRef ref='encoding'/><binary>AAAAAAAA8D8=</binary>" ++

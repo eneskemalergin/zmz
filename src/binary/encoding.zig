@@ -1,8 +1,10 @@
-//! Maps established mzML encoding declarations to binary pipelines and back.
+//! Maps the accessions that declare an array's type and compression to a `Primitive` and a
+//! `Pipeline`, and back. A pipeline's name lists its steps in the order of encoding, before Base64.
 //!
-//! `model` re-exports the caller-facing types. `classify`, `Terms`, and the accession lookups are
-//! internal: the model, the readers, and the builder classify and write array declarations with
-//! them.
+//! `model` re-exports what callers use. `classify`, `Terms`, and the accession lookups are
+//! internal: the model, the readers, and the builder sort array declarations with them. A missing
+//! term is an error, repeated terms must agree, and an array whose values lie in another file is
+//! `UnsupportedEncoding`.
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
@@ -41,7 +43,6 @@ pub const Primitive = enum {
     }
 };
 
-/// Names follow encoding order before Base64.
 pub const Pipeline = enum {
     none,
     zlib,
@@ -52,14 +53,11 @@ pub const Pipeline = enum {
     pic_zlib,
     slof_zlib,
     zstd,
-    /// The bytes of the declared primitive in planes, byte 0 of every value first (little
-    /// endian), then Zstandard.
     shuffle_zstd,
     linear_zstd,
     pic_zstd,
     slof_zstd,
 
-    /// The Numpress step, applied before optional zlib or Zstandard.
     pub fn transform(self: Pipeline) ?numpress.Transform {
         return switch (self) {
             .none, .zlib, .zstd, .shuffle_zstd => null,
@@ -77,7 +75,6 @@ pub const Pipeline = enum {
         return self.compression() == .zstd;
     }
 
-    /// The general-purpose compression applied last, before Base64.
     pub fn compression(self: Pipeline) enum { none, zlib, zstd } {
         return switch (self) {
             .none, .linear, .pic, .slof => .none,
@@ -95,30 +92,22 @@ pub const Pipeline = enum {
     }
 };
 
-/// A recognized established encoding. Unknown metadata remains in the source node.
 pub const Encoding = struct {
     primitive: Primitive,
     pipeline: Pipeline,
 
-    /// The primitive of decoded values: f64 for Numpress, the declared primitive otherwise.
     pub fn decodedPrimitive(self: Encoding) Primitive {
         return if (self.pipeline.isNumpress()) .float64 else self.primitive;
     }
 
-    /// The pipeline to decode a payload with. Some producers omit the compressed stream of an
-    /// empty array, so an empty zlib or Zstandard array without Base64 characters decodes
-    /// uncompressed.
     pub fn payloadPipeline(self: Encoding, value_count: usize, empty_text: bool) Pipeline {
         const omitted = self.pipeline == .zlib or self.pipeline == .zstd or self.pipeline == .shuffle_zstd;
         return if (value_count == 0 and omitted and empty_text) .none else self.pipeline;
     }
 };
 
-/// The imzML term that puts an array's values at an offset of a second, binary file. An array
-/// that carries it keeps no values in the document, so no encoding can decode it from there.
 pub const EXTERNAL_OFFSET = "IMS:1000102";
 
-/// Failures when selecting an encoding, distinct from malformed payload bytes.
 pub const Error = cv.ExpansionError || error{
     MissingPrimitive,
     MissingCompression,
@@ -127,24 +116,20 @@ pub const Error = cv.ExpansionError || error{
     UnsupportedEncoding,
 };
 
-/// What one CV accession declares about an array's encoding. An unsupported term says which
-/// declaration it is: a binary data type or a compression.
 pub const EncodingTerm = union(enum) {
     primitive: Primitive,
     compression: Pipeline,
     unsupported: enum { primitive, compression },
 };
 
-// The terms classified so far, for a parameter list read in runs: add classifies one more run
-// and returns what classify returns for every run added, without revisiting the others.
 pub const Terms = struct {
     primitive: ?Primitive = null,
     pipeline: ?Pipeline = null,
 
     pub fn add(self: *Terms, params: []const cv.Entry, groups: []const cv.Group) Error!Encoding {
         var iterator: cv.EffectiveIterator = .{ .entries = params, .groups = groups };
-        while (try iterator.next()) |entry| {
-            if (entry != .cv) continue;
+        while (try cv.nextEntry(&iterator)) |entry| {
+            if (entry.* != .cv) continue;
             const accession = entry.cv.accession orelse continue;
             switch (encodingTerm(accession.raw) orelse {
                 if (std.mem.eql(u8, accession.raw, EXTERNAL_OFFSET)) return error.UnsupportedEncoding;
@@ -178,9 +163,11 @@ pub fn primitiveTerm(primitive: Primitive) Term {
 }
 
 pub fn primitiveFromAccession(accession: []const u8) ?Primitive {
-    inline for (std.meta.tags(Primitive)) |primitive| {
-        if (std.mem.eql(u8, accession, primitiveTerm(primitive).accession)) return primitive;
-    }
+    return primitiveOf(cv.termNumber("MS", accession) orelse return null);
+}
+
+inline fn primitiveOf(number: u32) ?Primitive {
+    inline for (comptime std.enums.values(Primitive), PRIMITIVE_NUMBERS) |primitive, known| if (number == known) return primitive;
     return null;
 }
 
@@ -203,33 +190,35 @@ pub fn codecTerm(pipeline: Pipeline) Term {
 }
 
 pub fn codecFromAccession(accession: []const u8) ?Pipeline {
-    inline for (std.meta.tags(Pipeline)) |pipeline| {
-        if (std.mem.eql(u8, accession, codecTerm(pipeline).accession)) return pipeline;
-    }
+    return codecOf(cv.termNumber("MS", accession) orelse return null);
+}
+
+inline fn codecOf(number: u32) ?Pipeline {
+    inline for (comptime std.enums.values(Pipeline), CODEC_NUMBERS) |pipeline, known| if (number == known) return pipeline;
     return null;
 }
 
-/// Returns the encoding meaning of one accession, or null when it says nothing about encoding.
-/// Recognized but unsupported encodings (16-bit floats, ASCII strings, dictionary-encoded zstd,
-/// truncation, coordinate grids) are `unsupported`.
-///
-/// Inline, so that classifying an array's parameters makes no call for each one, however many
-/// other callers a program has.
+const PRIMITIVE_NUMBERS = termNumbers(Primitive, primitiveTerm);
+const CODEC_NUMBERS = termNumbers(Pipeline, codecTerm);
+
+fn termNumbers(comptime T: type, comptime term: fn (T) Term) [std.enums.values(T).len]u32 {
+    @setEvalBranchQuota(10_000);
+    var numbers: [std.enums.values(T).len]u32 = undefined;
+    for (std.enums.values(T), &numbers) |value, *number| number.* = cv.termNumber("MS", term(value).accession).?;
+    return numbers;
+}
+
 pub inline fn encodingTerm(accession: []const u8) ?EncodingTerm {
-    if (primitiveFromAccession(accession)) |primitive| return .{ .primitive = primitive };
-    if (codecFromAccession(accession)) |pipeline| return .{ .compression = pipeline };
-    if (std.mem.eql(u8, accession, "MS:1000520") or std.mem.eql(u8, accession, "MS:1001479"))
-        return .{ .unsupported = .primitive };
-    inline for (.{
-        "MS:1003088", "MS:1003089", "MS:1003090", "MS:1003782", "MS:1003826",
-    }) |unsupported| {
-        if (std.mem.eql(u8, accession, unsupported)) return .{ .unsupported = .compression };
-    }
-    return null;
+    const number = cv.termNumber("MS", accession) orelse return null;
+    if (primitiveOf(number)) |primitive| return .{ .primitive = primitive };
+    if (codecOf(number)) |pipeline| return .{ .compression = pipeline };
+    return switch (number) {
+        1000520, 1001479 => .{ .unsupported = .primitive },
+        1003088, 1003089, 1003090, 1003782, 1003826 => .{ .unsupported = .compression },
+        else => null,
+    };
 }
 
-// A missing term is an error, repeated terms must agree, and an array whose values lie in another
-// file (`EXTERNAL_OFFSET`) is `UnsupportedEncoding`.
 pub fn classify(params: []const cv.Entry, groups: []const cv.Group) Error!Encoding {
     var terms: Terms = .{};
     return terms.add(params, groups);

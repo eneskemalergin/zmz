@@ -7,7 +7,6 @@ const base64 = mzml.base64;
 const zstd = mzml.zstd;
 const vectors = @import("zstd_vectors.zig");
 
-// Decodes Base64 text through a pipeline into a fresh array of `count` values.
 fn decodeText(comptime T: type, count: usize, text: []const u8, pipeline: arrays.Pipeline) ![]T {
     const allocator = std.testing.allocator;
     const output = try allocator.alloc(T, count);
@@ -57,12 +56,10 @@ test "[failure] - [zstd arrays]: names a bad checksum, truncation, trailing byte
     try expectDecodeError(error.TruncatedInput, vectors.F64_ZSTD_TRUNCATED, .zstd);
     try expectDecodeError(error.TrailingInput, vectors.F64_ZSTD_TRAILING, .zstd);
     try expectDecodeError(error.UnsupportedDictionary, vectors.F64_ZSTD_DICTIONARY, .zstd);
-    // One value too many or too few is the file's fault, plain or shuffled.
     for ([_]arrays.Pipeline{ .zstd, .shuffle_zstd }) |pipeline| {
         try expectDecodeError(error.DecodedSizeMismatch, vectors.F64_ZSTD_LONGER, pipeline);
         try expectDecodeError(error.DecodedSizeMismatch, vectors.F64_ZSTD_SHORTER, pipeline);
     }
-    // Base64 errors anywhere in the text come before the payload's own.
     try expectDecodeError(error.InvalidCharacter, vectors.F64_ZSTD_TRUNCATED[0..8] ++ "*" ++ vectors.F64_ZSTD_TRUNCATED[9..], .zstd);
 }
 
@@ -78,7 +75,6 @@ test "[integration] - [zstd arrays]: Numpress bytes in one zstd frame decode as 
         defer std.testing.allocator.free(compressed);
         try std.testing.expectEqualSlices(f64, plain, compressed);
     }
-    // Numpress values are close to the source values: Linear within its fixed point's step.
     const linear = try decodeText(f64, vectors.NUMPRESS_MZ.len, vectors.LINEAR_ZSTD, .linear_zstd);
     defer std.testing.allocator.free(linear);
     for (vectors.NUMPRESS_MZ, linear) |expected, actual| try std.testing.expectApproxEqAbs(expected, actual, 1e-3);
@@ -101,7 +97,6 @@ test "[property] - [zstd arrays]: the shuffle puts byte i of every value in plan
     var wire: [zstd.compressBound(4100 * 8)]u8 = undefined;
     var plain: [4100 * 8]u8 = undefined;
     inline for (.{ f32, f64, i32, i64 }) |T| {
-        // More values than the encoder's 4096-byte plane chunks, so planes cross chunks.
         var values: [4100]T = undefined;
         for (&values, 0..) |*value, i| value.* = @bitCast(@as(@Int(.unsigned, @bitSizeOf(T)), @truncate(@as(u64, i) *% 0x9e3779b97f4a7c15)));
         const frame = try arrays.encodeWire(T, &values, .{ .pipeline = .shuffle_zstd }, .{ .wire = &wire, .transformed = &.{} }, .{ .zstd = &compressor });
@@ -114,7 +109,6 @@ test "[property] - [zstd arrays]: the shuffle puts byte i of every value in plan
         }
         var back: [values.len]T = undefined;
         try arrays.decodeWire(T, &back, frame, .shuffle_zstd, &plain);
-        // Bytes, not values: the bit patterns include NaNs.
         try std.testing.expectEqualSlices(u8, bytes, std.mem.sliceAsBytes(&back));
     }
 }
@@ -188,7 +182,6 @@ test "[failure] - [zstd]: refuses aliasing, and a one-call compression that runs
     random.random().bytes(&noise);
     try std.testing.expectError(error.OutputTooSmall, compressor.compress(buffer[0..100], &noise));
     try std.testing.expectError(error.InvalidState, compressor.finish());
-    // The compressor still works afterwards.
     var output: [zstd.compressBound(noise.len)]u8 = undefined;
     var back: [noise.len]u8 = undefined;
     try std.testing.expectEqualSlices(u8, &noise, try zstd.decompress(&back, try compressor.compress(&output, &noise)));
@@ -201,13 +194,11 @@ test "[failure] - [zstd]: compressor calls out of order fail with InvalidState" 
     try std.testing.expectError(error.InvalidState, compressor.finishWriter());
     var output: [64]u8 = undefined;
     const source = try compressor.start(&output, 3);
-    // finishWriter ends a startWriter frame; this one stays open for finish.
     try std.testing.expectError(error.InvalidState, compressor.finishWriter());
     try source.writeAll("abc");
     var plain: [3]u8 = undefined;
     try std.testing.expectEqualStrings("abc", try zstd.decompress(&plain, try compressor.finish()));
     try std.testing.expectError(error.InvalidState, compressor.finish());
-    // finish returns start's output, which a startWriter frame does not have.
     var sink = std.Io.Writer.fixed(&output);
     _ = try compressor.startWriter(&sink, null);
     try std.testing.expectError(error.InvalidState, compressor.finish());

@@ -4,7 +4,6 @@ const std = @import("std");
 const cv = @import("zmz").mzml.cv;
 const support = @import("../mzml/support.zig");
 
-// A small resource with every modeled field, parsed as a newer release would be at run time.
 const GRAPH_OBO =
     \\format-version: 1.2
     \\data-version: current
@@ -80,7 +79,6 @@ test "[unit] - [CV vocabulary]: resolves exact identities, the graph, and term m
     var edges = typed.relationships();
     try std.testing.expectEqualStrings("X:6", edges.next().?.target.term.?.id());
     try std.testing.expectEqualStrings("{cardinality=\"1\"}", edges.next().?.modifiers);
-    // A parent the resource has no term for is a target, not a term.
     var dangling = resource.lookup("X:4").?.term.targets("is_a");
     try std.testing.expectEqualStrings("X:missing", dangling.next().?);
     var no_terms = resource.lookup("X:4").?.term.parents();
@@ -107,7 +105,6 @@ test "[unit] - [CV vocabulary]: resolves exact identities, the graph, and term m
     try std.testing.expectEqualStrings("X:2", replacement.next().?);
     var consider = retired.consider();
     try std.testing.expectEqualStrings("X:5", consider.next().?);
-    // A parsed resource keeps its source fields and headers; it records no release history.
     var fields = child.fields();
     try std.testing.expectEqualStrings("id", fields.next().?.tag);
     try std.testing.expectEqualStrings("remark", resource.header(3).?.tag);
@@ -115,6 +112,65 @@ test "[unit] - [CV vocabulary]: resolves exact identities, the graph, and term m
     try std.testing.expectEqual(null, child.firstRelease());
     try std.testing.expectEqual(@as(usize, 0), resource.releases().count());
     try std.testing.expectEqual(@as(?usize, null), resource.findRelease("current"));
+}
+
+test "[regression] - [CV vocabulary]: parsing frees more than the parsed vocabulary keeps" {
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const graph = try cv.Vocabulary.parseObo(counting.allocator(), GRAPH_OBO, GRAPH_IDENTITY);
+    defer graph.deinit();
+    try std.testing.expect(counting.freed_bytes > counting.allocated_bytes - counting.freed_bytes);
+}
+
+fn tableBytes(tables: anytype) usize {
+    var total: usize = 0;
+    inline for (@typeInfo(@TypeOf(tables)).@"struct".fields) |field| {
+        const value = @field(tables, field.name);
+        total += if (@typeInfo(field.type) == .pointer) std.mem.sliceAsBytes(value).len else tableBytes(value);
+    }
+    return total;
+}
+
+test "[property] - [CV vocabulary]: a parsed vocabulary is one block exactly as large as its tables" {
+    const graph = try cv.Vocabulary.parseObo(std.testing.allocator, GRAPH_OBO, GRAPH_IDENTITY);
+    defer graph.deinit();
+    const used = tableBytes(graph.core) + tableBytes(graph.parsed);
+    try std.testing.expect(graph.storage.len <= used + 3 * 64);
+    try std.testing.expect(used <= graph.storage.len + 4 * 64);
+}
+
+test "[unit] - [CV vocabulary]: a parsed vocabulary outlives the bytes it was read from" {
+    const bytes = try std.testing.allocator.dupe(u8, GRAPH_OBO);
+    const graph = cv.Vocabulary.parseObo(std.testing.allocator, bytes, GRAPH_IDENTITY);
+    std.testing.allocator.free(bytes);
+    const parsed = try graph;
+    defer parsed.deinit();
+    const term = parsed.vocabulary.lookup("X:2").?.term;
+    try std.testing.expectEqualStrings("child", term.name());
+    try std.testing.expectEqualStrings("A child term.", term.definition().?.value);
+    var fields = term.fields();
+    try std.testing.expectEqualStrings("X:2", fields.next().?.value);
+}
+
+test "[regression] - [CV vocabulary]: a relation that names a term by its alternate ID reaches the term" {
+    const header = "format-version: 1.2\ndata-version: current\n";
+    const graph = try cv.Vocabulary.parseObo(std.testing.allocator, header ++
+        "[Term]\nid: X:1\nname: child\nis_a: X:09\nrelationship: has_units X:09\n" ++
+        "[Term]\nid: X:2\nname: grandchild\nis_a: X:1\n" ++
+        "[Term]\nid: X:9\nname: parent\nalt_id: X:09\n", GRAPH_IDENTITY);
+    defer graph.deinit();
+    const resource = &graph.vocabulary;
+    try std.testing.expect(try resource.isA("X:1", "X:9"));
+    try std.testing.expect(try resource.isA("X:2", "X:9"));
+    try std.testing.expect(try resource.isA("X:2", "X:09"));
+    for ([_][]const u8{ "is_a", "has_units" }) |relation| {
+        var targets = resource.lookup("X:1").?.term.targets(relation);
+        const target = targets.nextTarget().?;
+        try std.testing.expectEqualStrings("X:9", target.id);
+        try std.testing.expectEqualStrings("parent", target.term.?.name());
+        try std.testing.expectEqual(null, targets.next());
+    }
+    try std.testing.expectError(error.Cycle, cv.Vocabulary.parseObo(std.testing.allocator, header ++
+        "[Term]\nid: X:1\nname: a\nis_a: X:02\n[Term]\nid: X:2\nname: b\nalt_id: X:02\nis_a: X:1\n", GRAPH_IDENTITY));
 }
 
 test "[failure] - [CV vocabulary]: refuses an is_a cycle and a version that differs from the expected" {
@@ -133,6 +189,9 @@ test "[failure] - [CV vocabulary]: refuses an is_a cycle and a version that diff
 
 test "[unit] - [CV vocabulary]: bundled resources carry subsets and release history" {
     const ms = &cv.Resolver.BUNDLED[0];
+    try std.testing.expect(ms.lookup("MS:1000514").?.term.inSubset("core"));
+    try std.testing.expect(ms.lookup("MS:4000001").?.term.inSubset("mzQC"));
+    try std.testing.expect(!ms.lookup("MS:4000001").?.term.inSubset("core"));
     try std.testing.expect(ms.releases().count() > 200);
     try std.testing.expectEqualStrings("3.80.0_rc1", ms.releases().get(0));
     try std.testing.expectEqualStrings(ms.identity.source_version, ms.releases().get(ms.releases().count() - 1));
@@ -140,11 +199,9 @@ test "[unit] - [CV vocabulary]: bundled resources carry subsets and release hist
     try std.testing.expectEqualStrings("4.1.204", ms.releases().get(ms.findRelease("4.1.204").?));
     try std.testing.expectEqual(@as(?usize, null), ms.findRelease("4.1"));
     try std.testing.expectEqual(@as(?usize, null), ms.findRelease("1.18.2"));
-    // Present in the first recorded release: no recorded first release.
     try std.testing.expectEqual(null, ms.lookup("MS:1000514").?.term.firstRelease());
     try std.testing.expectEqualStrings("3.84.0", ms.lookup("MS:1002631").?.term.firstRelease().?);
     try std.testing.expectEqualStrings("3.89.0", ms.lookup("MS:1002455").?.term.obsoleteSince().?);
-    // Added in 4.0.19 already obsolete: obsolete since the release that added it.
     try std.testing.expectEqualStrings("4.0.19", ms.lookup("PEFF:0000014").?.term.obsoleteSince().?);
     try std.testing.expectEqualStrings("4.0.19", ms.lookup("PEFF:0000014").?.term.firstRelease().?);
     var former = ms.lookup("MS:1000189").?.term.formerNames();
@@ -325,15 +382,20 @@ test "[failure] - [CV resolver]: reports namespace conflicts and refuses ambiguo
     try std.testing.expect(bound.term.issues.resource_mismatch);
     try std.testing.expect(bound.term.issues.namespace_mismatch);
     try std.testing.expect(bound.term.match != null);
-    resolver.bindings = &.{ resolver.bindings[0], resolver.bindings[0] };
+}
+
+test "[failure] - [CV resolver]: refuses repeated bindings and versions that contradict the record" {
+    const declarations = [_]cv.Declaration{.{ .id = "local", .full_name = "PSI-MS", .version = "4.1.248" }};
+    var resolver = cv.Resolver.init(&declarations);
+    const parameter: cv.Param = .{ .cv_ref = "local", .accession = .{ .raw = "UO:0000010" } };
+    const binding: cv.Resolver.Binding = .{ .declaration_id = "local", .resource_key = "psi-ms" };
+    resolver.bindings = &.{ binding, binding };
     try std.testing.expectError(error.InvalidBinding, resolver.resolve(parameter));
     resolver.bindings = &.{};
-    resolver.declarations = &.{.{ .id = "local", .full_name = "PSI-MS", .version = "4.1.248" }};
     try std.testing.expectEqual(.historical, (try resolver.resolve(parameter)).term.version);
     const repeated: cv.Resolver.KnownVersion = .{ .resource_key = "psi-ms", .version = "4.1.248", .relationship = .historical };
     resolver.known_versions = &.{ repeated, repeated };
     try std.testing.expectError(error.ConflictingVersion, resolver.resolve(parameter));
-    // A recorded release cannot be declared future.
     resolver.known_versions = &.{.{ .resource_key = "psi-ms", .version = "4.1.248", .relationship = .future }};
     try std.testing.expectError(error.ConflictingVersion, resolver.resolve(parameter));
 }
@@ -384,7 +446,6 @@ test "[unit] - [CV resolver]: resolves against a release parsed at run time" {
 
 test "[unit] - [CV resolver]: recognizes recorded releases, earlier spellings, and former names" {
     const declarations = [_]cv.Declaration{
-        // As converters wrote them: an older release, and SourceForge-era locations and names.
         .{ .id = "MS", .full_name = "Proteomics Standards Initiative Mass Spectrometry Ontology", .uri = "http://psidev.cvs.sourceforge.net/*checkout*/psidev/psi/psi-ms/mzML/controlledVocabulary/psi-ms.obo", .version = "4.1.204" },
         .{ .id = "UO", .full_name = "Unit Ontology", .uri = "http://obo.cvs.sourceforge.net/*checkout*/obo/obo/ontology/phenotype/unit.obo", .version = "09:04:2014" },
     };
@@ -400,10 +461,8 @@ test "[unit] - [CV resolver]: recognizes recorded releases, earlier spellings, a
     try std.testing.expect(!renamed.term.issues.unrecognized_declaration_name);
     try std.testing.expect(renamed.term.issues.stale_name);
     try std.testing.expect(renamed.term.issues.former_name);
-    // Unit Ontology files before 2023 carry no data-version: documents name them by date.
     try std.testing.expectEqual(.historical, renamed.unit.version);
     try std.testing.expect(!renamed.unit.issues.unrecognized_uri);
-    // A release before the recorded history is not guessed from its spelling.
     const older = [_]cv.Declaration{.{ .id = "MS", .full_name = "PSI-MS", .version = "2.26.0" }};
     const before_history = try cv.Resolver.init(&older).resolve(.{ .cv_ref = "MS", .accession = .{ .raw = "MS:1000189" } });
     try std.testing.expectEqual(.unrecognized_version, before_history.term.version);
@@ -416,7 +475,6 @@ test "[edge] - [CV vocabulary graph]: answers ancestry at any depth and identifi
     var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer source.deinit();
     try source.writer.writeAll("format-version: 1.2\ndata-version: current\n");
-    // A chain of 200 terms, each the child of the next, and a datatype nobody defines.
     for (0..200) |index| {
         try source.writer.print("[Term]\nid: X:{d:0>3}\nname: term\n", .{index});
         if (index < 199) try source.writer.print("is_a: X:{d:0>3}\n", .{index + 1});
@@ -434,8 +492,6 @@ test "[failure] - [CV OBO]: refuses an is_a chain whose ancestor sets grow past 
     var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer source.deinit();
     try source.writer.writeAll("format-version: 1.2\ndata-version: current\n");
-    // About 200 KB of text whose ancestor sets would hold 18 million entries: each term has every
-    // later term as an ancestor.
     for (0..6000) |index| {
         try source.writer.print("[Term]\nid: X:{d:0>4}\nname: t\n", .{index});
         if (index < 5999) try source.writer.print("is_a: X:{d:0>4}\n", .{index + 1});
@@ -452,14 +508,17 @@ test "[failure] - [CV OBO]: refuses more than 255 relation kinds, as more than 2
         if (kinds == 255) {
             const parsed = try cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY);
             parsed.deinit();
-        } else try std.testing.expectError(error.InvalidObo, cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY));
+        } else try std.testing.expectError(
+            error.InvalidObo,
+            cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY),
+        );
     }
 }
 
 test "[failure] - [CV OBO]: names each way a file is refused" {
     const header = "format-version: 1.2\ndata-version: current\n";
     const cases = .{
-        .{ header ++ "[Term]\nid: X:1\nname: a \\", error.InvalidObo }, // continued at the end
+        .{ header ++ "[Term]\nid: X:1\nname: a \\", error.InvalidObo },
         .{ header ++ "[Instance]\nid: X:1\nname: a\n", error.UnsupportedStanza },
         .{ "format-version: 2.0\ndata-version: current\n[Term]\nid: X:1\nname: a\n", error.UnsupportedOboVersion },
         .{ header, error.MissingTerms },
@@ -470,11 +529,44 @@ test "[failure] - [CV OBO]: names each way a file is refused" {
         .{ header ++ "[Term]\nid: X:1\nname:\n", error.InvalidObo },
     };
     inline for (cases) |case| try std.testing.expectError(case[1], cv.Vocabulary.parseObo(std.testing.allocator, case[0], GRAPH_IDENTITY));
-    // A file past the size limit is refused before it is read.
     const big = try std.testing.allocator.alloc(u8, 32 * 1024 * 1024 + 1);
     defer std.testing.allocator.free(big);
     @memset(big, '\n');
     try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, big, GRAPH_IDENTITY));
+}
+
+test "[failure] - [CV OBO]: refuses term IDs chosen to share hash slots" {
+    var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer source.deinit();
+    try source.writer.writeAll("format-version: 1.2\ndata-version: current\n");
+    for (support.crowdedIds()) |id| try source.writer.print("[Term]\nid: scan={d}\nname: a\n", .{id});
+    try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY));
+}
+
+test "[regression] - [CV OBO]: a comment ends with its line, whatever its last byte" {
+    const graph = try cv.Vocabulary.parseObo(std.testing.allocator, "format-version: 1.2\ndata-version: current\n" ++
+        "[Term]\nid: X:1\nname: one\nis_a: X:2 ! in C:\\\nsynonym: \"kept\" EXACT []\n" ++
+        "[Term]\nid: X:2\nname: two \\\nmore ! in C:\\\n" ++
+        "[Term]\nid: X:3\nname: three\ndef: \"Not! a \\\ncomment.\" []\n", GRAPH_IDENTITY);
+    defer graph.deinit();
+    const resource = &graph.vocabulary;
+    try std.testing.expectEqual(@as(usize, 3), resource.count());
+    var synonyms = resource.lookup("X:1").?.term.synonyms();
+    try std.testing.expectEqualStrings("kept", synonyms.next().?.value);
+    try std.testing.expectEqualStrings("two more", resource.lookup("X:2").?.term.name());
+    try std.testing.expectEqualStrings("Not! a comment.", resource.lookup("X:3").?.term.definition().?.value);
+}
+
+test "[edge] - [CV OBO]: an escaped quote, brace, or backslash ends neither a text nor a name" {
+    const graph = try cv.Vocabulary.parseObo(std.testing.allocator, "format-version: 1.2\ndata-version: current\n" ++
+        "[Term]\nid: X:1\nname: a \\{braced\\} name {comment=\"x\"}\n" ++
+        "def: \"a \\\"quoted\\\" word\" [X:ref]\nsynonym: \"ends in \\\\\" EXACT []\n", GRAPH_IDENTITY);
+    defer graph.deinit();
+    const term = graph.vocabulary.lookup("X:1").?.term;
+    try std.testing.expectEqualStrings("a {braced} name", term.name());
+    try std.testing.expectEqualStrings("a \"quoted\" word", term.definition().?.value);
+    var synonyms = term.synonyms();
+    try std.testing.expectEqualStrings("ends in \\", synonyms.next().?.value);
 }
 
 test "[edge] - [CV OBO]: reads CR LF line ends as LF ones" {
@@ -494,8 +586,6 @@ test "[edge] - [CV OBO]: reads CR LF line ends as LF ones" {
 }
 
 test "[failure] - [CV vocabulary]: value types stop at 64 nested terms" {
-    // Terms whose value type is the next term, ending in an xsd type: 64 terms deep is the
-    // limit, whatever the work budget.
     for ([_]usize{ 64, 65 }) |depth| {
         var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer source.deinit();
@@ -624,8 +714,6 @@ test "[edge] - [CV floating values]: checks decimal syntax, range, and special s
     try std.testing.expect(std.math.isFinite(try cv.parseFloat(f64, "3.5e38")));
 }
 
-// Bytes fuzzed OBO is drawn from: stanza and field punctuation, names, and line breaks most often,
-// any byte sometimes.
 const OBO_BYTES = [_]std.testing.Smith.Weight{
     .rangeAtMost(u8, 0x00, 0xff, 1), .rangeAtMost(u8, 'a', 'z', 6), .rangeAtMost(u8, '0', '9', 3),
     .value(u8, '\n', 10),            .value(u8, ':', 8),            .value(u8, ' ', 6),
@@ -634,8 +722,6 @@ const OBO_BYTES = [_]std.testing.Smith.Weight{
     .value(u8, '{', 2),              .value(u8, '}', 2),            .value(u8, '_', 2),
 };
 
-// Parsed tables either fail with a parse error or keep their invariants: IDs sorted and unique,
-// every ID found as itself, ancestors sorted and exactly the terms a parent walk reaches.
 fn parseAnyObo(_: void, draws: support.Draws) !void {
     var source: [1024]u8 = undefined;
     const bytes = source[0..draws.sliceWeightedBytes(&source, &OBO_BYTES)];
@@ -666,7 +752,6 @@ fn parseAnyObo(_: void, draws: support.Draws) !void {
     }
 }
 
-// Whether a parent walk from `from` reaches `to`; parsed graphs have no cycles.
 fn reaches(from: cv.Vocabulary.Term, to: cv.Vocabulary.Term) bool {
     var parents = from.parents();
     while (parents.next()) |parent| if (parent.eql(to) or reaches(parent, to)) return true;

@@ -1,14 +1,17 @@
-//! Writes plain or indexed mzML without retaining records or a run. Forward-only sinks need
-//! list counts up front; file output can patch unknown counts when lists close.
+//! Writes plain or indexed mzML from front to back, without keeping records. A sink that only goes
+//! forward needs each list's count first; file output can leave counts and text lengths open and
+//! patch them.
 //!
-//! Arguments are borrowed only until each call returns. The writer borrows its sink until
-//! deinit, and the caller flushes and closes the sink, including after finish. Failures are
-//! sticky: the first sets `diagnostic()` and later calls return `FailedState`, and partial output
-//! is never a complete document. A call made while another runs, as from the sink's drain,
-//! returns `InvalidState` and leaves the running call unharmed.
+//! Arguments are borrowed until the call returns, and the sink until `deinit`; the caller flushes
+//! and closes it, after `finish` too. The first failure is final: `diagnostic()` returns it, later
+//! calls return `FailedState`, and what was written is never a complete document. A call made while
+//! another runs, as from the sink, returns `InvalidState` and leaves that one unharmed.
+//!
+//! `patchMarked` is internal: `zmz.imzml` fills in with it a value it knows only at the end.
 
 const std = @import("std");
 const cv = @import("../cv/source.zig");
+const formatInteger = @import("../number.zig").formatInteger;
 const base64 = @import("../binary/base64.zig");
 const arrays = @import("../binary/arrays.zig");
 const Sha1 = @import("../binary/sha1.zig").Sha1;
@@ -17,69 +20,33 @@ const model = @import("model.zig");
 const schema = @import("schema.zig");
 const Diagnostic = @import("diagnostic.zig");
 const IdIndex = @import("../id_index.zig").IdIndex;
+const text_table = @import("../text_table.zig");
 
 const Writer = @This();
 
-/// Per call: `nodes` bounds the elements one header, record, or XML item writes (0 is
-/// `InvalidOptions`); `text_bytes` bounds each single text (array text, XML fragment, parameter
-/// text), not the whole output.
 pub const Limits = struct { nodes: usize = 100_000, text_bytes: usize = 256 * 1024 * 1024 };
 
-/// Indexed output: bounds on retained index entries and on the bytes of their IDs (including
-/// historical native/spot IDs, counted as given), and the indexedmzML element's attributes. The
-/// index keeps about 26 bytes a record for IDs that are fixed text around integers, and about the
-/// ID's length more for others. Both bounds default to their largest values, since the index holds
-/// the caller's own records.
 pub const IndexOptions = struct {
     records: usize = std.math.maxInt(u32),
     id_bytes: usize = std.math.maxInt(u32),
-    /// Namespaced attributes for indexedmzML, such as the index schema's `xsi:schemaLocation`,
-    /// written and checked as on the mzML root; borrowed until `writeHeader`. None by default.
     wrapper_attributes: []const model.Attribute = &.{},
 };
 
-/// One modeled array for `writeRecordWithArrays`. The writer sets each written array's
-/// `encodedLength` from the text it writes, whatever the node declares.
 pub const ArrayPayload = union(enum) {
-    /// Finished wire bytes, written as Base64.
     wire: []const u8,
-    /// Values encoded while they are written. A primitive source without compression has a known
-    /// length, written as its exact `encodedLength` on any output. For the others, file output
-    /// streams the source, writing a placeholder `encodedLength` as wide as the longest possible
-    /// text and patching it after the text, so it may carry leading zeros; other output counts
-    /// Numpress bytes without compression in a pass before the record, and encodes zlib and
-    /// Zstandard sources into the source's encoder first, so a failing source writes nothing
-    /// there. On file output, a source whose length is not known before encoding can stop a
-    /// record midway: on a Numpress value error, or when its text turns out longer than
-    /// `Limits.text_bytes`. The writer then fails as for an output error.
     source: arrays.Source,
-    /// Values pulled from the caller in pieces while written; the writer holds none of them.
-    /// Uncompressed streams on any output; zlib and Zstandard on file output only, their
-    /// `encodedLength` patched after the text; Numpress and the shuffle, which need every value
-    /// first, and compression on other output, are `InvalidOptions` before the record's first
-    /// byte. A count the pieces do not match can only be found while they are
-    /// read, so on stream output it fails the record after its first byte.
     stream: ValueStream,
 };
 
-/// Values pulled from the caller while one array is written, for arrays the caller does not
-/// hold whole.
 pub const ValueStream = struct {
-    /// The primitive of every piece: the `arrays.Values` tag.
     primitive: std.meta.Tag(arrays.Values),
-    /// The values in all pieces together.
     count: usize,
     options: arrays.EncodeOptions,
-    /// Required for zlib and Zstandard. The stream uses the encoder's compressor until the array
-    /// is written, so `next` must not use that encoder.
     encoder: ?*arrays.Encoder = null,
     user_data: ?*anyopaque = null,
-    /// Returns the next piece, borrowed until the next call, or null after the last piece. An
-    /// empty piece is allowed. A writer call from here returns `InvalidState`.
     next: *const fn (?*anyopaque) NextError!?arrays.Values,
 };
 
-/// A value stream's own failure; the caller keeps its cause.
 pub const NextError = error{SourceFailed};
 
 pub const Error = xml.WriterError || xml.Error || cv.ValueError || arrays.EncodeError || schema.Error ||
@@ -112,25 +79,16 @@ file_sink: ?*std.Io.File.Writer = null,
 count_offset: ?u64 = null,
 namespace_uri: []const u8 = xml.NAMESPACE,
 plans: std.ArrayList(Plan) = .empty,
-// Base64 length of the last streamed source, for its encodedLength patch.
 source_text_length: usize = 0,
-// A call is in progress; the sink's drain runs inside it and must not call the writer.
 active: bool = false,
-// Internal, for `zmz.imzml`: one parameter whose value is known only later. The output offset of
-// the first value written for a `cvParam` of this accession is kept, for `patchMarked`.
 value_mark: ?struct { accession: []const u8, offset: ?u64 = null, width: usize = 0 } = null,
-// The XML writer's binding count inside mzML when its default namespace is ours: at that count
-// only mzML's own bindings are in scope, so an element needs no default declaration.
 root_bindings: ?usize = null,
 
-/// Call deinit even after a failure. Do not copy the writer: a copy and the original would free the
-/// same storage on deinit.
 pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, limits: Limits) error{InvalidOptions}!Writer {
     if (limits.nodes == 0) return error.InvalidOptions;
     return .{ .engine = xml.Writer.init(allocator, sink, .{}), .allocator = allocator, .limits = limits };
 }
 
-/// Writes indexedmzML, keeping each record's ID and offset (within `index_options`) until deinit.
 pub fn initIndexed(
     allocator: std.mem.Allocator,
     sink: *std.Io.Writer,
@@ -138,7 +96,6 @@ pub fn initIndexed(
     index_options: IndexOptions,
 ) (std.mem.Allocator.Error || error{InvalidOptions})!Writer {
     if (limits.nodes == 0) return error.InvalidOptions;
-    // Entry positions are 32 bits; the ID-byte bound has the same range.
     if (index_options.records > std.math.maxInt(u32) or index_options.id_bytes > std.math.maxInt(u32))
         return error.InvalidOptions;
     for (index_options.wrapper_attributes) |attr| if (attr.namespace_uri == null) return error.InvalidOptions;
@@ -152,9 +109,6 @@ pub fn initIndexed(
     return .{ .engine = engine, .allocator = allocator, .limits = limits, .index = state };
 }
 
-/// Writes to a positional file writer at offset zero on an empty file; nothing else may write
-/// through it until finish. List counts may be null. Null `index_options` selects plain mzML;
-/// indexed output needs a readable file, whose prefix finish rereads for the checksum.
 pub fn initFile(
     allocator: std.mem.Allocator,
     sink: *std.Io.File.Writer,
@@ -172,7 +126,6 @@ pub fn initFile(
     return writer;
 }
 
-/// Neither finishes nor flushes output.
 pub fn deinit(self: *Writer) void {
     self.engine.deinit();
     self.plans.deinit(self.allocator);
@@ -180,24 +133,17 @@ pub fn deinit(self: *Writer) void {
     self.* = undefined;
 }
 
-/// Returns the first failure; later `FailedState` returns leave it unchanged. The caller's own
-/// final flush is not covered.
 pub fn diagnostic(self: *const Writer) ?Diagnostic {
     return self.failure;
 }
 
-/// Returns the output position: bytes written from the document start, including indexed output
-/// still in the hashing buffer, so callers can keep their own record offsets. Null after an output
-/// failure.
 pub fn outputPosition(self: *const Writer) ?u64 {
     return self.engine.byteOffset();
 }
 
-/// Writes the header metadata and opens the run.
 pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
     try self.enter();
     defer self.active = false;
-    if (self.failure != null) return error.FailedState;
     errdefer |err| self.fail(err, .write_header);
     if (self.phase != .initial) return error.InvalidState;
     try schema.checkHeader(header);
@@ -209,6 +155,13 @@ pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
         return error.InvalidNamespace;
     try self.checkNode(header.document);
     try self.checkNode(header.run);
+    if (self.file_sink) |sink| {
+        const length = sink.file.length(sink.io) catch |err| return switch (err) {
+            error.Streaming => try self.ioFailure(error.InvalidOptions),
+            else => |other| try self.ioFailure(other),
+        };
+        if (length != 0) return try self.ioFailure(error.InvalidOptions);
+    }
     try self.engine.startDocument();
     if (self.index) |state| {
         state.historical = std.mem.eql(u8, header.namespace_uri, xml.NAMESPACE_1_0);
@@ -220,7 +173,7 @@ pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
     if (self.engine.namespaceUri("xsi") == null) try self.engine.namespace("xsi", xml.XSI);
     try self.writeAttributes(header.document.attributes);
     if (std.mem.eql(u8, self.engine.namespaceUri("") orelse "", self.namespace_uri))
-        self.root_bindings = self.engine.namespace_bindings.items.len;
+        self.root_bindings = self.engine.namespaces.bindings.items.len;
     var no_plans: []const Plan = &.{};
     var budget = self.limits.nodes;
     try self.writeContent(header.document, false, &no_plans, &budget);
@@ -230,40 +183,27 @@ pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
     self.phase = .run;
 }
 
-/// Opens a spectrum or chromatogram list. A null count requires `initFile` (`InvalidOptions`
-/// otherwise) and is filled in by `endList`; other writers require an exact count before writing
-/// (a wrong count is `CountMismatch`). Spectra precede chromatograms, and each list can occur at
-/// most once.
 pub fn beginList(self: *Writer, kind: model.Kind, count: ?usize, processing_ref: []const u8) ListError!void {
     try self.enter();
     defer self.active = false;
     return self.openList(kind, count, &.{.{ .name = "defaultDataProcessingRef", .value = processing_ref }});
 }
 
-/// Opens a list with source attributes, writing the supplied count first in place of any
-/// source count; other attributes keep their order and values, and an absent processing
-/// reference stays absent. Count and list order follow `beginList`.
 pub fn beginListWithAttributes(self: *Writer, kind: model.Kind, count: ?usize, attributes: []const model.Attribute) ListError!void {
     try self.enter();
     defer self.active = false;
     return self.openList(kind, count, attributes);
 }
 
-/// Writes a record with its retained binary text, escaped as XML; the Base64 and `encodedLength`
-/// are not checked.
 pub fn writeRecord(self: *Writer, node: model.Node) Error!void {
     try self.enter();
     defer self.active = false;
     return self.writeRecordInner(node, false, @as([]const ArrayPayload, &.{}));
 }
 
-/// Writes one forward item. List openings keep their source counts; use
-/// `beginListWithAttributes` when filtering changes a count or leaves it unknown. Records from
-/// decoded reads have no binary text; write them with `writeRecordWithArrays`.
 pub fn writeItem(self: *Writer, item: model.Item) Error!void {
     try self.enter();
     defer self.active = false;
-    if (self.failure != null) return error.FailedState;
     errdefer |err| self.fail(err, .write_item);
     switch (item) {
         .list_start => |start| try self.openList(start.kind, start.list.declared_count, start.list.attributes),
@@ -282,68 +222,62 @@ pub fn writeItem(self: *Writer, item: model.Item) Error!void {
     }
 }
 
-/// Writes a record with one payload per modeled array, written as Base64 in place of any
-/// binary text. The array count must match, and a source or stream must hold as many values as
-/// its array declares (its `arrayLength`, or the record's `defaultArrayLength`; `CountMismatch`
-/// before the record's first byte otherwise); wire and source values must not share memory with
-/// the output buffers (`OverlappingBuffers` otherwise).
 pub fn writeRecordWithArrays(self: *Writer, node: model.Node, payloads: []const ArrayPayload) Error!void {
     try self.enter();
     defer self.active = false;
     return self.writeRecordInner(node, true, payloads);
 }
 
-/// Like `writeRecordWithArrays` with one choice per modeled array: null keeps that array's
-/// binary text, and a payload, even an empty one, replaces it. Only supplied payloads are
-/// checked.
 pub fn writeRecordWithSelectedArrays(self: *Writer, node: model.Node, payloads: []const ?ArrayPayload) Error!void {
     try self.enter();
     defer self.active = false;
     return self.writeRecordInner(node, true, payloads);
 }
 
-/// Closes the active list, checking a supplied count or patching an unknown count: in the sink's
-/// buffer while the count is still there, otherwise flushed and written at its file position.
-/// Patching does not change the output position.
 pub fn endList(self: *Writer) Error!void {
     try self.enter();
     defer self.active = false;
     return self.closeList();
 }
 
-/// Closes the run and document. Indexed stream output flushes the writer's chunk buffer
-/// into the sink; indexed file output flushes and reads the checksum prefix. The caller
-/// must still flush its own sink. Can succeed only once.
 pub fn finish(self: *Writer) Error!void {
     try self.enter();
     defer self.active = false;
-    if (self.failure != null) return error.FailedState;
     errdefer |err| self.fail(err, .finish);
     if (self.phase != .run and self.phase != .document) return error.InvalidState;
     if (self.phase == .run) try self.engine.endElement();
     try self.engine.endElement();
     if (self.index) |state| try self.writeIndex(state);
     try self.engine.endDocument();
-    if (self.index != null and self.file_sink == null) try self.flushHashed(self.index.?);
+    if (self.file_sink == null) if (self.index) |state| state.hashed.writer.flush() catch |err| return try self.ioFailure(err);
     self.phase = .done;
 }
 
-// Zeros as wide as the longest usize: a count or encodedLength written before it is known,
-// then patched with patchDigits.
+pub fn patchMarked(self: *Writer, text: []const u8) Error!void {
+    try self.enter();
+    defer self.active = false;
+    errdefer |err| self.fail(err, .finish);
+    const mark = self.value_mark orelse return error.InvalidState;
+    const offset = mark.offset orelse return error.InvalidState;
+    if (self.file_sink == null or text.len != mark.width) return error.InvalidState;
+    try self.patchBytes(offset, text);
+}
+
 const PLACEHOLDER = "0" ** std.fmt.comptimePrint("{d}", .{std.math.maxInt(usize)}).len;
 
-// How one modeled array is written: its retained text, Base64 of wire bytes, or a source
-// encoded while written, with its known text length or, for a patched placeholder, null and
-// the placeholder's width.
 const Plan = union(enum) {
     keep,
     wire: []const u8,
-    source: struct { payload: arrays.Source, text_length: ?usize, width: usize = 0 },
-    stream: struct { payload: ValueStream, text_length: ?usize, width: usize = 0 },
+    encoded: struct {
+        values: union(enum) { source: arrays.Source, stream: ValueStream },
+        text_length: ?usize,
+        width: usize = 0,
+    },
 };
 
-fn enter(self: *Writer) error{InvalidState}!void {
+fn enter(self: *Writer) error{ InvalidState, FailedState }!void {
     if (self.active) return error.InvalidState;
+    if (self.failure != null) return error.FailedState;
     self.active = true;
 }
 
@@ -394,7 +328,6 @@ fn ioFailure(self: *Writer, err: Error) Error!noreturn {
 const ListError = xml.WriterError || error{ FailedState, InvalidOptions, InvalidStructure, UnknownAttribute };
 
 fn openList(self: *Writer, kind: model.Kind, count: ?usize, attributes: []const model.Attribute) ListError!void {
-    if (self.failure != null) return error.FailedState;
     errdefer |err| {
         self.fail(err, .open_list);
         self.failure.?.element = kind;
@@ -404,8 +337,8 @@ fn openList(self: *Writer, kind: model.Kind, count: ?usize, attributes: []const 
     if (kind != .spectrum_list and kind != .chromatogram_list) return error.InvalidOptions;
     if (self.list_kind == kind or self.list_kind == .chromatogram_list) return error.InvalidStructure;
     if (count == null and self.file_sink == null) return error.InvalidOptions;
-    var buffer: [32]u8 = undefined;
-    const text = if (count) |value| buffer[0..std.fmt.printInt(&buffer, value, 10, .lower, .{})] else PLACEHOLDER;
+    var buffer: [20]u8 = undefined;
+    const text = if (count) |value| formatInteger(&buffer, value) else PLACEHOLDER;
     try self.startKnown(kind.xmlName(), attributes, false);
     try self.engine.attribute("count", text);
     self.count_offset = if (count == null)
@@ -423,7 +356,6 @@ fn openList(self: *Writer, kind: model.Kind, count: ?usize, attributes: []const 
 }
 
 fn closeList(self: *Writer) Error!void {
-    if (self.failure != null) return error.FailedState;
     errdefer |err| {
         self.fail(err, .close_list);
         if (self.failure.?.element == null) self.failure.?.element = self.list_kind;
@@ -437,7 +369,6 @@ fn closeList(self: *Writer) Error!void {
 }
 
 fn writeRecordInner(self: *Writer, node: model.Node, comptime replace_arrays: bool, payloads: anytype) Error!void {
-    if (self.failure != null) return error.FailedState;
     errdefer |err| {
         self.fail(err, .write_record);
         if (self.failure.?.element == null) self.failure.?.element = node.kind;
@@ -447,77 +378,13 @@ fn writeRecordInner(self: *Writer, node: model.Node, comptime replace_arrays: bo
     if (self.phase != .list) return error.InvalidState;
     const expected: model.Kind = if (self.list_kind == .spectrum_list) .spectrum else .chromatogram;
     if (node.kind != expected) return error.InvalidStructure;
-    if (self.written_count == self.expected_count) {
-        if (self.written_count < std.math.maxInt(usize))
-            return try self.sizeError(error.CountMismatch, self.expected_count, self.written_count + 1, .records);
-        return error.CountMismatch;
-    }
+    if (self.written_count == self.expected_count)
+        return try self.sizeError(error.CountMismatch, self.expected_count, self.written_count +| 1, .records);
     self.plans.clearRetainingCapacity();
-    if (replace_arrays) {
-        const list = node.child(.binary_data_array_list);
-        const array_nodes = if (list) |value| value.children else &.{};
-        if (array_nodes.len != payloads.len) return try self.sizeError(error.CountMismatch, array_nodes.len, payloads.len, .arrays);
-        if (self.engine.overlapsOutput(std.mem.sliceAsBytes(payloads))) return error.OverlappingBuffers;
-        try self.plans.ensureTotalCapacity(self.allocator, payloads.len);
-        for (array_nodes, payloads, 0..) |array, supplied, position| {
-            const payload = @as(?ArrayPayload, supplied) orelse {
-                self.plans.appendAssumeCapacity(.keep);
-                continue;
-            };
-            errdefer |err| {
-                self.capture(err, .array, .none);
-                self.failure.?.element = .binary_data_array;
-                self.failure.?.array_position = position;
-            }
-            if (array.kind != .binary_data_array or array.children.len != 1 or
-                array.children[0].kind != .binary) return error.InvalidStructure;
-            self.plans.appendAssumeCapacity(switch (payload) {
-                .wire => |wire| plan: {
-                    if (self.engine.overlapsOutput(wire)) return error.OverlappingBuffers;
-                    _ = try self.textLength(wire.len);
-                    break :plan .{ .wire = wire };
-                },
-                .source => |source| plan: {
-                    try self.checkArrayLength(node, array, switch (source.values) {
-                        inline else => |values| values.len,
-                    });
-                    break :plan try self.planSource(source, payloads);
-                },
-                .stream => |stream| plan: {
-                    try self.checkArrayLength(node, array, stream.count);
-                    break :plan try self.planStream(stream);
-                },
-            });
-        }
-    }
+    if (replace_arrays) try self.planArrays(node, payloads);
     const index = try self.integerAttribute(node, .index);
     if (index != self.written_count) return try self.sizeError(error.InvalidIndex, self.written_count, index, .index);
-    if (self.index) |state| {
-        try self.engine.text("");
-        const offset = self.engine.byteOffset() orelse return error.LimitExceeded;
-        if (offset > std.math.maxInt(i64)) return error.LimitExceeded;
-        errdefer |err| self.capture(err, .index, .none);
-        const id = node.attribute("id") orelse {
-            self.capture(error.MissingAttribute, .index, .{ .attribute = .id });
-            return error.MissingAttribute;
-        };
-        if (state.offsets.items.len == state.options.records) return try self.limitError(.index, .records, state.options.records, null);
-        try self.chargeId(state, id.len);
-        state.id_bytes += id.len;
-        // Historical IDs are copied and reserved first, so they stay parallel to the entries.
-        var native_id: ?[]const u8 = null;
-        var spot_id: ?[]const u8 = null;
-        if (state.historical) {
-            if (node.attribute("nativeID")) |value| native_id = try self.copyId(state, value);
-            if (node.attribute("spotID")) |value| spot_id = try self.copyId(state, value);
-            try state.historical_ids.ensureUnusedCapacity(state.allocator, 1);
-        }
-        try state.offsets.ensureUnusedCapacity(state.allocator, 1);
-        const ids = &state.ids[if (node.kind == .spectrum) @as(usize, 0) else 1];
-        try ids.add(state.allocator, id, ids.prepare(id));
-        state.offsets.appendAssumeCapacity(offset);
-        if (state.historical) state.historical_ids.appendAssumeCapacity(.{ .native_id = native_id, .spot_id = spot_id });
-    }
+    if (self.index) |state| try self.indexRecord(state, node);
     var remaining: []const Plan = self.plans.items;
     var budget = self.limits.nodes;
     try self.writeNode(node, replace_arrays, &remaining, &budget);
@@ -525,9 +392,81 @@ fn writeRecordInner(self: *Writer, node: model.Node, comptime replace_arrays: bo
     self.written_count += 1;
 }
 
-// A payload must hold as many values as its array declares, its own `arrayLength` or else the
-// record's `defaultArrayLength`; otherwise the file would not decode. An array that declares
-// neither is left to the reader, which refuses it as it would refuse it from any file.
+fn planArrays(self: *Writer, node: model.Node, payloads: anytype) Error!void {
+    const list = node.child(.binary_data_array_list);
+    const array_nodes = if (list) |value| value.children else &.{};
+    if (array_nodes.len != payloads.len) return try self.sizeError(error.CountMismatch, array_nodes.len, payloads.len, .arrays);
+    if (self.engine.overlapsOutput(std.mem.sliceAsBytes(payloads))) return error.OverlappingBuffers;
+    try self.plans.ensureTotalCapacity(self.allocator, payloads.len);
+    for (array_nodes, payloads, 0..) |array, supplied, position| {
+        const payload = @as(?ArrayPayload, supplied) orelse {
+            self.plans.appendAssumeCapacity(.keep);
+            continue;
+        };
+        errdefer |err| {
+            self.capture(err, .array, .none);
+            self.failure.?.element = .binary_data_array;
+            self.failure.?.array_position = position;
+        }
+        if (array.kind != .binary_data_array or array.children.len != 1 or
+            array.children[0].kind != .binary) return error.InvalidStructure;
+        self.plans.appendAssumeCapacity(switch (payload) {
+            .wire => |wire| plan: {
+                if (self.engine.overlapsOutput(wire)) return error.OverlappingBuffers;
+                _ = try self.textLength(wire.len);
+                break :plan .{ .wire = wire };
+            },
+            .source => |source| plan: {
+                try self.checkArrayLength(node, array, switch (source.values) {
+                    inline else => |values| values.len,
+                });
+                break :plan try self.planSource(source, payloads);
+            },
+            .stream => |stream| plan: {
+                try self.checkArrayLength(node, array, stream.count);
+                break :plan try self.planStream(stream);
+            },
+        });
+    }
+}
+
+fn indexRecord(self: *Writer, state: *Index, node: model.Node) Error!void {
+    try self.engine.text("");
+    const offset = self.engine.byteOffset() orelse return error.LimitExceeded;
+    if (offset > std.math.maxInt(i64)) return error.LimitExceeded;
+    errdefer |err| self.capture(err, .index, .none);
+    const id = node.attribute("id") orelse {
+        self.capture(error.MissingAttribute, .index, .{ .attribute = .id });
+        return error.MissingAttribute;
+    };
+    if (state.offsets.items.len == state.options.records) return try self.limitError(.index, .records, state.options.records, null);
+    try self.chargeId(state, id.len);
+    state.id_bytes += id.len;
+    var native_id: ?[]const u8 = null;
+    var spot_id: ?[]const u8 = null;
+    if (state.historical) {
+        if (node.attribute("nativeID")) |value| native_id = try self.copyId(state, value);
+        if (node.attribute("spotID")) |value| spot_id = try self.copyId(state, value);
+        try state.historical_ids.ensureUnusedCapacity(state.allocator, 1);
+    }
+    const ids = &state.ids[if (node.kind == .spectrum) @as(usize, 0) else 1];
+    self.addId(state, ids, id) catch |err| switch (err) {
+        error.LimitExceeded => return try self.limitError(.index, .id_search, text_table.MAX_STEPS, null),
+        else => |other| return @as(Error!void, other),
+    };
+    state.offsets.appendAssumeCapacity(offset);
+    if (state.historical) state.historical_ids.appendAssumeCapacity(.{ .native_id = native_id, .spot_id = spot_id });
+}
+
+fn addId(self: *const Writer, state: *Index, ids: *IdIndex, id: []const u8) IdIndex.AddError!void {
+    if (state.offsets.items.len == state.offsets.capacity) {
+        const room = @min(self.written_count / 2 + 8, self.expected_count - self.written_count);
+        try state.offsets.ensureTotalCapacityPrecise(state.allocator, state.offsets.items.len + room);
+        try ids.expect(state.allocator, room);
+    }
+    try ids.add(state.allocator, id, ids.prepare(id));
+}
+
 fn checkArrayLength(self: *Writer, record: model.Node, array: model.Node, count: usize) Error!void {
     const text = array.attribute("arrayLength") orelse record.attribute("defaultArrayLength") orelse return;
     const declared = cv.parseInteger(usize, text) catch |err| {
@@ -543,23 +482,21 @@ fn textLength(self: *Writer, wire_length: usize) Error!usize {
     return length;
 }
 
-// Decides how a source is written before any of its record is, so that on output that cannot
-// be patched every length is known and every encoding error found first.
 fn planSource(self: *Writer, source: arrays.Source, payloads: anytype) Error!Plan {
     try source.check();
     switch (source.values) {
         inline else => |values| if (self.engine.overlapsOutput(std.mem.sliceAsBytes(values))) return error.OverlappingBuffers,
     }
-    if (source.wireSize()) |length| return .{ .source = .{ .payload = source, .text_length = try self.textLength(length) } };
+    if (source.wireSize()) |length|
+        return .{ .encoded = .{ .values = .{ .source = source }, .text_length = try self.textLength(length) } };
     if (self.file_sink != null) {
-        // The placeholder is as wide as the longest text the source could produce.
         var longest = switch (source.values) {
             inline else => |values| try arrays.wireBound(@typeInfo(@TypeOf(values)).pointer.child, values.len, source.options.pipeline),
         };
         longest = arrays.compressBound(source.options.pipeline, longest);
-        var digits: [32]u8 = undefined;
-        const width = std.fmt.printInt(&digits, try base64.encodedSize(longest), 10, .lower, .{});
-        return .{ .source = .{ .payload = source, .text_length = null, .width = width } };
+        var digits: [20]u8 = undefined;
+        const width = formatInteger(&digits, try base64.encodedSize(longest)).len;
+        return .{ .encoded = .{ .values = .{ .source = source }, .text_length = null, .width = width } };
     }
     if (source.options.pipeline.compression() == .none) {
         var counter = std.Io.Writer.Discarding.init(&.{});
@@ -567,15 +504,8 @@ fn planSource(self: *Writer, source: arrays.Source, payloads: anytype) Error!Pla
             error.WriteFailed => unreachable,
             else => |e| return e,
         };
-        return .{
-            .source = .{
-                .payload = source,
-                .text_length = try self.textLength(std.math.cast(usize, counter.fullCount()) orelse return error.LimitExceeded),
-            },
-        };
+        return .{ .encoded = .{ .values = .{ .source = source }, .text_length = try self.textLength(counter.fullCount()) } };
     }
-    // A wire of this record left in the slot this encode reuses (the encoder was reset after
-    // making it) would be freed or overwritten before it is written.
     for (payloads) |supplied| {
         const other = @as(?ArrayPayload, supplied) orelse continue;
         if (other == .wire and source.encoder.?.reuses(other.wire)) return error.InvalidState;
@@ -585,42 +515,28 @@ fn planSource(self: *Writer, source: arrays.Source, payloads: anytype) Error!Pla
     return .{ .wire = wire };
 }
 
-// A stream's checks before any of its record is written: its compressor, its pipeline on this
-// output, and the text length of an uncompressed stream. Compression on file output gets a
-// placeholder as wide as the longest text its count could compress to.
 fn planStream(self: *Writer, stream: ValueStream) Error!Plan {
     const pipeline = stream.options.pipeline;
     const compressed = pipeline.compression() != .none;
     if (compressed and stream.encoder == null) return error.MissingCompressor;
     if (pipeline.isNumpress() or pipeline.isShuffled() or (compressed and self.file_sink == null)) return error.InvalidOptions;
-    // Only Numpress, refused above, takes a fixed point: the check `Builder.prepareStreamArray`
-    // makes, for a stream built directly.
     if (stream.options.fixed_point != null) return error.UnexpectedFixedPoint;
-    const size: usize = switch (stream.primitive) {
-        inline else => |tag| @sizeOf(@typeInfo(@FieldType(arrays.Values, @tagName(tag))).pointer.child),
-    };
-    const bytes = std.math.mul(usize, stream.count, size) catch return error.LimitExceeded;
-    if (!compressed) return .{ .stream = .{ .payload = stream, .text_length = try self.textLength(bytes) } };
-    var digits: [32]u8 = undefined;
-    const width = std.fmt.printInt(&digits, try base64.encodedSize(arrays.compressBound(pipeline, bytes)), 10, .lower, .{});
-    return .{ .stream = .{ .payload = stream, .text_length = null, .width = width } };
+    const bytes = std.math.mul(usize, stream.count, stream.primitive.size()) catch return error.LimitExceeded;
+    if (!compressed) return .{ .encoded = .{ .values = .{ .stream = stream }, .text_length = try self.textLength(bytes) } };
+    var digits: [20]u8 = undefined;
+    const width = formatInteger(&digits, try base64.encodedSize(arrays.compressBound(pipeline, bytes))).len;
+    return .{ .encoded = .{ .values = .{ .stream = stream }, .text_length = null, .width = width } };
 }
 
-// Pulls a stream's pieces into the open binary element, Base64-encoded, through the encoder's
-// compressor for zlib or Zstandard, and records its text length. Each piece is checked before
-// any of its bytes are written.
 fn writeStream(self: *Writer, stream: ValueStream) Error!void {
     try self.engine.binaryPart(&.{});
     const start = self.engine.byteOffset() orelse return error.LimitExceeded;
     var buffer: [3 * 4096]u8 = undefined;
     var out: Base64Out = .{ .engine = &self.engine, .writer = .{ .vtable = &Base64Out.vtable, .buffer = &buffer } };
     const compressor = if (stream.encoder) |encoder| try encoder.compressorFor(stream.options.pipeline) else null;
-    const size: usize = switch (stream.primitive) {
-        inline else => |tag| @sizeOf(@typeInfo(@FieldType(arrays.Values, @tagName(tag))).pointer.child),
-    };
+    const size = stream.primitive.size();
     const destination = if (compressor) |selected| switch (selected) {
         .zlib => |state| state.startWriter(&out.writer),
-        // The count was checked against the record when the stream was planned.
         .zstd => |state| state.startWriter(&out.writer, @as(u64, stream.count) * size),
     } catch return out.failure orelse error.WriteFailed else &out.writer;
     errdefer if (compressor) |selected| switch (selected) {
@@ -633,9 +549,7 @@ fn writeStream(self: *Writer, stream: ValueStream) Error!void {
             inline else => |values| std.mem.sliceAsBytes(values),
         };
         if (self.engine.overlapsOutput(bytes)) return error.OverlappingBuffers;
-        const count = switch (piece) {
-            inline else => |values| values.len,
-        };
+        const count = bytes.len / size;
         if (count > stream.count - total) return try self.sizeError(error.CountMismatch, stream.count, total + count, .values);
         destination.writeAll(bytes) catch return out.failure orelse error.WriteFailed;
         total += count;
@@ -646,13 +560,9 @@ fn writeStream(self: *Writer, stream: ValueStream) Error!void {
     };
     out.writer.flush() catch return out.failure orelse error.WriteFailed;
     try self.engine.binaryEnd();
-    const end = self.engine.byteOffset() orelse return error.LimitExceeded;
-    self.source_text_length = std.math.cast(usize, end - start) orelse return error.LimitExceeded;
-    if (self.source_text_length > self.limits.text_bytes)
-        return try self.limitError(.array, .text_bytes, self.limits.text_bytes, self.source_text_length);
+    try self.endText(start);
 }
 
-// Streams a source as Base64 into the open binary element and records its text length.
 fn writeSource(self: *Writer, source: arrays.Source) Error!void {
     try self.engine.binaryPart(&.{});
     const start = self.engine.byteOffset() orelse return error.LimitExceeded;
@@ -670,13 +580,16 @@ fn writeSource(self: *Writer, source: arrays.Source) Error!void {
         out.writer.flush() catch return out.failure orelse error.WriteFailed;
         try self.engine.binaryEnd();
     }
+    try self.endText(start);
+}
+
+fn endText(self: *Writer, start: u64) Error!void {
     const end = self.engine.byteOffset() orelse return error.LimitExceeded;
-    self.source_text_length = std.math.cast(usize, end - start) orelse return error.LimitExceeded;
+    self.source_text_length = end - start;
     if (self.source_text_length > self.limits.text_bytes)
         return try self.limitError(.array, .text_bytes, self.limits.text_bytes, self.source_text_length);
 }
 
-// A writer that Base64-encodes everything written to it into the engine's open binary text.
 const Base64Out = struct {
     writer: std.Io.Writer,
     engine: *xml.Writer,
@@ -705,12 +618,9 @@ const Base64Out = struct {
     }
 };
 
-// Writes value over its placeholder of width digits, zero-padded: in the sink's buffer when
-// the placeholder is still there, otherwise at its file position.
 fn patchDigits(self: *Writer, offset: u64, value: usize, width: usize) Error!void {
-    var buffer: [32]u8 = undefined;
-    const text = buffer[0..std.fmt.printInt(&buffer, value, 10, .lower, .{})];
-    // Only an undercounted bound could overflow the placeholder.
+    var buffer: [20]u8 = undefined;
+    const text = formatInteger(&buffer, value);
     if (text.len > width) return error.InvalidState;
     var padded = PLACEHOLDER.*;
     const digits = padded[0..width];
@@ -718,7 +628,6 @@ fn patchDigits(self: *Writer, offset: u64, value: usize, width: usize) Error!voi
     return self.patchBytes(offset, digits);
 }
 
-// Records where a marked parameter's value starts in the output: after the attribute's opening.
 fn markValue(self: *Writer, mark: anytype, param: cv.Param) Error!void {
     if (mark.offset != null) return;
     const value = param.value orelse return;
@@ -728,39 +637,20 @@ fn markValue(self: *Writer, mark: anytype, param: cv.Param) Error!void {
     mark.width = value.len;
 }
 
-/// Internal, for `zmz.imzml`: writes `text` over the marked parameter's value, which must have
-/// been written with a placeholder of the same length that needs no XML escaping, as `text` must
-/// not; `InvalidState` when no such value was written or the lengths differ. File output only.
-pub fn patchMarked(self: *Writer, text: []const u8) Error!void {
-    try self.enter();
-    defer self.active = false;
-    if (self.failure != null) return error.FailedState;
-    errdefer |err| self.fail(err, .finish);
-    const mark = self.value_mark orelse return error.InvalidState;
-    const offset = mark.offset orelse return error.InvalidState;
-    if (self.file_sink == null or text.len != mark.width) return error.InvalidState;
-    try self.patchBytes(offset, text);
-}
-
-// Writes bytes over the same number of bytes already written at offset.
 fn patchBytes(self: *Writer, offset: u64, digits: []const u8) Error!void {
     const file = self.file_sink.?;
     const sink = &file.interface;
     const end = self.engine.byteOffset() orelse return error.LimitExceeded;
-    // Bytes written to the file writer by anyone else would move every recorded offset.
     if (file.logicalPos() != end) return error.InvalidState;
     const buffered_start = end - sink.end;
     if (offset >= buffered_start) {
-        @memcpy(sink.buffer[@intCast(offset - buffered_start)..][0..digits.len], digits);
+        @memcpy(sink.buffer[offset - buffered_start ..][0..digits.len], digits);
         return;
     }
     sink.flush() catch |err| return try self.ioFailure(err);
     file.file.writePositionalAll(file.io, digits, offset) catch |err| return try self.ioFailure(err);
 }
 
-// Writes a written array's attributes with the encodedLength of its text: the known value, or
-// a placeholder of width digits whose offset is returned. A missing encodedLength is written
-// first.
 fn writeArrayAttributes(self: *Writer, attrs: []const model.Attribute, text_length: ?usize, width: usize) Error!?u64 {
     var has_length = false;
     for (attrs) |attr| {
@@ -777,8 +667,8 @@ fn writeArrayAttributes(self: *Writer, attrs: []const model.Attribute, text_leng
 }
 
 fn writeEncodedLength(self: *Writer, text_length: ?usize, width: usize) Error!?u64 {
-    var buffer: [32]u8 = undefined;
-    const value = if (text_length) |length| buffer[0..std.fmt.printInt(&buffer, length, 10, .lower, .{})] else PLACEHOLDER[0..width];
+    var buffer: [20]u8 = undefined;
+    const value = if (text_length) |length| formatInteger(&buffer, length) else PLACEHOLDER[0..width];
     try self.engine.attribute("encodedLength", value);
     if (text_length != null) return null;
     return (self.engine.byteOffset() orelse return error.LimitExceeded) - 1 - width;
@@ -804,31 +694,23 @@ fn writeNode(self: *Writer, node: model.Node, comptime replace_arrays: bool, rem
     } else if (node.text != null) return error.InvalidStructure;
     try self.startKnown(node.kind.xmlName(), node.attributes, false);
     var placeholder: ?u64 = null;
-    if (node.kind == .binary_data_array and plan == .source) {
-        placeholder = try self.writeArrayAttributes(node.attributes, plan.source.text_length, plan.source.width);
-    } else if (node.kind == .binary_data_array and plan == .stream) {
-        placeholder = try self.writeArrayAttributes(node.attributes, plan.stream.text_length, plan.stream.width);
-    } else if (node.kind == .binary_data_array and plan == .wire) {
-        _ = try self.writeArrayAttributes(node.attributes, try base64.encodedSize(plan.wire.len), 0);
+    if (node.kind == .binary_data_array) switch (plan) {
+        .keep => try self.writeAttributes(node.attributes),
+        .wire => |bytes| _ = try self.writeArrayAttributes(node.attributes, try base64.encodedSize(bytes.len), 0),
+        .encoded => |encoded| placeholder = try self.writeArrayAttributes(node.attributes, encoded.text_length, encoded.width),
     } else try self.writeAttributes(node.attributes);
     if (node.kind == .binary) switch (plan) {
         .wire => |bytes| try self.engine.binary(bytes),
-        .source => |source| {
-            errdefer |err| {
-                // As on stream output, where the counting pass finds the error while planning.
-                self.capture(err, .array, .none);
-                self.failure.?.element = .binary_data_array;
-                self.failure.?.array_position = self.plans.items.len - remaining.len;
-            }
-            try self.writeSource(source.payload);
-        },
-        .stream => |stream| {
+        .encoded => |encoded| {
             errdefer |err| {
                 self.capture(err, .array, .none);
                 self.failure.?.element = .binary_data_array;
                 self.failure.?.array_position = self.plans.items.len - remaining.len;
             }
-            try self.writeStream(stream.payload);
+            switch (encoded.values) {
+                .source => |source| try self.writeSource(source),
+                .stream => |stream| try self.writeStream(stream),
+            }
         },
         .keep => {
             const text = node.text.?;
@@ -839,12 +721,11 @@ fn writeNode(self: *Writer, node: model.Node, comptime replace_arrays: bool, rem
     try self.writeContent(node, replace_arrays, remaining, budget);
     try self.engine.endElement();
     if (replace_arrays and node.kind == .binary_data_array) {
-        if (remaining.len == 0) return error.CountMismatch;
         remaining.* = remaining.*[1..];
-        if (placeholder) |offset| try self.patchDigits(offset, self.source_text_length, if (plan == .stream) plan.stream.width else plan.source.width);
-        // A counted length is already in the output, so the text must have matched it.
-        if (plan == .source) if (plan.source.text_length) |length| if (length != self.source_text_length) return error.InvalidState;
-        if (plan == .stream) if (plan.stream.text_length) |length| if (length != self.source_text_length) return error.InvalidState;
+        if (plan != .encoded) return;
+        const counted = plan.encoded.text_length orelse
+            return self.patchDigits(placeholder.?, self.source_text_length, plan.encoded.width);
+        if (counted != self.source_text_length) return error.InvalidState;
     }
 }
 
@@ -900,7 +781,6 @@ fn writeChild(
     try self.writeNode(child, replace_arrays, remaining, budget);
 }
 
-// Keep fragment parser storage off ordinary recursive write frames.
 noinline fn writeXml(self: *Writer, bytes: []const u8, budget: *usize) Error!void {
     if (bytes.len > self.limits.text_bytes) return try self.limitError(.metadata, .text_bytes, self.limits.text_bytes, bytes.len);
     var input = std.Io.Reader.fixed(bytes);
@@ -916,9 +796,6 @@ noinline fn writeXml(self: *Writer, bytes: []const u8, budget: *usize) Error!voi
     }
     try cursor.advanceFragment(true);
     if (cursor.current == null or cursor.current.?.data != .start_element) return error.InvalidStructure;
-    // Inside an open list, an element of that list's record kind is a record to a reader, so as
-    // retained XML it would be missing from the list's count and the index; it is written with
-    // `writeRecord`. Elsewhere, such as the other kind's list or the run, it stays retained XML.
     if (self.phase == .list) {
         const name = cursor.current.?.data.start_element.name;
         const kind: model.Kind = if (self.list_kind == .spectrum_list) .spectrum else .chromatogram;
@@ -973,15 +850,12 @@ fn startKnown(self: *Writer, name: []const u8, attrs: []const model.Attribute, r
             const selected = prefix orelse return error.InvalidNamespace;
             var fallback = std.heap.stackFallback(128, self.allocator);
             const allocator = fallback.get();
-            const qualified = try allocator.alloc(u8, selected.len + 1 + name.len);
+            const qualified = try std.mem.concat(allocator, u8, &.{ selected, ":", name });
             defer allocator.free(qualified);
-            @memcpy(qualified[0..selected.len], selected);
-            qualified[selected.len] = ':';
-            @memcpy(qualified[selected.len + 1 ..], name);
             try self.engine.startElement(qualified);
         } else try self.engine.startElementTrusted(name);
     } else {
-        const declare = root or (self.root_bindings != self.engine.namespace_bindings.items.len and
+        const declare = root or (self.root_bindings != self.engine.namespaces.bindings.items.len and
             !std.mem.eql(u8, self.engine.namespaceUri("") orelse "", self.namespace_uri));
         try self.engine.startElementTrusted(name);
         if (declare) try self.engine.namespace(null, self.namespace_uri);
@@ -993,8 +867,6 @@ fn startKnown(self: *Writer, name: []const u8, attrs: []const model.Attribute, r
     };
 }
 
-// A node's arrays are read while its earlier parts are written, so like the strings (checked
-// by the XML writer) they must not live in the output buffers.
 fn checkNode(self: *Writer, node: model.Node) Error!void {
     try self.checkParts(.{ node.attributes, node.params, node.children });
     if (node.content) |content| try self.checkParts(.{ std.mem.asBytes(content), content.items });
@@ -1007,73 +879,73 @@ fn checkParts(self: *Writer, parts: anytype) !void {
 }
 
 fn writeParams(self: *Writer, params: []const cv.Entry, budget: *usize) Error!void {
-    for (params) |entry| {
-        // Each parameter is an element, so it counts against `Limits.nodes` as children do.
-        if (budget.* == 0) return try self.limitError(.metadata, .nodes, self.limits.nodes, null);
-        budget.* -= 1;
-        const extra = switch (entry) {
-            .group_ref => |ref| ref.xml,
-            .cv => |param| param.xml,
-            .user => |param| param.xml,
-        };
-        if (extra) |value| try self.checkParts(.{ std.mem.asBytes(value), value.attributes, value.content });
-        const attrs = if (extra) |value| value.attributes else &.{};
-        const record = attrs.len != 0;
-        switch (entry) {
-            .group_ref => |ref| {
-                try self.startKnown("referenceableParamGroupRef", attrs, false);
-                try self.optionalAttribute("ref", ref.ref, record);
-            },
-            .cv => |param| {
-                try self.startKnown("cvParam", attrs, false);
-                try self.optionalAttribute("cvRef", param.cv_ref, record);
-                try self.optionalAttribute("accession", if (param.accession) |accession| accession.raw else null, record);
-                try self.optionalAttribute("name", param.name, record);
-                if (self.value_mark) |*mark| try self.markValue(mark, param);
-                try self.optionalAttribute("value", param.value, record);
-                try self.writeUnit(param.unit, record);
-            },
-            .user => |param| {
-                try self.startKnown("userParam", attrs, false);
-                try self.optionalAttribute("name", param.name, record);
-                try self.optionalAttribute("value", param.value, record);
-                try self.optionalAttribute("type", param.value_type, record);
-                try self.writeUnit(param.unit, record);
-            },
-        }
-        try self.writeAttributes(attrs);
-        if (extra) |value| for (value.content) |part| switch (part) {
-            .xml => |bytes| try self.writeXml(bytes, budget),
-            .text => |bytes| {
-                if (bytes.len > self.limits.text_bytes)
-                    return try self.limitError(.metadata, .text_bytes, self.limits.text_bytes, bytes.len);
-                try self.engine.text(bytes);
-            },
-        };
-        try self.engine.endElement();
+    for (params) |*entry| switch (entry.*) {
+        .group_ref => |*ref| try self.writeParam("referenceableParamGroupRef", &.{"ref"}, .{ref.ref}, ref.xml, null, budget),
+        .cv => |*param| try self.writeParam(
+            "cvParam",
+            &.{ "cvRef", "accession", "name", "value", "unitCvRef", "unitAccession", "unitName" },
+            .{ param.cv_ref, rawAccession(param.accession), param.name, param.value } ++ unitValues(&param.unit),
+            param.xml,
+            param,
+            budget,
+        ),
+        .user => |*param| try self.writeParam(
+            "userParam",
+            &.{ "name", "value", "type", "unitCvRef", "unitAccession", "unitName" },
+            .{ param.name, param.value, param.value_type } ++ unitValues(&param.unit),
+            param.xml,
+            null,
+            budget,
+        ),
+    };
+}
+
+inline fn unitValues(unit: *const cv.Unit) [3]?[]const u8 {
+    return .{ unit.cv_ref, rawAccession(unit.accession), unit.name };
+}
+
+inline fn rawAccession(accession: ?cv.Accession) ?[]const u8 {
+    return if (accession) |value| value.raw else null;
+}
+
+fn writeParam(
+    self: *Writer,
+    comptime name: []const u8,
+    comptime fields: []const []const u8,
+    values: [fields.len]?[]const u8,
+    extra: ?*const cv.ParameterXml,
+    markable: ?*const cv.Param,
+    budget: *usize,
+) Error!void {
+    if (budget.* == 0) return try self.limitError(.metadata, .nodes, self.limits.nodes, null);
+    budget.* -= 1;
+    const may_be_marked = markable != null and self.value_mark != null and self.value_mark.?.offset == null;
+    if (extra == null and !may_be_marked and self.root_bindings == self.engine.namespaces.bindings.items.len and
+        self.engine.emptyElementTrusted(name, fields, &values)) return;
+    if (extra) |value| try self.checkParts(.{ std.mem.asBytes(value), value.attributes, value.content });
+    const attrs = if (extra) |value| value.attributes else &.{};
+    try self.startKnown(name, attrs, false);
+    inline for (fields, values) |field, value| {
+        if (markable) |param| if (comptime std.mem.eql(u8, field, "value")) if (self.value_mark) |*mark| try self.markValue(mark, param.*);
+        if (value) |text| try self.engine.attributeTrusted(field, text, attrs.len != 0);
     }
-}
-
-fn writeUnit(self: *Writer, unit: cv.Unit, record: bool) Error!void {
-    try self.optionalAttribute("unitCvRef", unit.cv_ref, record);
-    try self.optionalAttribute("unitAccession", if (unit.accession) |a| a.raw else null, record);
-    try self.optionalAttribute("unitName", unit.name, record);
-}
-
-// The fixed fields of parameters and units, written before any of the parameter's own XML
-// attributes; record when such attributes follow, so a repeated name is a duplicate.
-fn optionalAttribute(self: *Writer, name: []const u8, value: ?[]const u8, record: bool) Error!void {
-    if (value) |text| try self.engine.attributeTrusted(name, text, record);
+    try self.writeAttributes(attrs);
+    if (extra) |value| for (value.content) |part| switch (part) {
+        .xml => |bytes| try self.writeXml(bytes, budget),
+        .text => |bytes| {
+            if (bytes.len > self.limits.text_bytes)
+                return try self.limitError(.metadata, .text_bytes, self.limits.text_bytes, bytes.len);
+            try self.engine.text(bytes);
+        },
+    };
+    try self.engine.endElement();
 }
 
 // --- Indexed output ---
 
 fn copyId(self: *Writer, state: *Index, id: []const u8) Error![]const u8 {
     try self.chargeId(state, id.len);
-    const result = state.arena.allocator().dupe(u8, id) catch |err| {
-        self.capture(err, .index, .none);
-        return err;
-    };
+    const result = try state.arena.allocator().dupe(u8, id);
     state.id_bytes += id.len;
     return result;
 }
@@ -1083,88 +955,72 @@ fn chargeId(self: *Writer, state: *Index, length: usize) Error!void {
         return try self.limitError(.index, .id_bytes, state.options.id_bytes, state.id_bytes +| length);
 }
 
-// Buffered bytes that fail to reach the sink have no accepted output position.
-fn flushHashed(self: *Writer, state: *Index) Error!void {
-    state.hashed.writer.flush() catch {
-        self.capture(error.WriteFailed, .output, .none);
-        self.failure.?.location = null;
-        return error.WriteFailed;
-    };
-}
-
 fn writeIndex(self: *Writer, state: *Index) Error!void {
     errdefer |err| self.capture(err, .index, .none);
     const offset = self.engine.byteOffset() orelse return error.LimitExceeded;
     if (offset > std.math.maxInt(i64)) return error.LimitExceeded;
+    const records = state.offsets.items.len;
     const spectra = state.ids[0].count();
-    const spectrum = spectra != 0 or state.offsets.items.len == 0;
-    const chromatogram = spectra != state.offsets.items.len;
     try self.engine.startElement("indexList");
-    try self.engine.attribute("count", if (spectrum and chromatogram) "2" else "1");
-    inline for (.{ model.Kind.spectrum, model.Kind.chromatogram }) |kind| {
-        if (if (kind == .spectrum) spectrum else chromatogram) {
-            try self.engine.startElement("index");
-            try self.engine.attribute("name", kind.xmlName());
-            const offsets = if (kind == .spectrum) state.offsets.items[0..spectra] else state.offsets.items[spectra..];
-            const ids = &state.ids[if (kind == .spectrum) @as(usize, 0) else 1];
-            for (offsets, 0.., if (kind == .spectrum) @as(usize, 0) else spectra..) |entry_offset, ordinal, i| {
-                try self.engine.startElement("offset");
-                try self.engine.attribute("idRef", ids.get(ordinal));
-                if (state.historical) {
-                    try self.optionalAttribute("nativeID", state.historical_ids.items[i].native_id, false);
-                    try self.optionalAttribute("spotID", state.historical_ids.items[i].spot_id, false);
-                }
-                var text: [32]u8 = undefined;
-                try self.engine.text(text[0..std.fmt.printInt(&text, entry_offset, 10, .lower, .{})]);
-                try self.engine.endElement();
+    try self.engine.attribute("count", if (spectra != 0 and spectra != records) "2" else "1");
+    const kinds = [_]model.Kind{ .spectrum, .chromatogram };
+    for (kinds, &state.ids, [_]usize{ 0, spectra }, [_]usize{ spectra, records }) |kind, *ids, first, end| {
+        if (first == end and (kind == .chromatogram or records != 0)) continue;
+        try self.engine.startElement("index");
+        try self.engine.attribute("name", kind.xmlName());
+        for (state.offsets.items[first..end], 0.., first..) |entry_offset, ordinal, i| {
+            try self.engine.startElement("offset");
+            try self.engine.attribute("idRef", ids.get(ordinal));
+            if (state.historical) {
+                if (state.historical_ids.items[i].native_id) |id| try self.engine.attributeTrusted("nativeID", id, false);
+                if (state.historical_ids.items[i].spot_id) |id| try self.engine.attributeTrusted("spotID", id, false);
             }
+            var text: [20]u8 = undefined;
+            try self.engine.text(formatInteger(&text, entry_offset));
             try self.engine.endElement();
         }
+        try self.engine.endElement();
     }
     try self.engine.endElement();
     try self.engine.startElement("indexListOffset");
-    var text: [32]u8 = undefined;
-    try self.engine.text(text[0..std.fmt.printInt(&text, offset, 10, .lower, .{})]);
+    var text: [20]u8 = undefined;
+    try self.engine.text(formatInteger(&text, offset));
     try self.engine.endElement();
     try self.engine.startElement("fileChecksum");
     try self.engine.text("");
-    const digest = if (self.file_sink) |sink| digest: {
-        sink.interface.flush() catch |err| return try self.ioFailure(err);
-        const end = self.engine.byteOffset() orelse return error.LimitExceeded;
-        var hasher: Sha1 = .{};
-        // File output bypasses the hashed writer, so its idle buffer holds each read.
-        const buffer = state.hashed.writer.buffer;
-        var position: u64 = 0;
-        while (position < end) {
-            const capacity: usize = @intCast(@min(buffer.len, end - position));
-            const length = sink.file.readPositional(sink.io, &.{buffer[0..capacity]}, position) catch |err| return try self.ioFailure(err);
-            if (length == 0) return try self.ioFailure(error.TruncatedSource);
-            hasher.update(buffer[0..length]);
-            position += length;
-        }
-        break :digest hasher.finalResult();
-    } else digest: {
-        try self.flushHashed(state);
-        break :digest state.hashed.hasher.finalResult();
-    };
-    const checksum = std.fmt.bytesToHex(digest, .lower);
+    const checksum = std.fmt.bytesToHex(try self.documentDigest(state), .lower);
     try self.engine.text(&checksum);
     try self.engine.endElement();
     try self.engine.endElement();
 }
 
-// Indexed stream output is hashed and forwarded, and file output reread, in chunks of this
-// size: large enough that rewriting is not slower than with larger chunks, small enough to add
-// no peak memory over writing without a hash.
+fn documentDigest(self: *Writer, state: *Index) Error![20]u8 {
+    const sink = self.file_sink orelse {
+        state.hashed.writer.flush() catch |err| return try self.ioFailure(err);
+        return state.hashed.hasher.finalResult();
+    };
+    sink.interface.flush() catch |err| return try self.ioFailure(err);
+    const end = self.engine.byteOffset() orelse return error.LimitExceeded;
+    var hasher: Sha1 = .{};
+    const buffer = state.hashed.writer.buffer;
+    var position: u64 = 0;
+    while (position < end) {
+        const length = sink.file.readPositional(sink.io, &.{buffer[0..@min(buffer.len, end - position)]}, position) catch |err|
+            return try self.ioFailure(err);
+        if (length == 0) return try self.ioFailure(error.TruncatedSource);
+        hasher.update(buffer[0..length]);
+        position += length;
+    }
+    return hasher.finalResult();
+}
+
 const CHUNK_BYTES = 16 * 1024;
 
 const Index = struct {
     allocator: std.mem.Allocator,
-    // Hashes and forwards streamed output in whole chunks; file output rereads the file instead.
     hashed: std.Io.Writer.Hashed(Sha1),
     arena: std.heap.ArenaAllocator,
     options: IndexOptions,
-    // Each record's offset, spectra first; its ID is at the same position in its kind's `ids`.
     offsets: std.ArrayList(u64) = .empty,
     historical: bool = false,
     historical_ids: std.ArrayList(struct { native_id: ?[]const u8, spot_id: ?[]const u8 }) = .empty,

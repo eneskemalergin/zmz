@@ -1,23 +1,16 @@
-//! Numbers in MGF text: one-pass parsing and shortest round-trip formatting of `f64`.
+//! Numbers in MGF text: parsing in one pass, and the shortest decimal that reads back to the same
+//! `f64`. Internal.
 //!
-//! Parsing accepts the shared decimal grammar (`number.zig`: digits with an optional point and
-//! exponent, a leading sign, `INF`, `-INF`, `NaN`) and also `nan`, `inf`, and `infinity` in any
-//! case with an optional sign, the spellings C, Python, and Rust print. A value whose digits fit
-//! 53 bits and whose power of ten is at most 22 is converted exactly with one correctly rounded
-//! operation (Clinger's fast path); every other value goes to `std.fmt.parseFloat`.
-//!
-//! Formatting writes the shortest decimal that reads back to the same value, the digits Ryu gives,
-//! without an exponent from 1e-5 to below 1e16 and in Ryu's scientific form otherwise. A value with
-//! few fraction digits is found by trying each digit count and checking the candidate with the
-//! exact conversion; any other value goes to `std.fmt.float.render`. The fast path covers values
-//! with at most six fraction digits, which give the same text either way.
+//! Parsing takes the grammar of `number.zig` and also `nan`, `inf`, and `infinity` in any case, as
+//! C, Python, and Rust print them. Every value is correctly rounded: by Clinger's fast path, by
+//! Eisel and Lemire's algorithm, or else by `std.fmt.parseFloat`. Formatting gives Ryu's digits,
+//! found by Giulietti's Schubfach algorithm where no exponent is written.
 
 const std = @import("std");
 
 pub const Error = error{ InvalidValue, Overflow };
 
-/// Bytes `format` may write.
-pub const MAX_BYTES = 32;
+pub const MAX_BYTES = std.fmt.float.min_buffer_size;
 
 const POW10 = blk: {
     var table: [23]f64 = undefined;
@@ -29,166 +22,194 @@ const POW10 = blk: {
     break :blk table;
 };
 const MAX_EXACT: u64 = 1 << 53;
-/// Fraction digits the fast path tries before Ryu: instruments write m/z and intensities with at
-/// most six, and a value converted from `f32` has more and goes straight to Ryu.
-const MAX_FAST_FRACTION = 6;
+const MAX_DIGITS = 19;
 
-/// Parses one whole token; white space is not trimmed.
+pub fn scan(bytes: []const u8, start: usize) ?struct { value: f64, end: usize } {
+    var at = start;
+    const signed = at < bytes.len and bytes[at] < '.' and (bytes[at] == '-' or bytes[at] == '+');
+    if (signed) at += 1;
+    var number: u64 = 0;
+    const first = at;
+    at = takeDigits(bytes, first, &number);
+    var digits = at - first;
+    var fraction: usize = 0;
+    if (at < bytes.len and bytes[at] == '.') {
+        const point = at;
+        at = takeDigits(bytes, point + 1, &number);
+        fraction = at - point - 1;
+        digits += fraction;
+    }
+    if (digits == 0 or digits > MAX_DIGITS) return null;
+    const value = if (at < bytes.len and bytes[at] | 0x20 == 'e') scaled: {
+        var exponent: u64 = 0;
+        const sign = at + 1;
+        const negative = sign < bytes.len and bytes[sign] == '-';
+        const from = sign + @intFromBool(negative or (sign < bytes.len and bytes[sign] == '+'));
+        at = takeDigits(bytes, from, &exponent);
+        if (at == from or at - from > 4) return null;
+        const power = if (negative) -@as(i32, @intCast(exponent)) else @as(i32, @intCast(exponent));
+        break :scaled timesPowerOfTen(number, power - @as(i32, @intCast(fraction))) orelse return null;
+    } else quotient(number, fraction);
+    return .{ .value = if (signed and bytes[start] == '-') -value else value, .end = at };
+}
+
+fn timesPowerOfTen(number: u64, power: i32) ?f64 {
+    if (power <= 0 and power >= -MAX_DIGITS) return quotient(number, @intCast(-power));
+    if (number > MAX_EXACT or @abs(power) >= POW10.len) return null;
+    const value: f64 = @floatFromInt(number);
+    return if (power < 0) value / POW10[@intCast(-power)] else value * POW10[@intCast(power)];
+}
+
+fn takeDigits(bytes: []const u8, start: usize, number: *u64) usize {
+    const powers = comptime powers: {
+        var table: [9]u64 = undefined;
+        for (&table, 0..) |*entry, i| entry.* = std.math.pow(u64, 10, i);
+        break :powers table;
+    };
+    var at = start;
+    while (bytes.len - at >= 8) {
+        const word = std.mem.readInt(u64, bytes[at..][0..8], .little);
+        const other = ((word +% 0x4646464646464646) | (word -% 0x3030303030303030)) & 0x8080808080808080;
+        const count = @ctz(other) / 8;
+        if (count == 0) return at;
+        var value = (word & 0x0f0f0f0f0f0f0f0f) << @intCast(64 - 8 * @as(u7, count));
+        value = (value *% (10 << 8 | 1) >> 8) & 0x00ff00ff00ff00ff;
+        value = (value *% (100 << 16 | 1) >> 16) & 0x0000ffff0000ffff;
+        value = value *% (10_000 << 32 | 1) >> 32;
+        number.* = number.* *% powers[count] +% value;
+        at += count;
+        if (count < 8) return at;
+    }
+    while (at < bytes.len and std.ascii.isDigit(bytes[at])) : (at += 1) number.* = number.* *% 10 +% (bytes[at] - '0');
+    return at;
+}
+
+fn quotient(number: u64, fraction: usize) f64 {
+    if (number <= MAX_EXACT) return @as(f64, @floatFromInt(number)) / POW10[fraction];
+    const shift: u6 = @intCast(@clz(number));
+    const reciprocal = RECIPROCALS[fraction];
+    const first = @as(u128, number << shift) * @as(u64, @truncate(reciprocal >> 64));
+    var high: u64 = @truncate(first >> 64);
+    var low: u64 = @truncate(first);
+    if (high & 0x1ff == 0x1ff) {
+        const second: u64 = @truncate((@as(u128, number << shift) * @as(u64, @truncate(reciprocal))) >> 64);
+        low, const carry = @addWithOverflow(low, second);
+        high += carry;
+    }
+    const top: u6 = @intCast(high >> 63);
+    const drop = top + 9;
+    var bits = high >> drop;
+    if (low <= 1 and fraction <= 4 and bits & 3 == 1 and bits << drop == high) bits -= 1;
+    bits = (bits + (bits & 1)) >> 1;
+    const exponent = @as(u64, 1023 + 63) + top - shift - (fraction * 217706 + 0xffff) / 0x10000;
+    return @bitCast(((exponent - 1) << 52) + bits);
+}
+
+const RECIPROCALS = blk: {
+    @setEvalBranchQuota(10_000);
+    var table: [MAX_DIGITS + 1]u128 = undefined;
+    for (&table, 0..) |*entry, n| {
+        const power = std.math.pow(u128, 5, n);
+        const bits = 128 - @clz(power - 1);
+        entry.* = if (n == 0) 1 << 127 else @intCast((@as(u256, 1) << (127 + bits)) / power + 1);
+    }
+    break :blk table;
+};
+
 pub fn parse(token: []const u8) Error!f64 {
-    if (token.len == 0) return error.InvalidValue;
-    var position: usize = 0;
-    var negative = false;
-    if (token[0] == '+' or token[0] == '-') {
-        negative = token[0] == '-';
-        position = 1;
-    }
-    var mantissa: u64 = 0;
-    var digits: usize = 0; // significant digits kept in `mantissa`
-    var seen: usize = 0; // digits of any kind
-    var exponent: i32 = 0;
-    var truncated = false;
-    while (position < token.len and isDigit(token[position])) : (position += 1) {
-        seen += 1;
-        const digit = token[position] - '0';
-        if (digits == 0 and digit == 0) continue;
-        if (digits < 19) {
-            mantissa = mantissa * 10 + digit;
-            digits += 1;
-        } else {
-            exponent += 1;
-            truncated = truncated or digit != 0;
-        }
-    }
-    if (position < token.len and token[position] == '.') {
-        position += 1;
-        while (position < token.len and isDigit(token[position])) : (position += 1) {
-            seen += 1;
-            const digit = token[position] - '0';
-            if (digits == 0 and digit == 0) {
-                exponent -= 1;
-                continue;
-            }
-            if (digits < 19) {
-                mantissa = mantissa * 10 + digit;
-                digits += 1;
-                exponent -= 1;
-            } else truncated = truncated or digit != 0;
-        }
-    }
-    if (seen == 0) return special(token, negative);
-    if (position < token.len and (token[position] == 'e' or token[position] == 'E')) {
-        position += 1;
-        var exponent_negative = false;
-        if (position < token.len and (token[position] == '+' or token[position] == '-')) {
-            exponent_negative = token[position] == '-';
-            position += 1;
-        }
-        const start = position;
-        var written: i32 = 0;
-        while (position < token.len and isDigit(token[position])) : (position += 1) {
-            if (written < 100_000) written = written * 10 + (token[position] - '0') else truncated = true;
-        }
-        if (position == start) return error.InvalidValue;
-        exponent += if (exponent_negative) -written else written;
-    }
-    if (position != token.len) return error.InvalidValue;
-    if (!truncated and mantissa <= MAX_EXACT and exponent >= -22 and exponent <= 22) {
-        var value: f64 = @floatFromInt(mantissa);
-        value = if (exponent < 0) value / POW10[@intCast(-exponent)] else value * POW10[@intCast(exponent)];
-        return if (negative) -value else value;
-    }
+    if (scan(token, 0)) |number| if (number.end == token.len) return number.value;
+    if (std.mem.indexOfAny(u8, token, "_xX") != null) return error.InvalidValue;
     const value = std.fmt.parseFloat(f64, token) catch return error.InvalidValue;
-    if (!std.math.isFinite(value)) return error.Overflow;
+    if (std.math.isInf(value) and std.mem.indexOfAny(u8, token, "nN") == null) return error.Overflow;
     return value;
 }
 
-fn special(token: []const u8, negative: bool) Error!f64 {
-    const word = if (token[0] == '+' or token[0] == '-') token[1..] else token;
-    if (std.ascii.eqlIgnoreCase(word, "nan")) return std.math.nan(f64);
-    if (std.ascii.eqlIgnoreCase(word, "inf") or std.ascii.eqlIgnoreCase(word, "infinity"))
-        return if (negative) -std.math.inf(f64) else std.math.inf(f64);
-    return error.InvalidValue;
-}
-
-inline fn isDigit(byte: u8) bool {
-    return byte -% '0' < 10;
-}
-
-/// Writes the shortest decimal that reads back to `value`; `value` must be finite.
 pub fn format(buffer: *[MAX_BYTES]u8, value: f64) []const u8 {
     std.debug.assert(std.math.isFinite(value));
     const magnitude = @abs(value);
-    if (magnitude == 0) return if (std.math.signbit(value)) "-0" else "0";
-    if (magnitude >= 1e-5 and magnitude < 1e16) if (shortest(buffer, value, magnitude)) |text| return text;
-    // Ryu needs room for its longest form; the text it gives here fits MAX_BYTES.
-    var full: [std.fmt.float.bufferSize(.decimal, f64)]u8 = undefined;
-    const mode: std.fmt.float.Mode = if (magnitude < 1e-5 or magnitude >= 1e16) .scientific else .decimal;
-    const text = std.fmt.float.render(&full, value, .{ .mode = mode }) catch unreachable;
-    @memcpy(buffer[0..text.len], text);
-    return buffer[0..text.len];
+    if (magnitude >= 1e-5 and magnitude < 1e16) return render(buffer, value < 0, shortest(magnitude));
+    if (magnitude == 0) {
+        const text = if (std.math.signbit(value)) "-0" else "0";
+        @memcpy(buffer[0..text.len], text);
+        return buffer[0..text.len];
+    }
+    return std.fmt.float.render(buffer, value, .{ .mode = .scientific }) catch unreachable;
 }
 
-// Tries each fraction-digit count; a candidate is the integer nearest `magnitude * 10^k` or one of
-// its neighbours, accepted when exactly one of them converts back to `magnitude`.
-fn shortest(buffer: *[MAX_BYTES]u8, value: f64, magnitude: f64) ?[]const u8 {
-    var k: usize = 0;
-    while (k <= MAX_FAST_FRACTION) : (k += 1) {
-        const scaled = magnitude * POW10[k];
-        if (scaled >= @as(f64, @floatFromInt(MAX_EXACT - 1))) return null;
-        const rounded = @round(scaled);
-        // A k-digit decimal that reads back to `magnitude` lies within 1.5 ulps of `scaled` (half an
-        // ulp of `magnitude` times 10^k, and the multiplication's half ulp), so unless `scaled` is
-        // that close to an integer no candidate can pass and the divisions are skipped.
-        if (@abs(scaled - rounded) > scaled * 0x1p-50) continue;
-        const nearest: u64 = @intFromFloat(rounded);
-        var found: ?u64 = null;
-        var count: usize = 0;
-        for ([_]u64{ nearest -| 1, nearest, nearest + 1 }, 0..) |candidate, index| {
-            if (index == 0 and nearest == 0) continue;
-            if (@as(f64, @floatFromInt(candidate)) / POW10[k] == magnitude) {
-                found = candidate;
-                count += 1;
-            }
-        }
-        if (count > 1) return null;
-        if (found) |digits| return render(buffer, std.math.signbit(value), digits, k);
-    }
-    return null;
+const Decimal = struct { digits: u64, exponent: i32 };
+
+fn shortest(magnitude: f64) Decimal {
+    const bits: u64 = @bitCast(magnitude);
+    const significand = bits & (1 << 52) - 1 | 1 << 52;
+    const exponent = @as(i32, @intCast(bits >> 52)) - 1075;
+    const power = exponent * 1262611 >> 22;
+    const shift: u6 = @intCast(exponent + (-power * 1741647 >> 19) + 1);
+    const scale = POWERS_OF_TEN[@intCast(-power)];
+    const lower = scaled(scale, (4 * significand - 2) << shift);
+    const middle = scaled(scale, (4 * significand) << shift);
+    const upper = scaled(scale, (4 * significand + 2) << shift);
+    const digits = middle / 4;
+    const tens = digits / 10;
+    const down = lower <= 40 * tens;
+    const up = 40 * tens + 40 <= upper;
+    if (down != up) return .{ .digits = tens + @intFromBool(up), .exponent = power + 1 };
+    const below = lower <= 4 * digits;
+    const above = 4 * digits + 4 <= upper;
+    if (below != above) return .{ .digits = digits + @intFromBool(above), .exponent = power };
+    const half = 4 * digits + 2;
+    return .{ .digits = digits + @intFromBool(middle > half or (middle == half and digits & 1 == 1)), .exponent = power };
 }
 
-fn render(buffer: *[MAX_BYTES]u8, negative: bool, digits: u64, fraction: usize) []const u8 {
-    var text: [20]u8 = undefined;
-    var len: usize = 0;
-    var rest = digits;
-    while (true) {
-        text[text.len - 1 - len] = @intCast('0' + rest % 10);
-        len += 1;
-        rest /= 10;
-        if (rest == 0) break;
+fn scaled(power: u64, number: u64) u64 {
+    const product = @as(u128, power) * number;
+    return @as(u64, @truncate(product >> 64)) | @intFromBool(@as(u64, @truncate(product)) != 0);
+}
+
+const POWERS_OF_TEN = blk: {
+    var table: [22]u64 = undefined;
+    for (&table, 0..) |*entry, n| {
+        const power = std.math.pow(u64, 5, n);
+        entry.* = power << @clz(power);
     }
-    const written = text[text.len - len ..];
-    var out: usize = 0;
-    if (negative) {
-        buffer[0] = '-';
-        out = 1;
+    break :blk table;
+};
+
+fn render(buffer: *[MAX_BYTES]u8, negative: bool, decimal: Decimal) []const u8 {
+    var field: [48]u8 = @splat('0');
+    const rest = decimal.digits % 10_000_000_000_000_000;
+    field[0] += @intCast(decimal.digits / 10_000_000_000_000_000);
+    const high = eightDigits(@intCast(rest / 100_000_000));
+    const low = eightDigits(@intCast(rest % 100_000_000));
+    std.mem.writeInt(u64, field[1..9], high | ZEROS, .little);
+    std.mem.writeInt(u64, field[9..17], low | ZEROS, .little);
+    const first = if (field[0] != '0') 0 else if (high != 0) 1 + @ctz(high) / 8 else 9 + @as(usize, @ctz(low) / 8);
+    const last = if (low != 0) 17 - @as(usize, @clz(low) / 8) else 9 - @as(usize, @clz(high) / 8);
+    const point: usize = @intCast(@max(0, 17 + decimal.exponent));
+    buffer[0] = '-';
+    var len: usize = @intFromBool(negative);
+    if (first < point) {
+        buffer[len..][0..16].* = field[first..][0..16].*;
+        len += point - first;
+        if (last <= point) return buffer[0..len];
+        buffer[len] = '.';
+        buffer[len + 1 ..][0..24].* = field[point..][0..24].*;
+        return buffer[0 .. len + 1 + last - point];
     }
-    if (fraction == 0) {
-        @memcpy(buffer[out..][0..len], written);
-        return buffer[0 .. out + len];
-    }
-    if (len > fraction) {
-        const whole = len - fraction;
-        @memcpy(buffer[out..][0..whole], written[0..whole]);
-        buffer[out + whole] = '.';
-        @memcpy(buffer[out + whole + 1 ..][0..fraction], written[whole..]);
-        return buffer[0 .. out + len + 1];
-    }
-    buffer[out] = '0';
-    buffer[out + 1] = '.';
-    const zeros = fraction - len;
-    @memset(buffer[out + 2 ..][0..zeros], '0');
-    @memcpy(buffer[out + 2 + zeros ..][0..len], written);
-    return buffer[0 .. out + 2 + fraction];
+    const zeros: usize = @intCast(@as(i32, @intCast(first)) - 17 - decimal.exponent);
+    buffer[len..][0..8].* = "0.000000".*;
+    len += 2 + zeros;
+    buffer[len..][0..24].* = field[first..][0..24].*;
+    return buffer[0 .. len + last - first];
+}
+
+const ZEROS: u64 = 0x3030303030303030;
+
+fn eightDigits(number: u32) u64 {
+    const fours = @as(u64, number / 10_000) | @as(u64, number % 10_000) << 32;
+    const hundreds = (fours * 10486 >> 20) & 0x7f0000007f;
+    const pairs = hundreds | (fours - hundreds * 100) << 16;
+    const tens = (pairs * 103 >> 10) & 0x000f000f000f000f;
+    return tens | (pairs - tens * 10) << 8;
 }
 
 // --- Tests ---
@@ -211,19 +232,17 @@ fn expectSameAsStd(value: f64) !void {
 }
 
 test "[edge] - [MGF decimal]: the fast path's edges read as std.fmt.parseFloat reads them" {
-    // The exact-integer bound (2^53 and one past it), the exact powers of ten (22 and 23, both
-    // signs), 19 kept digits with a nonzero digit dropped and with only zeros dropped.
-    const tokens = [_][]const u8{
+    const exact = [_][]const u8{
         "9007199254740992",        "9007199254740993",       "1e22",                "1e23",
         "1e-22",                   "1e-23",                  "4.5e22",              "123456789012345678901",
         "123456789012345678900",   "1234567890123456789000", "0.1",                 "-0",
-        "0.000000000000000000001", "9007199254740991e-22",   "9007199254740991e22",
-        // One past the exact bound, and powers of ten one past the exact ones, where a fast path
-        // would round twice.
-        "9007199254740993e-16",
-        "9007199254740993e-22",    "3e23",                   "7e-23",
+        "0.000000000000000000001", "9007199254740991e-22",   "9007199254740991e22", "1e00005",
+        "12E-00003",               "+0e99999",               "-1.5e+3",             "15e-1",
     };
-    for (tokens) |token| {
+    const rounded_once = [_][]const u8{ "9007199254740993e-16", "9007199254740993e-22", "3e23", "7e-23" };
+    const halfway = [_][]const u8{ "11434813401807437", "4662160845133608.5", "3345816927885109.25", "2004542639311943.125", "802310500377625.5625" };
+    const carried = [_][]const u8{ "51547528168350668.00", "347756220217675232.0", "33141291687781558.0" };
+    for (exact ++ rounded_once ++ halfway ++ carried) |token| {
         const expected = try std.fmt.parseFloat(f64, token);
         try std.testing.expectEqual(@as(u64, @bitCast(expected)), @as(u64, @bitCast(try parse(token))));
     }
@@ -232,9 +251,12 @@ test "[edge] - [MGF decimal]: the fast path's edges read as std.fmt.parseFloat r
 test "[property] - [MGF decimal]: formats every value as Ryu does and reads it back" {
     var prng = std.Random.DefaultPrng.init(0x6d67_6600);
     const random = prng.random();
+    for (0..80) |i| {
+        const power: u64 = @bitCast(std.math.ldexp(@as(f64, 1), @as(i32, @intCast(i)) - 20));
+        for ([_]u64{ power - 1, power, power + 1 }) |bits| try expectSameAsStd(@bitCast(bits));
+    }
     for ([_]f64{ 1, 0.1, 0.5, 120000, 1834.12, 445.12, 1234.5678901234567, 1e-5, 9.999999999999999e15, 1e16, 1e-7, 5e-324, 1.7976931348623157e308, 0.30000000000000004, 2.2250738585072014e-308, -0.0, 0.0, 123456789012345.6 }) |value| try expectSameAsStd(value);
     for (0..200_000) |_| {
-        // Any finite double, short decimals as instruments write them, and integers.
         const bits = random.int(u64);
         const any: f64 = @bitCast(bits);
         if (std.math.isFinite(any)) try expectSameAsStd(any);
@@ -251,7 +273,6 @@ test "[property] - [MGF decimal]: parses as std.fmt.parseFloat does, in one pass
     const random = prng.random();
     var buffer: [64]u8 = undefined;
     for (0..200_000) |_| {
-        // Random digit strings with a point and an exponent, beyond the fast path too.
         var len: usize = 0;
         if (random.boolean()) {
             buffer[0] = '-';
@@ -297,10 +318,9 @@ test "[unit] - [MGF decimal]: parses the special spellings and refuses others" {
     try std.testing.expectEqual(@as(f64, 5), try parse("5."));
     try std.testing.expectEqual(@as(f64, 100), try parse("+1e2"));
     try std.testing.expect(std.math.signbit(try parse("-0")));
-    for ([_][]const u8{ "", "+", ".", "e5", "1e", "1e+", "100,5", "1_000", "0x10", "1.2.3", "nanx", "in", "--1", "1 " }) |token|
+    for ([_][]const u8{ "", "+", ".", "+.", "e5", "1e", "1e+", "1e5.", "1ee5", "100,5", "1_000", "0x10", "1.2.3", "nanx", "in", "--1", "1 " }) |token|
         try std.testing.expectError(error.InvalidValue, parse(token));
     try std.testing.expectError(error.Overflow, parse("1e400"));
-    // An exponent too long to hold, after many fraction zeros, still overflows.
     const zeros = 123_455;
     const long = try std.testing.allocator.alloc(u8, 2 + zeros + 1 + 8);
     defer std.testing.allocator.free(long);

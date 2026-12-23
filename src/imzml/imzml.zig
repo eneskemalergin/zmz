@@ -1,8 +1,6 @@
-//! Exposes the public imzML library API. An imzML data set is two files: an mzML document, which
-//! `zmz.mzml` reads and writes, and a binary file that holds the arrays. This namespace reads the
-//! imaging parameters of the document's nodes as typed values, reads arrays from the binary file
-//! (`Ibd`), reads a pair forward (`Reader`), finds spectra by pixel (`IndexedReader`), and writes a
-//! pair (`Writer`).
+//! The imzML API. A data set is two files: an mzML document, which `zmz.mzml` reads and writes, and
+//! a binary file that holds the arrays. Here are the document's imaging parameters, the binary
+//! file, a forward reader, lookups by pixel, and a writer.
 
 const parameters = @import("parameters.zig");
 

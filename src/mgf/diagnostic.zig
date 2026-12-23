@@ -1,19 +1,27 @@
-//! A saved MGF failure: values only, valid after the reader, block, writer, or index that saved it
-//! is gone. IDs are shared with every format (`diagnostic_id.zig`); a line number counts from 1 and
-//! a byte offset from the start of the input.
+//! What an MGF failure saves: plain values, valid after what saved them is gone. A line number
+//! counts from 1, and a byte offset from the start of the input.
 
 const std = @import("std");
+const diagnostic_id = @import("../diagnostic_id.zig");
+const Gzip = @import("../binary/zlib.zig").gzip.Decompressor;
 
 const Diagnostic = @This();
 
-pub const Id = @import("../diagnostic_id.zig").Id;
+pub const Id = diagnostic_id.Id;
 
-/// What was being done when it failed.
 pub const Operation = enum { read, interpret, write, index };
 
-pub const Limit = enum { line_bytes, block_bytes, lines, header_bytes, records, index_bytes };
+pub const Limit = enum {
+    line_bytes,
+    block_bytes,
+    lines,
+    header_bytes,
+    records,
+    index_bytes,
+    id_search,
+    decompressed_bytes,
+};
 
-/// The value an accessor was reading.
 pub const Field = enum { pepmass, charge, rtinseconds, scans, peak };
 
 pub const Detail = union(enum) {
@@ -25,13 +33,10 @@ pub const Detail = union(enum) {
 id: Id,
 code: anyerror,
 operation: Operation,
-/// The line the failure is on, when it is on one.
 line: ?u64 = null,
-/// The byte offset of that line's start.
 offset: ?u64 = null,
 detail: Detail = .none,
 
-/// The ID for an error zmz.mgf returns.
 pub fn idOf(code: anyerror) Id {
     return switch (code) {
         error.OutOfMemory => .out_of_memory,
@@ -49,6 +54,21 @@ pub fn idOf(code: anyerror) Id {
         error.UnsupportedEncoding => .xml_encoding_unavailable,
         error.Canceled => .canceled,
         else => .io_failed,
+    };
+}
+
+pub fn ofGzip(gzip: ?*const Gzip, line: u64, offset: u64) ?Diagnostic {
+    const source = gzip orelse return null;
+    const cause = source.failure() orelse return null;
+    if (cause == error.ReadFailed) return null;
+    const capped = cause == error.LimitExceeded;
+    return .{
+        .id = if (capped) .limit_exceeded else .input_decompression_failed,
+        .code = cause,
+        .operation = .read,
+        .line = line,
+        .offset = offset,
+        .detail = if (capped) .{ .limit = .{ .name = .decompressed_bytes, .maximum = source.options.?.output_bytes } } else .none,
     };
 }
 

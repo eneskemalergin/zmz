@@ -1,22 +1,31 @@
-//! Implements forward mzML reading and the private fragment operations used by indexing.
+//! Reads mzML forward: the header, then records or items, whose arrays it keeps as text, decodes,
+//! or skips. The indexed reader parses single records with it, from their own bytes behind the
+//! opening tags of their ancestors.
 //!
-//! `Limits`, `Payload`, `Selection`, `ArraySelector`, and `Options` reach callers through
-//! `StreamReader`; everything else here serves the readers only.
+//! A header lasts as long as the engine, a record until the next one is read. Caller code runs
+//! inside a call (the selection, the input, the allocator), so `active` marks one in progress and a
+//! call made back is refused. An array's text is decoded before it counts as read, so errors keep
+//! the order of the text.
+//!
+//! Internal, but for `Limits`, `Payload`, `Selection`, `ArraySelector`, and `Options`, which reach
+//! callers through `StreamReader`.
 
 const std = @import("std");
-const Arena = @import("arena.zig");
+const text_table = @import("../../text_table.zig");
+const TextTable = text_table.TextTable;
 const cv = @import("../../cv/source.zig");
 const encoding = @import("../../binary/encoding.zig");
+const zlib = @import("../../binary/zlib.zig");
 const xml = @import("../../xml/mzml_adapter.zig");
 const model = @import("../model.zig");
 const schema = @import("../schema.zig");
 const owned = @import("../owned.zig");
 const DecodedArrays = @import("../decoded_arrays.zig");
 const Diagnostic = @import("../diagnostic.zig");
+const Arena = @import("arena.zig");
 
 const Engine = @This();
 
-/// Byte limits count stored slices, excluding allocator bookkeeping and scratch capacity.
 pub const Limits = struct {
     attributes: usize = 64,
     attribute_bytes: usize = 1024 * 1024,
@@ -24,47 +33,30 @@ pub const Limits = struct {
     record_bytes: usize = 256 * 1024 * 1024,
     nodes: usize = 100_000,
     list_entries: usize = 100_000,
-    /// Also bounds the text of the index's offset, `indexListOffset`, and `fileChecksum` elements.
+    group_params: usize = 1_000,
     binary_text_bytes: usize = 256 * 1024 * 1024,
 };
 
-/// Whether ordinary reads keep each array's binary text; other XML is always kept.
 pub const Payload = enum { retain, skip };
 
-/// What a selection callback sees. Every slice borrows only for the call.
 pub const Selection = struct {
-    /// The `binaryDataArray` for select, the record for `select_record`: its attributes and the
-    /// unexpanded parameters read so far, without text. For `select_record`, also the children
-    /// read so far, each complete, in source order.
     node: model.Node,
-    /// Zero-based array position within the record; zero for `select_record`.
     position: usize = 0,
-    /// The header's parameter groups, for lookups such as `node.parameter`.
     groups: []const cv.Group,
 };
 
-/// Chooses arrays after their leading parameters and before their binary text.
-/// Keep `user_data` valid while reading. Reentering the reader, or reusing the decoded output it
-/// fills, returns `InvalidState` and leaves the read in progress unharmed. A returned error
-/// fails the read with a diagnostic. Later checks can still fail a selected array.
 pub const ArraySelector = struct {
     user_data: ?*anyopaque = null,
     select: *const fn (?*anyopaque, Selection) model.MetadataError!Payload,
-    /// Called once before the array list, only for a record that has one. Returning skip skips
-    /// every array without calling select. It sees the children before the array list, such as
-    /// the precursors; neither callback sees later parameters or children, and selection never
-    /// removes metadata.
     select_record: ?*const fn (?*anyopaque, Selection) model.MetadataError!Payload = null,
 };
 
 pub const Options = struct {
     limits: Limits = .{},
     payload: Payload = .retain,
-    /// Chooses the arrays whose text ordinary reads keep (with payload retain) or whose
-    /// values decoded reads decode.
     array_selector: ?ArraySelector = null,
-    /// Retains the index trailer within header limits for `StreamReader.indexTrailer()`.
     retain_index: bool = false,
+    gzip: ?*zlib.gzip.Decompressor = null,
 };
 
 pub const Error = xml.Error || model.MetadataError || DecodedArrays.Error || std.mem.Allocator.Error || error{
@@ -82,10 +74,9 @@ header_store: Storage,
 record_store: Storage,
 header: model.Header = undefined,
 header_ready: bool = false,
-// The groups that references in records resolve against, and each unique ID's position in
-// them (REPEATED_ID for a repeated ID), built once per groups slice.
 reference_groups: []const cv.Group = &.{},
-group_positions: std.StringHashMapUnmanaged(usize) = .empty,
+group_ids: TextTable = .{},
+group_positions: std.ArrayList(usize) = .empty,
 group_positions_of: []const cv.Group = &.{},
 done: bool = false,
 failure: ?Diagnostic = null,
@@ -99,7 +90,6 @@ list_scopes: [2]?Scope = .{ null, null },
 child_scratch: std.ArrayList(model.Node) = .empty,
 param_scratch: std.ArrayList(cv.Entry) = .empty,
 decoded_arrays: ?*DecodedArrays = null,
-// The in-scope namespace declarations built for one scope and storage (scopeDeclarations).
 scope_declarations: struct {
     storage: ?*const Storage = null,
     resets: usize = 0,
@@ -107,20 +97,19 @@ scope_declarations: struct {
     attributes: []const model.Attribute = &.{},
 } = .{},
 record_default_length: ?usize = null,
-// The current binaryDataArray's encodedLength, a size hint for its retained text.
 encoded_length: ?usize = null,
-// A call is in progress. Caller code runs inside it (selection callbacks, the input reader,
-// the allocator); reentering would reset storage the parse still uses.
 active: bool = false,
 decode_binary: bool = false,
 fragment_ancestors: ?xml.Ancestors = null,
 
 pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader, options: Options) xml.InitError!Engine {
     if (options.limits.nodes == 0 or options.limits.list_entries == 0) return error.InvalidOptions;
+    var kept = options;
+    kept.gzip = zlib.gzip.Decompressor.behind(input, options.gzip);
     return .{
         .allocator = allocator,
         .cursor = try xml.Cursor.init(allocator, input, options.limits.attributes, options.limits.attribute_bytes),
-        .options = options,
+        .options = kept,
         .header_store = Storage.init(allocator, options.limits.header_bytes),
         .record_store = Storage.init(allocator, options.limits.record_bytes),
     };
@@ -130,6 +119,7 @@ pub fn deinit(self: *Engine) void {
     self.cursor.deinit();
     self.child_scratch.deinit(self.allocator);
     self.param_scratch.deinit(self.allocator);
+    self.group_ids.deinit(self.allocator);
     self.group_positions.deinit(self.allocator);
     self.header_store.arena.deinit();
     self.record_store.arena.deinit();
@@ -217,8 +207,6 @@ fn nextTreeRecord(self: *Engine) Error!?model.Record {
     return self.nextRecordFor(.tree);
 }
 
-// Reads the next item or record, decoding its arrays into output; results become visible
-// only once the record completes.
 fn nextDecoded(self: *Engine, comptime T: type, comptime next: fn (*Engine) Error!?T, output: *DecodedArrays) Error!?T {
     if (output.busy) return error.InvalidState;
     output.reset();
@@ -233,7 +221,6 @@ fn nextDecoded(self: *Engine, comptime T: type, comptime next: fn (*Engine) Erro
     return value;
 }
 
-// A parsed spectrum or chromatogram node, whose id the parser has checked.
 fn recordOf(self: *Engine, node: model.Node) Error!model.Record {
     return .{
         .node = node,
@@ -256,7 +243,9 @@ fn fail(self: *Engine, err: FragmentError, operation: Diagnostic.Operation) void
 fn capture(self: *Engine, err: FragmentError, stage: Diagnostic.Stage, detail: Diagnostic.Detail) void {
     if (self.failure != null) return;
     var report = Diagnostic.init(err, .read_record, stage, detail);
-    if (self.cursor.failure != null) {
+    if (Diagnostic.ofGzip(self.options.gzip, err, .read_record)) |found| {
+        report = found;
+    } else if (self.cursor.failure != null) {
         report = Diagnostic.init(err, .read_record, .xml, Diagnostic.xmlDetail(&self.cursor));
     } else if (self.decoded_arrays != null and self.decoded_arrays.?.failure != null) {
         const decoded = self.decoded_arrays.?.failure.?;
@@ -284,6 +273,12 @@ fn attributeError(self: *Engine, err: Error, attribute: Diagnostic.Attribute) Er
     return err;
 }
 
+fn arrayError(self: *Engine, err: Error) Error!noreturn {
+    self.capture(err, .array, .none);
+    self.failure.?.element = .binary_data_array;
+    return err;
+}
+
 fn integerAttribute(self: *Engine, node: model.Node, attribute: Diagnostic.Attribute) Error!?usize {
     const value = node.attribute(attribute.xmlName()) orelse return null;
     return cv.parseInteger(usize, value) catch |err| return try self.attributeError(err, attribute);
@@ -291,95 +286,118 @@ fn integerAttribute(self: *Engine, node: model.Node, attribute: Diagnostic.Attri
 
 fn readHeaderInner(self: *Engine) Error!void {
     try self.cursor.advance(false);
-    var indexed = false;
-    if (try self.kind() == .indexed_mzml) {
-        indexed = true;
-        self.scopes[self.scope_count] = try self.captureScope();
-        self.scope_count += 1;
+    const indexed = try self.kind() == .indexed_mzml;
+    if (indexed) {
+        try self.enterScope();
         try self.cursor.advance(false);
     }
     if (try self.kind() != .mzml) return error.InvalidStructure;
-    self.scopes[self.scope_count] = try self.captureScope();
-    self.scope_count += 1;
-    var document = try self.startNodeFor(&self.header_store, .mzml, true);
-    try self.cursor.advance(false);
-    const sections = schema.children(.mzml);
-    var seen = std.EnumSet(model.Kind).initEmpty();
-    var metadata: std.ArrayList(model.Node) = .empty;
-    defer metadata.deinit(self.allocator);
-    try metadata.ensureTotalCapacity(self.allocator, sections.len - 1);
-    var document_params: usize = 0;
-    var content: std.ArrayList(model.Content.Item) = .empty;
-    defer content.deinit(self.allocator);
-    while (true) {
-        const before = document_params;
-        const current = self.cursor.current orelse return error.UnexpectedEnd;
-        if (current.data != .start_element) return error.InvalidStructure;
-        if (self.paramKind(&current.data.start_element) != null and
-            metadata.items.len != 0 and content.items.len == 0)
-            try self.startContent(&content, document_params, metadata.items.len);
-        try self.parseParams(&self.header_store, true, &document_params);
-        if (content.items.len != 0 and document_params != before)
-            try content.append(self.allocator, .{ .params = document_params - before });
-        const kind_value = self.firstChildKind(.mzml, seen) orelse {
-            if (content.items.len == 0) try self.startContent(&content, document_params, metadata.items.len);
-            const fragment = try self.readXml(&self.header_store, true);
-            try content.append(self.allocator, .{ .xml = fragment });
-            try self.cursor.advance(false);
-            continue;
-        };
-        if (kind_value == .run) break;
-        seen.insert(kind_value);
-        try metadata.append(self.allocator, try self.parseNodeFor(&self.header_store, 1, true, self.options.payload, .tree));
-        if (content.items.len != 0) try content.append(self.allocator, .{ .children = 1 });
-    }
-    document.params = try self.header_store.copy(cv.Entry, self.param_scratch.items);
-    self.param_scratch.clearRetainingCapacity();
-    document.children = try self.header_store.copy(model.Node, metadata.items);
-    document.content = try saveContent(&self.header_store, content.items);
-    content.clearRetainingCapacity();
-    metadata.clearRetainingCapacity();
-    var run = try self.startNodeFor(&self.header_store, .run, true);
-    self.scopes[self.scope_count] = try self.captureScope();
-    self.scope_count += 1;
-    try self.cursor.advance(false);
-    var param_count: usize = 0;
-    while (true) {
-        const before = param_count;
-        const current = self.cursor.current orelse return error.UnexpectedEnd;
-        if (current.data == .start_element and self.paramKind(&current.data.start_element) != null and
-            metadata.items.len != 0 and content.items.len == 0)
-            try self.startContent(&content, param_count, metadata.items.len);
-        try self.parseParams(&self.header_store, true, &param_count);
-        if (content.items.len != 0 and param_count != before)
-            try content.append(self.allocator, .{ .params = param_count - before });
-        const event = self.cursor.current orelse return error.UnexpectedEnd;
-        if (event.data == .end_element) break;
-        const kind_value = self.childKind(.run);
-        if (kind_value != null and kind_value != .source_file_ref_list) break;
-        if (kind_value == .source_file_ref_list and metadata.items.len == 0) {
-            try metadata.append(self.allocator, try self.parseNodeFor(&self.header_store, 1, true, self.options.payload, .tree));
-            if (content.items.len != 0) try content.append(self.allocator, .{ .children = 1 });
-        } else {
-            if (content.items.len == 0) try self.startContent(&content, param_count, metadata.items.len);
-            try content.append(self.allocator, .{ .xml = try self.readXml(&self.header_store, true) });
-            try self.cursor.advance(false);
-        }
-    }
-    run.params = try self.header_store.copy(cv.Entry, self.param_scratch.items);
-    self.param_scratch.clearRetainingCapacity();
-    run.children = try self.header_store.copy(model.Node, metadata.items);
-    run.content = try saveContent(&self.header_store, content.items);
-    const group_list = document.child(.referenceable_param_group_list);
-    const group_nodes = if (group_list) |list| list.children else &.{};
+    const document = try self.readDocument();
+    const run = try self.readRun();
+    const group_nodes = if (document.child(.referenceable_param_group_list)) |list| list.children else &.{};
     const groups = try self.header_store.alloc(cv.Group, group_nodes.len);
     for (group_nodes, groups) |node, *group| {
+        if (node.params.len > self.options.limits.group_params)
+            return try self.limitError(.metadata, .group_params, self.options.limits.group_params, null);
         group.* = .{ .id = node.attribute("id") orelse return error.MissingAttribute, .entries = node.params };
     }
     self.header = .{ .document = document, .run = run, .namespace_uri = self.cursor.mzml_namespace, .groups = groups, .indexed = indexed };
     self.header_ready = true;
     self.reference_groups = groups;
     try self.openList();
+}
+
+fn enterScope(self: *Engine) Error!void {
+    self.scopes[self.scope_count] = try self.captureScope();
+    self.scope_count += 1;
+}
+
+fn readDocument(self: *Engine) Error!model.Node {
+    try self.enterScope();
+    var node: model.Node = .{ .kind = .mzml };
+    try self.startNodeFor(&node, &self.header_store, true);
+    try self.cursor.advance(false);
+    var parts: HeaderParts = .{};
+    defer parts.deinit(self.allocator);
+    try parts.children.ensureTotalCapacity(self.allocator, schema.children(.mzml).len - 1);
+    var seen = std.EnumSet(model.Kind).initEmpty();
+    while (true) {
+        const event = self.cursor.current orelse return error.UnexpectedEnd;
+        if (event.data != .start_element) return error.InvalidStructure;
+        try self.readHeaderParams(&parts);
+        const kind_value = self.firstChildKind(.mzml, seen) orelse {
+            try self.readHeaderXml(&parts);
+            continue;
+        };
+        if (kind_value == .run) break;
+        seen.insert(kind_value);
+        try self.readHeaderChild(&parts, kind_value);
+    }
+    try self.fillHeaderNode(&node, &parts);
+    return node;
+}
+
+fn readRun(self: *Engine) Error!model.Node {
+    var node: model.Node = .{ .kind = .run };
+    try self.startNodeFor(&node, &self.header_store, true);
+    try self.enterScope();
+    try self.cursor.advance(false);
+    var parts: HeaderParts = .{};
+    defer parts.deinit(self.allocator);
+    while (true) {
+        try self.readHeaderParams(&parts);
+        const event = self.cursor.current orelse return error.UnexpectedEnd;
+        if (event.data == .end_element) break;
+        const kind_value = self.childKind(.run);
+        if (kind_value != null and kind_value != .source_file_ref_list) break;
+        if (kind_value != null and parts.children.items.len == 0)
+            try self.readHeaderChild(&parts, .source_file_ref_list)
+        else
+            try self.readHeaderXml(&parts);
+    }
+    try self.fillHeaderNode(&node, &parts);
+    return node;
+}
+
+const HeaderParts = struct {
+    children: std.ArrayList(model.Node) = .empty,
+    params: usize = 0,
+    content: std.ArrayList(model.Content.Item) = .empty,
+
+    fn deinit(self: *HeaderParts, allocator: std.mem.Allocator) void {
+        self.children.deinit(allocator);
+        self.content.deinit(allocator);
+    }
+};
+
+fn readHeaderParams(self: *Engine, parts: *HeaderParts) Error!void {
+    const event = self.cursor.current orelse return error.UnexpectedEnd;
+    if (event.data == .start_element and self.paramKind(&event.data.start_element) != null and
+        parts.children.items.len != 0 and parts.content.items.len == 0)
+        try self.startContent(&parts.content, parts.params, parts.children.items.len);
+    const before = parts.params;
+    try self.parseParams(&self.header_store, true, &parts.params);
+    if (parts.content.items.len != 0 and parts.params != before)
+        try parts.content.append(self.allocator, .{ .params = parts.params - before });
+}
+
+fn readHeaderChild(self: *Engine, parts: *HeaderParts, kind_value: model.Kind) Error!void {
+    const child = try parts.children.addOne(self.allocator);
+    try self.parseNodeFor(child, &self.header_store, kind_value, 1, true, self.options.payload, .tree);
+    if (parts.content.items.len != 0) try parts.content.append(self.allocator, .{ .children = 1 });
+}
+
+fn readHeaderXml(self: *Engine, parts: *HeaderParts) Error!void {
+    if (parts.content.items.len == 0) try self.startContent(&parts.content, parts.params, parts.children.items.len);
+    try parts.content.append(self.allocator, .{ .xml = try self.readXml(&self.header_store, true) });
+    try self.cursor.advance(false);
+}
+
+fn fillHeaderNode(self: *Engine, node: *model.Node, parts: *const HeaderParts) Error!void {
+    node.params = try self.header_store.copy(cv.Entry, self.param_scratch.items);
+    self.param_scratch.clearRetainingCapacity();
+    node.children = try self.header_store.copy(model.Node, parts.children.items);
+    node.content = try saveContent(&self.header_store, parts.content.items);
 }
 
 fn openList(self: *Engine) Error!void {
@@ -394,7 +412,8 @@ fn openList(self: *Engine) Error!void {
         .chromatogram_list => if (self.header.chromatogram_list != null) return error.InvalidStructure else &self.header.chromatogram_list,
         else => return error.InvalidStructure,
     };
-    const node = try self.startNodeFor(&self.header_store, kind_value, true);
+    var node: model.Node = .{ .kind = kind_value };
+    try self.startNodeFor(&node, &self.header_store, true);
     slot.* = .{ .attributes = node.attributes, .declared_count = try self.integerAttribute(node, .count) };
     self.active_list = kind_value;
     self.position = .list_start;
@@ -421,7 +440,7 @@ fn nextItemInner(self: *Engine, comptime retention: Retention, comptime retain_x
                 self.position = .run;
                 return .list_end;
             }
-            _ = self.childKind(list_kind) orelse
+            const kind_value = self.childKind(list_kind) orelse
                 return .{ .xml = try self.readXml(&self.record_store, retain_xml) };
             const list = if (list_kind == .spectrum_list) &self.header.spectrum_list.? else &self.header.chromatogram_list.?;
             const ordinal = list.observed_count;
@@ -429,7 +448,8 @@ fn nextItemInner(self: *Engine, comptime retention: Retention, comptime retain_x
                 self.capture(err, .metadata, .none);
                 self.failure.?.record = .{ .kind = if (list_kind == .spectrum_list) .spectrum else .chromatogram, .ordinal = ordinal };
             }
-            const node = try self.parseNodeFor(&self.record_store, 1, false, self.options.payload, retention);
+            var node: model.Node = undefined;
+            try self.parseNodeFor(&node, &self.record_store, kind_value, 1, false, self.options.payload, retention);
             list.observed_count = std.math.add(usize, list.observed_count, 1) catch return error.LimitExceeded;
             return .{ .record = try self.recordOf(node) };
         },
@@ -461,6 +481,7 @@ fn nextItemInner(self: *Engine, comptime retention: Retention, comptime retain_x
         },
     };
     if (self.header.indexed and !self.options.retain_index) {
+        if (self.options.gzip) |gz| gz.finish() catch return error.ReadFailed;
         self.done = true;
         return null;
     }
@@ -468,7 +489,7 @@ fn nextItemInner(self: *Engine, comptime retention: Retention, comptime retain_x
     if (self.header.indexed) {
         inline for (.{ model.Kind.index_list, .index_list_offset, .file_checksum }, 0..) |expected, i| {
             if (try self.kind() != expected) return error.InvalidStructure;
-            self.index_trailer[i] = try self.parseNodeFor(&self.header_store, 1, true, self.options.payload, .tree);
+            try self.parseNodeFor(&self.index_trailer[i], &self.header_store, expected, 1, true, self.options.payload, .tree);
         }
         try self.consumeEnd(.indexed_mzml, true);
     }
@@ -478,10 +499,9 @@ fn nextItemInner(self: *Engine, comptime retention: Retention, comptime retain_x
 }
 
 fn consumeEnd(self: *Engine, kind_value: model.Kind, advance: bool) Error!void {
-    const event = self.cursor.current orelse return error.UnexpectedEnd;
-    if (event.data != .end_element or
-        !std.mem.eql(u8, event.data.end_element.name.expanded.local, kind_value.xmlName()))
-        return error.InvalidStructure;
+    const event = if (self.cursor.current) |*current| current else return error.UnexpectedEnd;
+    if (event.data != .end_element) return error.InvalidStructure;
+    std.debug.assert(std.mem.eql(u8, event.data.end_element.name.expanded.local, kind_value.xmlName()));
     if (kind_value == .run) self.header.run.end_offset = event.span.end;
     if (kind_value == .mzml) self.header.document.end_offset = event.span.end;
     if (advance) try self.cursor.advance(false);
@@ -495,7 +515,7 @@ fn knownKind(self: *Engine) ?model.Kind {
     const event = if (self.cursor.current) |*current| current else return null;
     if (event.data != .start_element) return null;
     const name = &event.data.start_element.name.expanded;
-    if (!std.mem.eql(u8, name.namespace_uri orelse "", self.cursor.mzml_namespace)) return null;
+    if (!self.cursor.isMzml(name)) return null;
     const value = schema.kindOf(name.local) orelse return null;
     self.current_kind = value;
     return value;
@@ -503,7 +523,8 @@ fn knownKind(self: *Engine) ?model.Kind {
 
 fn childKind(self: *Engine, parent: model.Kind) ?model.Kind {
     const value = self.knownKind() orelse return null;
-    return if (schema.CHILD_KINDS.get(parent).allowed.contains(value)) value else null;
+    if (!schema.CHILD_KINDS.get(parent).allowed.contains(value)) return null;
+    return value;
 }
 
 fn firstChildKind(self: *Engine, parent: model.Kind, seen: std.EnumSet(model.Kind)) ?model.Kind {
@@ -514,8 +535,6 @@ fn firstChildKind(self: *Engine, parent: model.Kind, seen: std.EnumSet(model.Kin
 
 // --- Indexed fragments ---
 
-// Returned records use the requested allocator; parser and list scratch remain owned by this
-// reader. No source bytes remain borrowed.
 pub fn readFragment(
     self: *Engine,
     allocator: std.mem.Allocator,
@@ -527,8 +546,6 @@ pub fn readFragment(
     reuse_ancestors: bool,
     expected: FragmentTarget,
 ) FragmentError!owned.Record {
-    // IndexedReader keeps a lookup reader that never reads a header, captures at most four
-    // ancestors, and looks up only spectra and chromatograms placed after their prefix.
     std.debug.assert(!self.header_ready and ancestors <= 4 and physical_start >= prefix_length);
     std.debug.assert(expected.kind == .spectrum or expected.kind == .chromatogram);
     try self.enter();
@@ -550,22 +567,22 @@ pub fn readFragment(
         self.record_store = Storage.init(self.allocator, self.options.limits.record_bytes);
     }
     errdefer |err| self.fail(err, .lookup_record);
-    try self.cursor.advance(false);
     for (0..if (reuse_ancestors) 0 else ancestors) |i| {
+        try self.cursor.advance(false);
         if ((self.cursor.current orelse return error.UnexpectedEnd).data != .start_element)
             return error.InvalidStructure;
         if (i + 1 == ancestors) self.fragment_ancestors = self.cursor.ancestors();
-        try self.cursor.advance(false);
     }
-    const kind_value = try self.kind();
+    self.cursor.advance(false) catch |err| try self.offsetFault(err);
     {
         errdefer |err| self.capture(err, .index, .none);
-        if (kind_value != expected.kind) return error.InvalidIndex;
+        if (self.knownKind() != expected.kind) return error.InvalidIndex;
         const start = self.cursor.current.?.data.start_element;
         const id = start.attributeRaw("id") orelse return try self.attributeError(error.MissingAttribute, .id);
         if (!std.mem.eql(u8, id.value, expected.id)) return error.InvalidIndex;
     }
-    var node = try self.parseNodeFor(&self.record_store, 1, complete, self.options.payload, .tree);
+    var node: model.Node = undefined;
+    try self.parseNodeFor(&node, &self.record_store, expected.kind, 1, complete, self.options.payload, .tree);
     if (complete) {
         for (0..ancestors) |_| {
             if ((self.cursor.current orelse return error.UnexpectedEnd).data != .end_element)
@@ -581,8 +598,17 @@ pub fn readFragment(
     return .{ .arena = arena, .value = record };
 }
 
-// Bytes start with the original indexed-wrapper opening, followed by the index offset, checksum,
-// wrapper closing tag, and EOF.
+fn offsetFault(self: *Engine, err: xml.Error) FragmentError!noreturn {
+    switch (err) {
+        error.InvalidEncoding => {},
+        error.InvalidXml => if (self.cursor.xml_rule != .unexpected_text and self.cursor.xml_rule != .mismatched_end_tag) return err,
+        else => return err,
+    }
+    self.failure = Diagnostic.init(error.InvalidIndex, .lookup_record, .index, Diagnostic.xmlDetail(&self.cursor));
+    self.failure.?.location = .{ .input_event = self.cursor.offset };
+    return error.InvalidIndex;
+}
+
 pub fn parseFooter(
     allocator: std.mem.Allocator,
     bytes: []const u8,
@@ -607,7 +633,7 @@ pub fn parseFooter(
     var nodes: [2]model.Node = .{ .{ .kind = .index_list_offset }, .{ .kind = .file_checksum } };
     for (&nodes) |*node| {
         if (try reader.kind() != node.kind) return error.InvalidStructure;
-        node.* = try reader.parseNodeFor(&reader.header_store, 1, true, reader.options.payload, .tree);
+        try reader.parseNodeFor(node, &reader.header_store, node.kind, 1, true, reader.options.payload, .tree);
         try shiftOffsets(node, physical_start - prefix_length);
     }
     try reader.consumeEnd(.indexed_mzml, true);
@@ -617,8 +643,6 @@ pub fn parseFooter(
     return .{ .arena = arena, .nodes = nodes };
 }
 
-// Locates a chromatogram-list opening after the final indexed spectrum. The caller supplies
-// original ancestors and source bytes; the cursor is left on no input.
 pub fn resumeFollowingList(
     self: *Engine,
     input: *std.Io.Reader,
@@ -626,13 +650,11 @@ pub fn resumeFollowingList(
     physical_start: u64,
     prefix_length: usize,
 ) FragmentError!void {
-    // openEmbedded calls this on its own reader, with the spectrum list open and its context.
     std.debug.assert(self.active_list == .spectrum_list and ancestors == self.scope_count + 1);
     std.debug.assert(physical_start >= prefix_length);
     const replacement = try xml.Cursor.init(self.allocator, input, self.options.limits.attributes, self.options.limits.attribute_bytes);
     self.cursor.deinit();
     self.cursor = replacement;
-    // The input is the caller's for this call only; the cursor must not keep it.
     defer self.cursor.detachFragment();
     errdefer |err| self.fail(err, .open_index);
     try self.cursor.advance(false);
@@ -640,7 +662,6 @@ pub fn resumeFollowingList(
         if ((self.cursor.current orelse return error.UnexpectedEnd).data != .start_element) return error.InvalidStructure;
         try self.cursor.advance(false);
     }
-    // The index promised a spectrum here and a chromatogram list after the spectra.
     if (try self.kind() != .spectrum) return error.InvalidIndex;
     var budget: usize = std.math.maxInt(usize);
     try self.cursor.skipElement(&budget);
@@ -652,7 +673,6 @@ pub fn resumeFollowingList(
     scope.end = std.math.add(u64, scope.end, physical_start - prefix_length) catch return error.LimitExceeded;
 }
 
-// For an empty spectrum list preceding chromatograms when opening an index.
 pub fn finishEmptySpectrumList(self: *Engine) FragmentError!void {
     std.debug.assert(self.active_list == .spectrum_list);
     errdefer |err| self.fail(err, .open_index);
@@ -664,7 +684,6 @@ pub fn finishEmptySpectrumList(self: *Engine) FragmentError!void {
 const FragmentError = Error || error{InvalidIndex};
 const FragmentTarget = struct { kind: model.Kind, id: []const u8 };
 
-// Parsed indexed-wrapper children. Release its arena once.
 const ParsedFooter = struct {
     arena: Arena,
     nodes: [2]model.Node,
@@ -696,29 +715,22 @@ fn shiftOffsets(node: *model.Node, delta: u64) Error!void {
 
 // --- Element parsing ---
 
-fn startNodeFor(self: *Engine, storage: *Storage, kind_value: model.Kind, comptime retain: bool) Error!model.Node {
+fn startNodeFor(self: *Engine, node: *model.Node, storage: *Storage, comptime retain: bool) Error!void {
     if (storage.nodes == self.options.limits.nodes) return try self.limitError(.metadata, .nodes, self.options.limits.nodes, null);
     storage.nodes += 1;
     const event = if (self.cursor.current) |*current| current else return error.UnexpectedEnd;
-    const attributes = try self.copyAttributes(
+    node.start_offset = event.span.start;
+    node.content_offset = event.span.end;
+    node.attributes = try self.copyAttributes(
         storage,
         &event.data.start_element,
-        kind_value == .referenceable_param_group or kind_value == .spectrum or kind_value == .chromatogram,
+        node.kind == .referenceable_param_group or node.kind == .spectrum or node.kind == .chromatogram,
         retain,
     );
-    return .{
-        .kind = kind_value,
-        .attributes = attributes,
-        .start_offset = event.span.start,
-        .content_offset = event.span.end,
-    };
 }
 
-// Memory a record's storage and scratch lists keep for the next record. Above a normal record's
-// metadata, so reading reuses it, and far below an outlier's, which is released after it.
 const RETAINED_BYTES = 1024 * 1024;
 
-// Frees a scratch list that grew past RETAINED_BYTES; it is empty between records.
 fn releaseScratch(self: *Engine) void {
     inline for (.{ &self.child_scratch, &self.param_scratch }) |list| {
         std.debug.assert(list.items.len == 0);
@@ -726,25 +738,14 @@ fn releaseScratch(self: *Engine) void {
     }
 }
 
-// The most retained binary text reserved from its declared encodedLength before the first
-// fragment arrives; longer text grows as it is appended. It covers the largest arrays of common
-// instrument files, while a declaration that lies cannot make an array reserve more, and the
-// unused part of each reservation counts against the room later arrays of the record may reserve.
 const RESERVE_BYTES = 2 * 1024 * 1024;
 
-// An element's text events, one logical fragment per next(). DecodedArrays pulls binary text
-// through it, so a payload decodes as it is read. Each fragment is checked against the text
-// limit before it is handed out and retained only on the following call, after its consumer
-// has decoded it, so errors keep the order of decoding each fragment as it arrives. Skipped
-// text may come in pieces of a fragment; the size is checked where each fragment ends, so the
-// verdict and the size reported are the same as for whole fragments.
 const TextSource = struct {
     reader: *Engine,
     storage: *Storage,
     retain: bool,
     text: std.ArrayList(u8) = .empty,
     size: usize = 0,
-    // The fragment handed out last, still owned by the cursor until it advances.
     pending: ?[]const u8 = null,
     started: bool = false,
     ended: bool = false,
@@ -772,77 +773,75 @@ const TextSource = struct {
         const bytes = event.data.text.bytes;
         self.size = std.math.add(usize, self.size, bytes.len) catch return error.LimitExceeded;
         const maximum = reader.options.limits.binary_text_bytes;
-        if (self.size > maximum and !reader.cursor.text_continues)
+        if (self.size > maximum and reader.cursor.chunk_used == 0)
             return try reader.limitError(.array, .binary_text_bytes, maximum, self.size);
         self.pending = bytes;
         return bytes;
     }
 };
 
+inline fn parseText(self: *Engine, node: *model.Node, storage: *Storage, kind_value: model.Kind, retain: bool) Error!void {
+    self.cursor.text_pieces = !retain and !self.decode_binary;
+    errdefer self.cursor.text_pieces = false;
+    try self.cursor.advance(true);
+    var source: TextSource = .{ .reader = self, .storage = storage, .retain = retain };
+    if (kind_value == .binary) {
+        const hint = self.encoded_length;
+        self.encoded_length = null;
+        if (retain) if (hint) |declared| try source.text.ensureTotalCapacityPrecise(
+            storage.arena.allocator(),
+            @min(declared, self.options.limits.binary_text_bytes, storage.limit -| storage.used -| storage.unused, RESERVE_BYTES),
+        );
+    }
+    if (kind_value == .binary and self.decode_binary) {
+        try self.decoded_arrays.?.decodeText(&source);
+    } else while (try source.next()) |_| {}
+    self.cursor.text_pieces = false;
+    if (retain) {
+        storage.used += source.text.items.len;
+        storage.unused +|= source.text.capacity - source.text.items.len;
+        node.text = source.text.items;
+    }
+}
+
 fn parseNodeFor(
     self: *Engine,
+    node: *model.Node,
     storage: *Storage,
+    kind_value: model.Kind,
     depth: usize,
     advance_after: bool,
     payload: Payload,
     comptime retention: Retention,
-) Error!model.Node {
+) Error!void {
     if (depth > schema.MAX_DEPTH) return try self.limitError(.metadata, .depth, schema.MAX_DEPTH, depth);
-    const kind_value = try self.kind();
     if (kind_value == .binary_data_array) {
-        // A hint only: an absent or invalid value gives none, and is never an error here.
         const declared = if (payload == .retain) self.cursor.current.?.data.start_element.attribute(null, "encodedLength") else null;
         self.encoded_length = if (declared) |attribute| cv.parseInteger(usize, attribute.value) catch null else null;
     }
     const array_position = storage.arrays;
-    var node: model.Node = .{ .kind = kind_value };
+    node.* = .{ .kind = kind_value };
     errdefer |err| if (kind_value == .binary_data_array and storage == &self.record_store) {
         self.capture(err, .metadata, .none);
         if (node.end_offset == 0 or self.cursor.offset < node.end_offset)
             self.failure.?.array_position = array_position;
     };
-    node = try self.startNodeFor(storage, kind_value, retention != .none);
+    try self.startNodeFor(node, storage, retention != .none);
     var child_payload = payload;
-    if (storage == &self.record_store and depth == 1) {
-        if (self.decoded_arrays != null) {
-            self.record_default_length = try self.integerAttribute(node, .default_array_length);
-            child_payload = .retain;
-        }
+    if (storage == &self.record_store and depth == 1 and self.decoded_arrays != null) {
+        self.record_default_length = try self.integerAttribute(node.*, .default_array_length);
+        child_payload = .retain;
     }
-    const has_text = kind_value == .binary or kind_value == .offset or kind_value == .index_list_offset or kind_value == .file_checksum;
-    const retain_text = payload == .retain or kind_value != .binary;
-    // Skipped binary text is only counted, so it may come in pieces.
-    if (has_text) self.cursor.text_pieces = !retain_text and !self.decode_binary;
-    errdefer self.cursor.text_pieces = false;
-    try self.cursor.advance(has_text);
-    if (has_text) {
-        var source: TextSource = .{ .reader = self, .storage = storage, .retain = retain_text };
-        if (kind_value == .binary) {
-            const hint = self.encoded_length;
-            self.encoded_length = null;
-            // Reserved once, from a declaration that is never trusted for more than RESERVE_BYTES.
-            if (retain_text) if (hint) |declared| try source.text.ensureTotalCapacityPrecise(
-                storage.arena.allocator(),
-                @min(declared, self.options.limits.binary_text_bytes, storage.limit -| storage.used -| storage.unused, RESERVE_BYTES),
-            );
-        }
-        if (kind_value == .binary and self.decode_binary) {
-            try self.decoded_arrays.?.decodeText(&source);
-        } else {
-            while (try source.next()) |_| {}
-        }
-        self.cursor.text_pieces = false;
-        if (source.retain) {
-            storage.used += source.text.items.len;
-            storage.unused +|= source.text.capacity - source.text.items.len;
-            node.text = source.text.items;
-        }
+    if (kind_value == .binary or kind_value == .offset or kind_value == .index_list_offset or kind_value == .file_checksum) {
+        try self.parseText(node, storage, kind_value, payload == .retain or kind_value != .binary);
     } else {
         const params_start = self.param_scratch.items.len;
         defer self.param_scratch.shrinkRetainingCapacity(params_start);
         var param_count: usize = 0;
         var content: std.ArrayList(model.Content.Item) = .empty;
         defer content.deinit(self.allocator);
+        try self.takeParams(storage, retention == .tree, &param_count);
+        try self.cursor.advance(false);
         try self.parseParams(storage, retention == .tree, &param_count);
         if (kind_value == .binary_data_array) {
             while (self.cursor.current) |event| {
@@ -857,28 +856,12 @@ fn parseNodeFor(
             }
         }
         node.params = self.param_scratch.items[params_start..];
-        var decode_array = false;
-        if (kind_value == .binary_data_array and storage == &self.record_store) {
-            const position = storage.arrays;
+        const is_array = kind_value == .binary_data_array and storage == &self.record_store;
+        if (is_array) {
             storage.arrays += 1;
-            if (child_payload == .retain) {
-                if (self.options.array_selector) |selector|
-                    child_payload = try selector.select(
-                        selector.user_data,
-                        .{ .node = node, .position = position, .groups = self.header.groups },
-                    );
-            }
-            if (self.decoded_arrays) |output| {
-                decode_array = child_payload == .retain;
-                if (decode_array) output.beginArray(node, self.record_default_length, self.header.groups, position) catch |err| {
-                    self.capture(err, .array, .none);
-                    self.failure.?.element = .binary_data_array;
-                    return @as(Error!model.Node, err);
-                };
-                child_payload = .skip;
-            }
-            self.decode_binary = decode_array;
+            if (child_payload == .retain) child_payload = try self.selectArray(node, array_position);
         }
+        const decode_array = is_array and self.decode_binary;
         defer if (decode_array) {
             self.decode_binary = false;
         };
@@ -892,7 +875,6 @@ fn parseNodeFor(
                 @min(4, self.options.limits.list_entries, (storage.limit -| storage.used) / @sizeOf(model.Node)),
             );
         var child_count: usize = 0;
-        // The array's encoding terms classified so far, so each later run is classified once.
         var array_terms: ?encoding.Terms = null;
         while (self.cursor.current) |*event| {
             if (event.data == .end_element) break;
@@ -906,24 +888,7 @@ fn parseNodeFor(
                     try content.append(self.allocator, .{ .params = param_count - before });
                 if (decode_array) {
                     node.params = self.param_scratch.items[params_start..];
-                    // Late declarations must agree with the bytes already decoded. The terms before
-                    // the first late run decoded the array, so they classify completely.
-                    if (array_terms == null) {
-                        array_terms = .{};
-                        _ = array_terms.?.add(self.param_scratch.items[params_start..run_start], self.header.groups) catch {};
-                    }
-                    _ = array_terms.?.add(self.param_scratch.items[run_start..], self.header.groups) catch |err| {
-                        self.capture(err, .array, .none);
-                        self.failure.?.element = .binary_data_array;
-                        return @as(Error!model.Node, err);
-                    };
-                    // The array's role is read from all of its parameters, as it is for a record
-                    // read first and decoded after.
-                    self.decoded_arrays.?.setRole(model.arrayRole(node, self.header.groups) catch |err| {
-                        self.capture(err, .array, .none);
-                        self.failure.?.element = .binary_data_array;
-                        return @as(Error!model.Node, err);
-                    });
+                    array_terms = try self.checkLateParams(node, run_start - params_start, array_terms);
                 }
                 continue;
             }
@@ -939,16 +904,13 @@ fn parseNodeFor(
             if (child_count == self.options.limits.list_entries)
                 return try self.limitError(.metadata, .list_entries, self.options.limits.list_entries, null);
             if (child_kind == .binary_data_array_list and storage == &self.record_store and child_payload == .retain) {
-                if (self.options.array_selector) |selector| {
-                    if (selector.select_record) |select| {
-                        var view = node;
-                        view.params = self.param_scratch.items[params_start..];
-                        view.children = self.child_scratch.items[children_start..];
-                        child_payload = try select(selector.user_data, .{ .node = view, .groups = self.header.groups });
-                    }
-                }
+                var view = node.*;
+                view.params = self.param_scratch.items[params_start..];
+                view.children = self.child_scratch.items[children_start..];
+                child_payload = try self.selectRecord(view);
             }
-            const child = try self.parseNodeFor(storage, depth + 1, true, child_payload, if (retention == .tree) .tree else .none);
+            var child: model.Node = undefined;
+            try self.parseNodeFor(&child, storage, child_kind, depth + 1, true, child_payload, if (retention == .tree) .tree else .none);
             if (retention == .tree) try self.child_scratch.append(self.allocator, child);
             if (retention == .tree and content.items.len != 0) try content.append(self.allocator, .{ .children = 1 });
             child_count += 1;
@@ -967,81 +929,103 @@ fn parseNodeFor(
     const end = if (self.cursor.current) |*current| current else return error.UnexpectedEnd;
     node.end_offset = end.span.end;
     try self.consumeEnd(kind_value, advance_after);
-    return node;
 }
 
-const ParamAttributes = struct {
-    ref: ?[]const u8 = null,
-    cv_ref: ?[]const u8 = null,
-    accession: ?[]const u8 = null,
-    name: ?[]const u8 = null,
-    value: ?[]const u8 = null,
-    value_type: ?[]const u8 = null,
-    unit_cv_ref: ?[]const u8 = null,
-    unit_accession: ?[]const u8 = null,
-    unit_name: ?[]const u8 = null,
-};
+fn selectRecord(self: *Engine, record: model.Node) Error!Payload {
+    const selector = self.options.array_selector orelse return .retain;
+    const select = selector.select_record orelse return .retain;
+    return select(selector.user_data, .{ .node = record, .groups = self.header.groups });
+}
+
+fn selectArray(self: *Engine, array: *const model.Node, position: usize) Error!Payload {
+    var chosen: Payload = .retain;
+    if (self.options.array_selector) |selector|
+        chosen = try selector.select(selector.user_data, .{ .node = array.*, .position = position, .groups = self.header.groups });
+    const output = self.decoded_arrays orelse return chosen;
+    if (chosen == .retain) output.beginArray(array.*, self.record_default_length, self.header.groups, position) catch |err|
+        return try self.arrayError(err);
+    self.decode_binary = chosen == .retain;
+    return .skip;
+}
+
+noinline fn checkLateParams(self: *Engine, array: *const model.Node, run_start: usize, known: ?encoding.Terms) Error!encoding.Terms {
+    const groups = self.header.groups;
+    var terms = known orelse before: {
+        var first: encoding.Terms = .{};
+        _ = first.add(array.params[0..run_start], groups) catch {};
+        break :before first;
+    };
+    _ = terms.add(array.params[run_start..], groups) catch |err| return try self.arrayError(err);
+    self.decoded_arrays.?.setRole(model.arrayRole(array.*, groups) catch |err| return try self.arrayError(err));
+    return terms;
+}
+
+const ParamField = enum { cv_ref, accession, name, value, unit_cv_ref, unit_accession, unit_name, value_type, ref };
+const ParamValues = std.EnumArray(ParamField, ?[]const u8);
 const ParamKind = std.meta.Tag(cv.Entry);
-// Compared in order, each against a name of known length, so a match costs one length check per
-// earlier entry and one fixed-size comparison; the common fields come first.
-const PARAM_ATTRIBUTES = [_]struct { []const u8, std.meta.FieldEnum(ParamAttributes) }{
+const PARAM_ATTRIBUTES = [_]struct { []const u8, ParamField }{
     .{ "cvRef", .cv_ref },       .{ "accession", .accession },   .{ "name", .name },
     .{ "value", .value },        .{ "unitCvRef", .unit_cv_ref }, .{ "unitAccession", .unit_accession },
     .{ "unitName", .unit_name }, .{ "type", .value_type },       .{ "ref", .ref },
 };
+const PARAM_ELEMENTS = [_]struct { []const u8, ParamKind }{
+    .{ "cvParam", .cv },
+    .{ "userParam", .user },
+    .{ "referenceableParamGroupRef", .group_ref },
+};
+
+fn hasField(kind_value: ParamKind, field: ParamField) bool {
+    return switch (field) {
+        .ref => kind_value == .group_ref,
+        .cv_ref, .accession => kind_value == .cv,
+        .value_type => kind_value == .user,
+        else => kind_value != .group_ref,
+    };
+}
+
+const PLAIN_PARAMS = blk: {
+    var elements: [PARAM_ELEMENTS.len]xml.PlainElement = undefined;
+    for (PARAM_ELEMENTS, &elements) |param, *element| {
+        var attributes: []const xml.PlainElement.Attribute = &.{};
+        for (PARAM_ATTRIBUTES) |entry| {
+            if (!hasField(param[1], entry[1])) continue;
+            attributes = attributes ++ .{xml.PlainElement.Attribute{ .name = entry[0], .slot = @intFromEnum(entry[1]) }};
+        }
+        element.* = .{ .name = param[0], .attributes = attributes };
+    }
+    break :blk elements;
+};
 
 fn paramKind(self: *const Engine, start: *const xml.StartElement) ?ParamKind {
-    if (!std.mem.eql(u8, start.name.expanded.namespace_uri orelse "", self.cursor.mzml_namespace)) return null;
+    if (!self.cursor.isMzml(&start.name.expanded)) return null;
     const local = start.name.expanded.local;
-    if (std.mem.eql(u8, local, "referenceableParamGroupRef")) return .group_ref;
-    if (std.mem.eql(u8, local, "cvParam")) return .cv;
-    if (std.mem.eql(u8, local, "userParam")) return .user;
+    inline for (PARAM_ELEMENTS) |param| if (std.mem.eql(u8, local, param[0])) return param[1];
     return null;
 }
 
 fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *usize) Error!void {
     const entries = &self.param_scratch;
-    // The event is read where the cursor keeps it, not copied: it was just written there, and a
-    // wider copy would wait on those stores.
     while (self.cursor.current) |*event| {
         if (event.data != .start_element) break;
         const start = &event.data.start_element;
         const selected = self.paramKind(start) orelse break;
         if (count.* == self.options.limits.list_entries)
             return try self.limitError(.metadata, .list_entries, self.options.limits.list_entries, null);
-        if (retain and count.* == 0) try entries.ensureUnusedCapacity(self.allocator, @min(8, self.options.limits.list_entries));
         var has_extra = retain and self.cursor.hasAdditionalNamespaces();
-        const attrs = try copyParamAttributes(storage, start, selected, retain, &has_extra);
+        var values = ParamValues.initFill(null);
+        for (start.attributes) |*attribute| {
+            if (parameterAttribute(&attribute.name.expanded, selected)) |field| values.set(field, attribute.value) else has_extra = true;
+        }
         const has_content = !start.empty_element_syntax;
-        const extra = if (retain and (has_extra or has_content)) try self.copyParamExtra(storage, start.*, selected) else null;
-        const unit: cv.Unit = .{
-            .cv_ref = attrs.unit_cv_ref,
-            .name = attrs.unit_name,
-            .accession = if (attrs.unit_accession) |value| .{ .raw = value } else null,
-        };
-        const entry: cv.Entry = switch (selected) {
-            .group_ref => .{ .group_ref = .{ .ref = attrs.ref, .xml = extra, .position = try self.groupPosition(attrs.ref) } },
-            .cv => .{ .cv = .{
-                .cv_ref = attrs.cv_ref,
-                .name = attrs.name,
-                .accession = if (attrs.accession) |value| .{ .raw = value } else null,
-                .value = attrs.value,
-                .unit = unit,
-                .xml = extra,
-            } },
-            .user => .{ .user = .{
-                .name = attrs.name,
-                .value = attrs.value,
-                .value_type = attrs.value_type,
-                .unit = unit,
-                .xml = extra,
-            } },
-        };
-        if (retain) try entries.append(self.allocator, entry);
+        try self.addParam(storage, selected, &values, retain);
         count.* += 1;
+        const extra = if (retain and (has_extra or has_content)) try self.copyParamExtra(storage, start.*, selected) else null;
+        if (retain) switch (entries.items[entries.items.len - 1]) {
+            inline else => |*param| param.xml = extra,
+        };
         if (!has_content) {
-            // An empty parameter's end event carries nothing, so the cursor closes it in place.
             self.cursor.closeEmpty();
+            try self.takeParams(storage, retain, count);
             try self.cursor.advance(false);
             continue;
         }
@@ -1084,55 +1068,70 @@ fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *
     }
 }
 
-fn copyParamAttributes(
-    storage: *Storage,
-    start: *const xml.StartElement,
-    selected: ParamKind,
-    comptime retain: bool,
-    has_extra: *bool,
-) Error!ParamAttributes {
-    var result: ParamAttributes = .{};
-    for (start.attributes) |*attribute| {
-        const field = parameterAttribute(&attribute.name.expanded, selected) orelse {
-            has_extra.* = true;
-            continue;
-        };
-        switch (field) {
-            inline else => |tag| @field(result, @tagName(tag)) = attribute.value,
-        }
-    }
-    if (!retain) return result;
+fn addParam(self: *Engine, storage: *Storage, selected: ParamKind, values: *const ParamValues, comptime retain: bool) Error!void {
+    const position = if (selected == .group_ref) try self.groupPosition(values.get(.ref)) else null;
+    if (!retain) return;
     var length: usize = 0;
-    inline for (std.meta.fields(ParamAttributes)) |field| {
-        if (@field(result, field.name)) |value| length = std.math.add(usize, length, value.len) catch return error.LimitExceeded;
-    }
-    const bytes = try storage.alloc(u8, length);
-    var position: usize = 0;
-    inline for (std.meta.fields(ParamAttributes)) |field| {
-        if (@field(result, field.name)) |value| {
-            const copied = bytes[position..][0..value.len];
-            @memcpy(copied, value);
-            @field(result, field.name) = copied;
-            position += value.len;
-        }
-    }
-    return result;
+    for (values.values) |value| if (value) |bytes| {
+        length += bytes.len;
+    };
+    var kept: KeptBytes = .{ .rest = (try storage.alloc(u8, length)).ptr };
+    const entries = &self.param_scratch;
+    const entry = try entries.addOne(self.allocator);
+    entry.* = switch (selected) {
+        .group_ref => .{ .group_ref = .{ .ref = kept.add(values.get(.ref)), .position = position } },
+        .cv => .{ .cv = .{
+            .cv_ref = kept.add(values.get(.cv_ref)),
+            .accession = if (kept.add(values.get(.accession))) |raw| .{ .raw = raw } else null,
+            .name = kept.add(values.get(.name)),
+            .value = kept.add(values.get(.value)),
+            .unit = kept.unit(values),
+        } },
+        .user => .{ .user = .{
+            .name = kept.add(values.get(.name)),
+            .value = kept.add(values.get(.value)),
+            .value_type = kept.add(values.get(.value_type)),
+            .unit = kept.unit(values),
+        } },
+    };
 }
 
-// Inline: called for every attribute of every parameter, and as a call its optional result went
-// through the stack as two byte stores read back as one word, a store-forwarding stall on each.
-inline fn parameterAttribute(name: *const xml.ExpandedName, selected: ParamKind) ?std.meta.FieldEnum(ParamAttributes) {
+const KeptBytes = struct {
+    rest: [*]u8,
+
+    inline fn add(self: *KeptBytes, value: ?[]const u8) ?[]const u8 {
+        const bytes = value orelse return null;
+        const result = self.rest[0..bytes.len];
+        xml.copyShort(result.ptr, bytes);
+        self.rest += bytes.len;
+        return result;
+    }
+
+    inline fn unit(self: *KeptBytes, values: *const ParamValues) cv.Unit {
+        return .{
+            .cv_ref = self.add(values.get(.unit_cv_ref)),
+            .accession = if (self.add(values.get(.unit_accession))) |raw| .{ .raw = raw } else null,
+            .name = self.add(values.get(.unit_name)),
+        };
+    }
+};
+
+fn takeParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *usize) Error!void {
+    if (retain and self.cursor.hasAdditionalNamespaces()) return;
+    var values: ParamValues = undefined;
+    while (count.* != self.options.limits.list_entries) {
+        const position = self.cursor.takePlainElement(&PLAIN_PARAMS, &values.values) orelse return;
+        try self.addParam(storage, PARAM_ELEMENTS[position][1], &values, retain);
+        count.* += 1;
+    }
+}
+
+inline fn parameterAttribute(name: *const xml.ExpandedName, selected: ParamKind) ?ParamField {
     if (name.namespace_uri != null) return null;
     const field = inline for (PARAM_ATTRIBUTES) |entry| {
         if (std.mem.eql(u8, name.local, entry[0])) break entry[1];
     } else return null;
-    if (selected == .group_ref) return if (field == .ref) field else null;
-    return switch (field) {
-        .ref => null,
-        .cv_ref, .accession => if (selected == .cv) field else null,
-        .value_type => if (selected == .user) field else null,
-        else => field,
-    };
+    return if (hasField(selected, field)) field else null;
 }
 
 fn copyParamExtra(self: *Engine, storage: *Storage, start: xml.StartElement, selected: ParamKind) Error!*cv.ParameterXml {
@@ -1143,21 +1142,28 @@ fn copyParamExtra(self: *Engine, storage: *Storage, start: xml.StartElement, sel
 
 const REPEATED_ID = std.math.maxInt(usize);
 
-// The position of the group a reference names, when its ID is unique in reference_groups.
 fn groupPosition(self: *Engine, ref: ?[]const u8) Error!?usize {
     const groups = self.reference_groups;
     const id = ref orelse return null;
     if (groups.len == 0) return null;
     if (groups.ptr != self.group_positions_of.ptr or groups.len != self.group_positions_of.len) {
+        self.group_positions_of = &.{};
+        self.group_ids.clear();
         self.group_positions.clearRetainingCapacity();
-        try self.group_positions.ensureTotalCapacity(self.allocator, std.math.cast(u32, groups.len) orelse return error.LimitExceeded);
         for (groups, 0..) |group, position| {
-            const slot = self.group_positions.getOrPutAssumeCapacity(cv.idKey(group.id));
-            slot.value_ptr.* = if (slot.found_existing) REPEATED_ID else position;
+            try self.group_positions.ensureUnusedCapacity(self.allocator, 1);
+            const found = self.group_ids.add(self.allocator, cv.idKey(group.id)) catch |err| switch (err) {
+                error.LimitExceeded => return try self.limitError(.metadata, .id_search, text_table.MAX_STEPS, null),
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            if (found.added) {
+                self.group_positions.appendAssumeCapacity(position);
+            } else self.group_positions.items[found.position] = REPEATED_ID;
         }
         self.group_positions_of = groups;
     }
-    const position = self.group_positions.get(cv.idKey(id)) orelse return null;
+    const found = self.group_ids.find(cv.idKey(id)) orelse return null;
+    const position = self.group_positions.items[found];
     return if (position == REPEATED_ID) null else position;
 }
 
@@ -1169,46 +1175,27 @@ fn copyAttributes(
     comptime retain: bool,
 ) Error![]const model.Attribute {
     if (requires_id and start.attribute(null, "id") == null) return try self.attributeError(error.MissingAttribute, .id);
-    if (retain and self.cursor.hasAdditionalNamespaces()) return self.copyForeignAttributes(storage, start.*, null);
-    var byte_count: usize = 0;
-    var attribute_count: usize = 0;
+    if (!retain) return &.{};
+    if (self.cursor.hasAdditionalNamespaces()) return self.copyForeignAttributes(storage, start.*, null);
+    var length: usize = 0;
     for (start.attributes) |attribute| {
         const name = attribute.name.expanded;
         if (name.namespace_uri) |uri| {
             if (!std.mem.eql(u8, uri, xml.XSI) or !std.mem.eql(u8, name.local, "schemaLocation"))
-                return if (retain) self.copyForeignAttributes(storage, start.*, null) else &.{};
+                return self.copyForeignAttributes(storage, start.*, null);
         }
-        if (retain) {
-            attribute_count += 1;
-            byte_count = std.math.add(usize, byte_count, name.local.len) catch return error.LimitExceeded;
-            byte_count = std.math.add(usize, byte_count, attribute.value.len) catch return error.LimitExceeded;
-        }
+        length += name.local.len + attribute.value.len;
     }
-    if (!retain) return &.{};
-    const result = try storage.alloc(model.Attribute, attribute_count);
-    const bytes = try storage.alloc(u8, byte_count);
-    var offset: usize = 0;
-    var position: usize = 0;
-    for (start.attributes) |attribute| {
-        const name = attribute.name.expanded;
-        const copied_name = bytes[offset..][0..name.local.len];
-        @memcpy(copied_name, name.local);
-        offset += name.local.len;
-        const value = bytes[offset..][0..attribute.value.len];
-        @memcpy(value, attribute.value);
-        offset += attribute.value.len;
-        result[position] = .{
-            .name = copied_name,
-            .namespace_uri = if (name.namespace_uri != null) xml.XSI else null,
-            .value = value,
-        };
-        position += 1;
-    }
+    const result = try storage.alloc(model.Attribute, start.attributes.len);
+    var kept: KeptBytes = .{ .rest = (try storage.alloc(u8, length)).ptr };
+    for (start.attributes, result) |attribute, *copied| copied.* = .{
+        .name = kept.add(attribute.name.expanded.local).?,
+        .namespace_uri = if (attribute.name.expanded.namespace_uri != null) xml.XSI else null,
+        .value = kept.add(attribute.value).?,
+    };
     return result;
 }
 
-// The in-scope declarations, then the element's own attributes (a parameter's fields excluded).
-// Nodes and parameters in one scope share the declarations, copied once into storage.
 fn copyForeignAttributes(self: *Engine, storage: *Storage, start: xml.StartElement, parameter: ?ParamKind) Error![]const model.Attribute {
     const scope = try self.scopeDeclarations(storage);
     var own: usize = 0;
@@ -1232,7 +1219,6 @@ fn copyForeignAttributes(self: *Engine, storage: *Storage, start: xml.StartEleme
     return result;
 }
 
-// Every in-scope binding as an xmlns attribute, with xmlns="" when no default is bound.
 fn scopeDeclarations(self: *Engine, storage: *Storage) Error![]const model.Attribute {
     const cache = &self.scope_declarations;
     if (cache.storage == storage and cache.resets == storage.resets and cache.scope == self.cursor.namespace_scope)
@@ -1345,13 +1331,8 @@ const Storage = struct {
     nodes: usize = 0,
     arrays: usize = 0,
     exceeded: bool = false,
-    // The bytes the failed request would have needed, when known.
     needed: ?usize = null,
-    // Counts resets, so a slice cached from this storage is not reused after one.
     resets: usize = 0,
-    // Capacity reserved for retained binary text and left unused, which later reservations leave
-    // room for, so the record's reservations stay within its limit. Not part of `used`: the
-    // limit's verdict counts stored bytes.
     unused: usize = 0,
 
     fn init(allocator: std.mem.Allocator, limit: usize) Storage {
@@ -1369,12 +1350,6 @@ const Storage = struct {
         self.resets +%= 1;
     }
 
-    fn charge(self: *Storage, comptime T: type, count: usize) Error!void {
-        const bytes = std.math.mul(usize, count, @sizeOf(T)) catch return error.LimitExceeded;
-        if (bytes > self.limit -| self.used) return try self.limitError(bytes);
-        self.used += bytes;
-    }
-
     fn limitError(self: *Storage, request: ?usize) Error!noreturn {
         self.exceeded = true;
         self.needed = if (request) |bytes| self.used +| bytes else null;
@@ -1382,8 +1357,10 @@ const Storage = struct {
     }
 
     fn alloc(self: *Storage, comptime T: type, count: usize) Error![]T {
-        try self.charge(T, count);
-        return self.arena.allocator().alloc(T, count);
+        const bytes = std.math.mul(usize, count, @sizeOf(T)) catch return error.LimitExceeded;
+        if (bytes > self.limit -| self.used) return try self.limitError(bytes);
+        self.used += bytes;
+        return self.arena.take(T, count);
     }
 
     fn copy(self: *Storage, comptime T: type, values: []const T) Error![]T {
@@ -1395,8 +1372,6 @@ const Storage = struct {
 
 // --- Tests ---
 
-// Reads one record after a synthetic ancestor prefix, with offsets relative to physical_start in
-// the original source.
 fn parseFragment(
     allocator: std.mem.Allocator,
     bytes: []const u8,

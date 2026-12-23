@@ -1,18 +1,13 @@
-//! Provides immutable vocabulary lookup, the `is_a` graph, relations, and term metadata.
+//! The terms of one vocabulary: lookup by accession, the `is_a` graph, relations, and metadata.
+//! Text, terms, and iterators borrow from their vocabulary, and only `parseObo` allocates.
 //!
-//! Tables are grouped by use, and every call reaches only its group, so a program links only the
-//! tables its calls need:
+//! The tables are grouped by use (the core, the ancestor closure, details, history, and source
+//! fields), and a call reaches only its group, so a program links only what its calls need. Terms
+//! are sorted by accession bytes. A relation's target is a term's position or, with `EXTERNAL` set,
+//! an identifier that is not a term here.
 //!
-//! - the core: IDs, names, obsolete flags, subsets, parents, and relations;
-//! - the ancestor closure, for `isA`;
-//! - details: definitions, synonyms, xrefs, alternate IDs, replacements, consider lists, relation
-//!   modifiers, and the file's header fields;
-//! - history: the releases a term was first present and obsolete in, and its former names;
-//! - source fields: every `[Term]` stanza field as written, kept only by `parseObo`.
-//!
-//! The bundled resources (`cv.Resolver.BUNDLED`) are static. `parseObo` builds the same tables
-//! from an OBO file at run time, so a program can use a newer release than it was built with.
-//! Returned text and terms borrow from their resource.
+//! The bundled vocabularies are generated tables. `parseObo` builds the same ones from an OBO file,
+//! so a program can use a newer release than it was built with; `Owned` holds them until `deinit`.
 
 const std = @import("std");
 const generated_data = @import("generated_data.zig");
@@ -20,7 +15,6 @@ const obo = @import("obo.zig");
 
 const Vocabulary = @This();
 
-/// Provenance of the resource actually used, not a document's version claim.
 pub const Identity = struct {
     key: []const u8,
     version: []const u8,
@@ -37,12 +31,10 @@ pub const Identity = struct {
     sha256: []const u8 = "",
     artifact_version: u32 = 1,
     counts: Counts = .{},
-    /// Other URIs and full names that documents' `cv` declarations use for this resource.
     declaration_uris: []const []const u8 = &.{},
     declaration_names: []const []const u8 = &.{},
 };
 
-/// Snapshot-specific generation assertions; zero is a count, not a wildcard.
 pub const Counts = struct {
     terms: usize = 0,
     native_terms: usize = 0,
@@ -56,20 +48,14 @@ pub const Counts = struct {
     binary_xrefs: usize = 0,
 };
 
-/// OBO text decoded from a quoted value or an xref identifier.
-/// The suffix retains its OBO spelling (scope, references, and modifiers).
 pub const Text = struct { value: []const u8, suffix: []const u8 = "" };
 
-/// Uninterpreted OBO field with its escaped source spelling retained.
 pub const Field = struct { tag: []const u8, value: []const u8 };
 
-/// Graph failures are distinct from a completed negative query.
 pub const GraphError = error{ UnknownTerm, Cycle, TraversalLimit, OutputTooSmall };
 
-/// The table layout. Generated data and `parseObo` build it; callers read through `Term`.
 pub const Strings = struct {
     text: []const u8 = "",
-    /// String `i` is `text[starts[i]..starts[i + 1]]`; one more start than strings.
     starts: []const u32 = &.{0},
 
     pub fn count(self: Strings) usize {
@@ -80,7 +66,6 @@ pub const Strings = struct {
         return self.text[self.starts[index]..self.starts[index + 1]];
     }
 
-    // The index of a string in a table sorted by bytes.
     fn find(self: Strings, value: []const u8) ?usize {
         var low: usize = 0;
         var high = self.count();
@@ -96,7 +81,6 @@ pub const Strings = struct {
     }
 };
 
-/// Items grouped by term: term `i` owns `items[starts[i]..starts[i + 1]]`.
 pub fn Lists(comptime T: type) type {
     return struct {
         starts: []const u32 = &.{0},
@@ -108,7 +92,6 @@ pub fn Lists(comptime T: type) type {
     };
 }
 
-/// Text items grouped by term; item `k` is `values.get(k)` with `suffixes.get(k)`.
 pub const TextLists = struct {
     starts: []const u32 = &.{0},
     values: Strings = .{},
@@ -119,24 +102,18 @@ pub const TextLists = struct {
     }
 };
 
-/// A relation edge: its kind's index in `relation_kinds`, and a term index or, with `EXTERNAL`
-/// set, an index into `externals` for targets outside the resource (such as `xsd:` types).
 pub const Relation = struct { kind: u32, target: u32 };
 pub const EXTERNAL: u32 = 1 << 31;
 
-/// A former canonical name and the last release index that used it.
 pub const FormerName = struct { release: u16, name: u32 };
 pub const NO_RELEASE = std.math.maxInt(u16);
 
 pub const Core = struct {
-    /// Sorted by exact accession bytes, with no duplicate primary or alternate IDs.
     ids: Strings,
     names: Strings,
     obsolete: []const bool,
     subset_names: Strings = .{},
-    /// Indexes into `subset_names`.
     subsets: Lists(u8) = .{},
-    /// Sorted alternate IDs, each with its canonical term's index in `alias_terms`.
     aliases: Strings = .{},
     alias_terms: []const u32 = &.{},
     parents: Lists(u32),
@@ -145,49 +122,37 @@ pub const Core = struct {
     externals: Strings = .{},
 };
 
-/// Every term's ancestors (not the term itself), sorted by index.
 pub const Closure = Lists(u32);
 
 pub const Details = struct {
-    /// At most one per term.
     definitions: TextLists = .{},
     synonyms: TextLists = .{},
     xrefs: TextLists = .{},
     alternate_ids: Lists(u32) = .{},
     replaced_by: Lists(u32) = .{},
     consider: Lists(u32) = .{},
-    /// The identifiers the three lists above index.
     identifiers: Strings = .{},
-    /// Parallel to `Core.relations.items`.
     relation_modifiers: Strings = .{},
     header_tags: Strings = .{},
     header_values: Strings = .{},
 };
 
 pub const History = struct {
-    /// Releases in order, oldest first.
     releases: Strings,
-    /// Release indexes ordered by release text, for search.
     by_text: []const u16,
-    /// Per term, the first release index present, or `NO_RELEASE` when the term predates the
-    /// first recorded release.
     first: []const u16,
-    /// Per term, the first release index where it was obsolete, or `NO_RELEASE`.
     obsolete_since: []const u16,
     former: Lists(FormerName) = .{},
     former_names: Strings = .{},
 };
 
-/// Every `[Term]` stanza field as written; `parseObo` keeps it, bundled resources do not.
 pub const Source = struct {
     fields: Lists(u32) = .{},
     tags: Strings = .{},
     values: Strings = .{},
 };
 
-/// Where the tables beyond the core are.
 pub const Tiers = union(enum) {
-    /// Position in the generated per-tier tables.
     bundled: usize,
     parsed: *const Parsed,
 };
@@ -202,7 +167,6 @@ identity: Identity,
 core: *const Core,
 tiers: Tiers,
 
-/// A term of a resource; valid while its resource is.
 pub const Term = struct {
     resource: *const Vocabulary,
     index: u32,
@@ -223,7 +187,6 @@ pub const Term = struct {
         return self.resource == other.resource and self.index == other.index;
     }
 
-    /// The OBO subsets the term belongs to, such as `core` or `mzQC` in PSI-MS.
     pub fn subsets(self: Term) StringIterator {
         const core = self.resource.core;
         return .{ .indexes = .{ .u8s = core.subsets.get(self.index) }, .strings = core.subset_names };
@@ -235,17 +198,14 @@ pub const Term = struct {
         return false;
     }
 
-    /// Direct `is_a` parents.
     pub fn parents(self: Term) TermIterator {
         return .{ .resource = self.resource, .indexes = self.resource.core.parents.get(self.index) };
     }
 
-    /// Every ancestor through `is_a`, in table order.
     pub fn ancestors(self: Term) TermIterator {
         return .{ .resource = self.resource, .indexes = self.resource.closureTable().get(self.index) };
     }
 
-    /// Direct targets of one relation; `is_a` selects the parents.
     pub fn targets(self: Term, relation: []const u8) Targets {
         const core = self.resource.core;
         if (std.mem.eql(u8, relation, "is_a"))
@@ -257,7 +217,6 @@ pub const Term = struct {
         return .{ .resource = self.resource, .kind = kind, .edges = if (kind == null) &.{} else core.relations.get(self.index) };
     }
 
-    /// Every relation edge with its kind, target, and source modifiers.
     pub fn relationships(self: Term) Relationships {
         const core = self.resource.core;
         return .{
@@ -280,13 +239,11 @@ pub const Term = struct {
         return self.resource.detailTables().xrefs.get(self.index);
     }
 
-    /// This term's own alternate identifiers (`lookup` finds the term by any of them).
     pub fn alternateIds(self: Term) StringIterator {
         const tables = self.resource.detailTables();
         return .{ .indexes = .{ .u32s = tables.alternate_ids.get(self.index) }, .strings = tables.identifiers };
     }
 
-    /// Suggested replacements of an obsolete term; guidance, not a rewrite.
     pub fn replacedBy(self: Term) StringIterator {
         const tables = self.resource.detailTables();
         return .{ .indexes = .{ .u32s = tables.replaced_by.get(self.index) }, .strings = tables.identifiers };
@@ -297,29 +254,21 @@ pub const Term = struct {
         return .{ .indexes = .{ .u32s = tables.consider.get(self.index) }, .strings = tables.identifiers };
     }
 
-    /// The first recorded release the term was present in; null when its history is not
-    /// recorded or the term predates the first recorded release.
     pub fn firstRelease(self: Term) ?[]const u8 {
         const recorded = self.resource.historyTables() orelse return null;
         return release(recorded, recorded.first[self.index]);
     }
 
-    /// The first recorded release the term was obsolete in, including the release that added
-    /// it already obsolete; null when its history is not recorded, when no recorded release had
-    /// it obsolete, or when it was obsolete before the first recorded release.
     pub fn obsoleteSince(self: Term) ?[]const u8 {
         const recorded = self.resource.historyTables() orelse return null;
         return release(recorded, recorded.obsolete_since[self.index]);
     }
 
-    /// Canonical names the term had in earlier recorded releases, each with the last release
-    /// that used it.
     pub fn formerNames(self: Term) FormerNames {
         const recorded = self.resource.historyTables() orelse return .{ .history = null, .entries = &.{} };
         return .{ .history = recorded, .entries = recorded.former.get(self.index) };
     }
 
-    /// Every field of the term's stanza as written; empty for bundled resources.
     pub fn fields(self: Term) FieldIterator {
         const source = switch (self.resource.tiers) {
             .bundled => return .{ .source = null, .indexes = &.{} },
@@ -333,7 +282,6 @@ pub const Term = struct {
     }
 };
 
-/// The canonical term and whether an alternate ID found it.
 pub const Match = struct { term: Term, alternate_id: bool };
 
 pub const TermIterator = struct {
@@ -341,7 +289,6 @@ pub const TermIterator = struct {
     indexes: []const u32,
     position: usize = 0,
 
-    /// Skips parents the resource has no term for; `targets("is_a")` yields those too.
     pub fn next(self: *TermIterator) ?Term {
         while (self.position < self.indexes.len) {
             const index = self.indexes[self.position];
@@ -378,10 +325,8 @@ pub const TextIterator = struct {
     }
 };
 
-/// A relation target: its identifier, and its term when the resource holds it.
 pub const Target = struct { id: []const u8, term: ?Term };
 
-/// Allocates nothing.
 pub const Targets = struct {
     resource: *const Vocabulary,
     kind: ?u32 = null,
@@ -389,7 +334,6 @@ pub const Targets = struct {
     parents: []const u32 = &.{},
     position: usize = 0,
 
-    /// Returns the next target's identifier, or null after the last.
     pub fn next(self: *Targets) ?[]const u8 {
         return (self.nextTarget() orelse return null).id;
     }
@@ -409,7 +353,6 @@ pub const Targets = struct {
     }
 };
 
-/// One relation edge as written.
 pub const Relationship = struct { kind: []const u8, target: Target, modifiers: []const u8 };
 
 pub const Relationships = struct {
@@ -458,25 +401,20 @@ pub const FieldIterator = struct {
     }
 };
 
-/// Number of terms, by table position.
 pub fn count(self: *const Vocabulary) usize {
     return self.core.ids.count();
 }
 
-/// The term at a table position, which orders terms by accession bytes.
 pub fn term(self: *const Vocabulary, index: usize) Term {
     return .{ .resource = self, .index = @intCast(index) };
 }
 
-/// Finds a term by exact primary or alternate accession.
 pub fn lookup(self: *const Vocabulary, accession: []const u8) ?Match {
     if (self.core.ids.find(accession)) |index| return .{ .term = self.term(index), .alternate_id = false };
     const alias = self.core.aliases.find(accession) orelse return null;
     return .{ .term = self.term(self.core.alias_terms[alias]), .alternate_id = true };
 }
 
-/// Tests reflexive ancestry within this resource, including alternate IDs, from the precomputed
-/// closure: one binary search, no walk.
 pub fn isA(self: *const Vocabulary, child: []const u8, parent: []const u8) error{UnknownTerm}!bool {
     const descendant = (self.lookup(child) orelse return error.UnknownTerm).term.index;
     const ancestor = (self.lookup(parent) orelse return error.UnknownTerm).term.index;
@@ -488,9 +426,6 @@ pub fn isA(self: *const Vocabulary, child: []const u8, parent: []const u8) error
     }.order) != null;
 }
 
-/// Expands direct `has_value_type` edges recursively into caller-owned slots.
-/// XSD targets and semantic terms without further value-type edges are leaves.
-/// Returns the filled prefix, preserving multiplicity. On failure its contents are partial.
 pub fn valueTypes(
     self: *const Vocabulary,
     accession: []const u8,
@@ -504,21 +439,17 @@ pub fn valueTypes(
     return output[0..filled];
 }
 
-/// The file's header field at a position (`format-version`, `data-version`, remarks, and others)
-/// as written, or null past the last.
 pub fn header(self: *const Vocabulary, index: usize) ?Field {
     const tables = self.detailTables();
     if (index >= tables.header_tags.count()) return null;
     return .{ .tag = tables.header_tags.get(index), .value = tables.header_values.get(index) };
 }
 
-/// The releases this resource's history records, oldest first; empty without history.
 pub fn releases(self: *const Vocabulary) Strings {
     const recorded = self.historyTables() orelse return .{};
     return recorded.releases;
 }
 
-/// The position in `releases` of a release this resource's history records, by exact text.
 pub fn findRelease(self: *const Vocabulary, version: []const u8) ?usize {
     const recorded = self.historyTables() orelse return null;
     var low: usize = 0;
@@ -533,6 +464,31 @@ pub fn findRelease(self: *const Vocabulary, version: []const u8) ?usize {
         }
     }
     return null;
+}
+
+pub const Owned = struct {
+    allocator: std.mem.Allocator,
+    storage: obo.Storage,
+    core: Core,
+    parsed: Parsed,
+    vocabulary: Vocabulary,
+
+    pub fn deinit(self: *Owned) void {
+        const allocator = self.allocator;
+        allocator.free(self.storage);
+        allocator.destroy(self);
+    }
+};
+
+pub const ParseError = obo.Error;
+
+pub fn parseObo(allocator: std.mem.Allocator, bytes: []const u8, identity: Identity) ParseError!*Owned {
+    const owned = try allocator.create(Owned);
+    errdefer allocator.destroy(owned);
+    owned.allocator = allocator;
+    owned.storage = try obo.parse(allocator, bytes, identity, &owned.core, &owned.parsed);
+    owned.vocabulary = .{ .identity = identity, .core = &owned.core, .tiers = .{ .parsed = &owned.parsed } };
+    return owned;
 }
 
 fn target(self: *const Vocabulary, value: u32) Target {
@@ -560,36 +516,6 @@ fn historyTables(self: *const Vocabulary) ?*const History {
         .bundled => |index| if (generated_data.HISTORIES[index]) |*found| found else null,
         .parsed => null,
     };
-}
-
-/// A vocabulary `parseObo` built, with storage it owns until `deinit`.
-pub const Owned = struct {
-    arena: std.heap.ArenaAllocator,
-    core: Core,
-    parsed: Parsed,
-    vocabulary: Vocabulary,
-
-    pub fn deinit(self: *Owned) void {
-        const allocator = self.arena.child_allocator;
-        self.arena.deinit();
-        allocator.destroy(self);
-    }
-};
-
-pub const ParseError = obo.Error;
-
-/// Parses an OBO 1.2 or 1.4 file of at most `obo.MAX_BYTES` into tables that work as the bundled
-/// ones do, and keeps every `[Term]` stanza field as written. `identity` is kept as given, its
-/// strings borrowed: they must outlive the result. A nonempty
-/// `source_version` must equal the file's `data-version`. A cycle in `is_a` is an error.
-pub fn parseObo(allocator: std.mem.Allocator, bytes: []const u8, identity: Identity) ParseError!*Owned {
-    const owned = try allocator.create(Owned);
-    errdefer allocator.destroy(owned);
-    owned.arena = .init(allocator);
-    errdefer owned.arena.deinit();
-    try obo.parse(owned.arena.allocator(), bytes, identity, &owned.core, &owned.parsed);
-    owned.vocabulary = .{ .identity = identity, .core = &owned.core, .tiers = .{ .parsed = &owned.parsed } };
-    return owned;
 }
 
 const Walk = struct {

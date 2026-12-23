@@ -1,15 +1,12 @@
-//! Generates pinned vocabulary tables and reviews explicit local OBO candidates offline.
+//! Generates the vocabulary tables and reviews candidates for them, offline. A failure prints its
+//! error and exits with status 1.
 //!
-//! `inspect` checks a manifest and the digests of its two OBO files, then prints their counts and
-//! monitored terms. `candidate` writes the manifest for two new OBO files and their upstream
-//! commits: digests, versions, and counts filled in. `review` compares candidates with the
-//! bundled tables, failing on changes nobody reviewed. `history` records each resource's releases
-//! from lists of its OBO files, oldest first: when each term first appeared, became obsolete, and
-//! what it was called before. `extend` records further releases onto a history already written.
-//! `generate` reviews, generates the tables twice, and writes `OUTPUT.zig` atomically only when
-//! both runs match. `scan` resolves the parameters of explicit mzML files and lists each term
-//! finding.
-//! Nothing uses the network; a failure prints its error and exits with status 1.
+//! `inspect` checks a manifest against its two OBO files and prints their counts. `candidate`
+//! writes the manifest of two new ones. `review` compares candidates with the bundled tables and
+//! fails on changes that nobody has approved. `history` records the releases of each vocabulary
+//! from its OBO files, oldest first, and `extend` adds later ones. `generate` reviews, generates
+//! the tables twice, and writes them only when both runs agree. `scan` lists what the parameters of
+//! explicit mzML files resolve to.
 
 const std = @import("std");
 const zmz = @import("zmz");
@@ -197,7 +194,6 @@ fn digestHex(allocator: std.mem.Allocator, bytes: []const u8) ![]const u8 {
     return allocator.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
 }
 
-// Parses a resource and checks that the file names the ontology its key expects.
 fn parseResource(allocator: std.mem.Allocator, bytes: []const u8, identity: Vocabulary.Identity) !*Vocabulary.Owned {
     const owned = try Vocabulary.parseObo(allocator, bytes, identity);
     errdefer owned.deinit();
@@ -218,7 +214,6 @@ fn dataVersion(resource: *const Vocabulary) []const u8 {
     return headerValue(resource, "data-version") orelse "";
 }
 
-// The release name a manifest records: UO's data-version is `releases/DATE`.
 fn releaseName(key: []const u8, source_version: []const u8) []const u8 {
     if (std.mem.eql(u8, key, "uo") and std.mem.startsWith(u8, source_version, "releases/"))
         return source_version["releases/".len..];
@@ -281,7 +276,6 @@ fn scan(allocator: std.mem.Allocator, io: std.Io, path: []const u8, output: *std
     return counts;
 }
 
-// One accession and name pair the file uses with a finding: how often, and what was found.
 const Finding = struct {
     occurrences: usize = 0,
     unknown: bool = false,
@@ -370,7 +364,6 @@ fn event(writer: *std.Io.Writer, kind: []const u8, resource: []const u8, accessi
 
 const RelationView = struct { kind: []const u8, target: []const u8, modifiers: []const u8 };
 
-// A term's modeled metadata as plain values, for comparison and reports.
 const TermView = struct {
     id: []const u8,
     name: []const u8,
@@ -387,9 +380,6 @@ const TermView = struct {
 };
 
 fn view(allocator: std.mem.Allocator, term: Vocabulary.Term) !TermView {
-    var parents: std.ArrayList([]const u8) = .empty;
-    var targets = term.targets("is_a");
-    while (targets.next()) |parent| try parents.append(allocator, parent);
     var relationships: std.ArrayList(RelationView) = .empty;
     var edges = term.relationships();
     while (edges.next()) |edge| try relationships.append(allocator, .{ .kind = edge.kind, .target = edge.target.id, .modifiers = edge.modifiers });
@@ -402,7 +392,7 @@ fn view(allocator: std.mem.Allocator, term: Vocabulary.Term) !TermView {
         .alternate_ids = try collect(allocator, []const u8, term.alternateIds()),
         .replaced_by = try collect(allocator, []const u8, term.replacedBy()),
         .consider = try collect(allocator, []const u8, term.consider()),
-        .parents = parents.items,
+        .parents = try collect(allocator, []const u8, term.targets("is_a")),
         .relationships = relationships.items,
         .xrefs = try collect(allocator, Vocabulary.Text, term.xrefs()),
         .subsets = try collect(allocator, []const u8, term.subsets()),
@@ -478,7 +468,6 @@ fn review(allocator: std.mem.Allocator, writer: *std.Io.Writer, baseline: []cons
             }
             if (!sameBinaryXrefs(before.xrefs, after.xrefs))
                 try event(writer, "binary_xrefs", key, after.id, before.xrefs, after.xrefs);
-            // Subsets group terms for distribution; the format kernel never reads them.
             var kernel_after = after;
             kernel_after.subsets = before.subsets;
             if (!equal(before, kernel_after) and isKernel(after.id)) {
@@ -553,7 +542,6 @@ const Approval = struct {
     evidence: []const u8,
 };
 
-// Approval records require upstream intent or codec/writer review evidence for these exact bytes.
 const APPROVALS: []const Approval = &.{};
 
 fn approved(identity: Vocabulary.Identity, accession: []const u8, change: @FieldType(Approval, "change")) bool {
@@ -663,9 +651,6 @@ fn countOf(iterator: anytype) usize {
 
 // --- Release history ---
 
-// Per resource: the releases recorded, oldest first, and per term the release it first appeared
-// in (absent: present in the first recorded release), the release it became obsolete in, and its
-// former canonical names with the last release using each.
 const History = struct {
     resources: std.ArrayList(Resource) = .empty,
 
@@ -752,9 +737,6 @@ const History = struct {
         return null;
     }
 
-    // Records one more release: new terms, newly obsolete terms, and renames since `old`, the
-    // release at index `old_release`. A term this release adds already obsolete became obsolete
-    // here; one obsolete in the first recorded release has no known start and stays unrecorded.
     fn record(allocator: std.mem.Allocator, resource: *Resource, old: ?*const Release, old_release: u16, new: *const Release) !u16 {
         for (resource.releases.items) |known| if (std.mem.eql(u8, known, new.version)) return error.ReleaseAlreadyRecorded;
         if (resource.releases.items.len == std.math.maxInt(u16) - 1) return error.InvalidHistory;
@@ -781,11 +763,6 @@ const History = struct {
     }
 };
 
-// What history needs from one release: its version, and each term's name and obsolete flag.
-// Read tolerantly, because old releases repeat IDs and fields the library parser refuses: the
-// first stanza for an ID wins. Names decode as the library decodes them. A file without a
-// `data-version` is named by the day of its `date:` header, as documents declare such releases
-// (Unit Ontology files before 2023 say `date: 09:04:2014 13:37`, and documents `09:04:2014`).
 const Release = struct {
     version: []const u8,
     terms: std.StringArrayHashMapUnmanaged(State) = .empty,
@@ -829,7 +806,6 @@ const Release = struct {
         return release;
     }
 
-    // A line without its trailing comment and surrounding blanks.
     fn fieldText(physical: []const u8) []const u8 {
         const line = std.mem.trim(u8, physical, " \t\r");
         var i: usize = 0;
@@ -841,7 +817,6 @@ const Release = struct {
         return line;
     }
 
-    // The name before any `{...}` modifiers, with OBO escapes decoded.
     fn decodeName(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
         var result: std.ArrayList(u8) = .empty;
         var i: usize = 0;
@@ -863,9 +838,6 @@ const Release = struct {
     }
 };
 
-// Records one resource's releases from its OBO files, oldest first; a file repeating a recorded
-// release adds nothing. A resource the history already holds is extended: its list starts with
-// the last recorded release, the baseline the next release is compared with.
 fn recordReleases(allocator: std.mem.Allocator, io: std.Io, history: *History, key: []const u8, paths: []const []const u8) !void {
     const resource = for (history.resources.items) |*found| {
         if (std.mem.eql(u8, found.key, key)) break found;
@@ -896,7 +868,6 @@ fn recordReleases(allocator: std.mem.Allocator, io: std.Io, history: *History, k
 // --- Generated tables ---
 
 fn generate(allocator: std.mem.Allocator, writer: *std.Io.Writer, resources: []const *const Vocabulary, history: *const History) !void {
-    // A history ends at the release it describes, or its first releases and names would be stale.
     for (resources) |resource| if (history.findConst(resource.identity.key)) |recorded| {
         const releases = recorded.releases.items;
         if (releases.len == 0 or !std.mem.eql(u8, releases[releases.len - 1], dataVersion(resource)))
@@ -942,7 +913,6 @@ fn generate(allocator: std.mem.Allocator, writer: *std.Io.Writer, resources: []c
     try writer.writeAll(try tree.renderAlloc(allocator));
 }
 
-// The history tables in the resource's term order.
 fn historyTables(allocator: std.mem.Allocator, recorded: *const History.Resource, resource: *const Vocabulary) !Vocabulary.History {
     const terms = resource.count();
     const first = try allocator.alloc(u16, terms);
@@ -1022,7 +992,6 @@ fn writeZig(writer: *std.Io.Writer, value: anytype) std.Io.Writer.Error!void {
     }
 }
 
-// A Zig string literal: printable bytes as they are, others escaped.
 fn writeString(writer: *std.Io.Writer, bytes: []const u8) std.Io.Writer.Error!void {
     try writer.writeByte('"');
     for (bytes) |byte| switch (byte) {
@@ -1127,10 +1096,8 @@ test "[unit] - [vocabulary history]: records new, newly obsolete, added obsolete
     try std.testing.expectEqual(@as(?u16, 1), recorded.first.get("X:2"));
     try std.testing.expectEqual(@as(?u16, null), recorded.first.get("X:1"));
     try std.testing.expectEqual(@as(?u16, 2), recorded.obsolete_since.get("X:1"));
-    // Added already obsolete: obsolete since the release that added it.
     try std.testing.expectEqual(@as(?u16, 2), recorded.first.get("X:3"));
     try std.testing.expectEqual(@as(?u16, 2), recorded.obsolete_since.get("X:3"));
-    // Obsolete before the first recorded release: no known start.
     try std.testing.expectEqual(@as(?u16, null), recorded.obsolete_since.get("X:0"));
     try std.testing.expectEqualStrings("one", recorded.former.get("X:1").?.items[0].name);
     try std.testing.expectEqual(@as(u16, 0), recorded.former.get("X:1").?.items[0].last);
@@ -1164,7 +1131,6 @@ test "[unit] - [vocabulary history]: extending a history from its last release e
     var resumed = try History.parse(allocator, try extended.render(allocator));
     try recordReleases(allocator, std.testing.io, &resumed, "example", paths[1..3]);
     try std.testing.expectEqualStrings(try whole.render(allocator), try resumed.render(allocator));
-    // Without the last recorded release there is nothing to compare the next one with.
     var missing = try History.parse(allocator, try extended.render(allocator));
     try std.testing.expectError(error.MissingBaselineRelease, recordReleases(allocator, std.testing.io, &missing, "example", paths[2..3]));
 }
@@ -1183,7 +1149,6 @@ test "[unit] - [vocabulary history]: reads names as the library does, from relea
         try std.testing.expectEqualStrings(term.name(), state.name);
         try std.testing.expectEqual(term.obsolete(), state.obsolete);
     }
-    // A repeated ID and a repeated field: the first stanza and the first name win.
     const repeated = try Release.read(allocator, "format-version: 1.2\ndata-version: 7 ! comment\n" ++
         "[Term]\nid: X:1\nname: first\\Wname {source=\"x\"} ! note\nname: second\n[Typedef]\nid: part_of\nname: part of\n" ++
         "[Term]\nid: X:1\nname: again\nis_obsolete: true\n");
@@ -1238,7 +1203,6 @@ test "[failure] - [vocabulary update]: blocks removals, kernel changes, and new 
     const identity = baseline[0].identity;
     var probe = identity;
     probe.source_version = "";
-    // A candidate changing one kernel term's name, and one without a monitored term.
     const kernel = try Vocabulary.parseObo(std.testing.allocator, header ++ "[Term]\nid: MS:1000523\nname: changed kernel label\n", probe);
     defer kernel.deinit();
     var report: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -1257,7 +1221,6 @@ test "[failure] - [vocabulary update]: blocks removals, kernel changes, and new 
     try std.testing.expect(try review(allocator, &report.writer, &.{before.vocabulary}, &.{&after.vocabulary}));
     try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"kind\":\"blocked_disposition\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, report.written(), "\"kind\":\"active_family\"") != null);
-    // A kernel term that only joins a subset is reported, not blocked.
     const plain = try Vocabulary.parseObo(std.testing.allocator, header ++ "[Term]\nid: MS:1000523\nname: 64-bit float\n", probe);
     defer plain.deinit();
     const grouped = try Vocabulary.parseObo(std.testing.allocator, header ++ "[Term]\nid: MS:1000523\nname: 64-bit float\nsubset: core\n", probe);
@@ -1290,7 +1253,6 @@ test "[property] - [vocabulary coverage]: every active monitored term has one re
 
 test "[property] - [vocabulary coverage]: an encoding term is supported exactly when the library decodes it" {
     for (DISPOSITIONS) |entry| {
-        // Array roles select no bytes; the primitives and codecs do.
         if (entry.family == 1) continue;
         for (entry.terms) |id| {
             const decoded = switch (mzml.model.encodingTerm(id) orelse return error.TestUnexpectedResult) {

@@ -69,7 +69,10 @@ fn reencodeReferenceAllocated(allocator: std.mem.Allocator) !void {
     defer builder.deinit();
     const values = [_]f32{ 5, 6 };
     const first_source = source.binaryArrays()[0];
-    try std.testing.expectError(error.GroupRewriteRequired, builder.prepareArrayFrom(f32, &values, first_source, header.groups, .{ .pipeline = .zlib }, &encoder));
+    try std.testing.expectError(
+        error.GroupRewriteRequired,
+        builder.prepareArrayFrom(f32, &values, first_source, header.groups, .{ .pipeline = .zlib }, &encoder),
+    );
     const first = try prepared_header.prepareArray(&builder, f32, &values, first_source, .{ .pipeline = .zlib }, &encoder);
     try std.testing.expectEqualDeep(first_source.params[0].group_ref.xml, first.array.node.params[0].group_ref.xml);
     try std.testing.expectEqualStrings(prepared_header.header.groups[1].id, first.array.node.params[0].group_ref.ref.?);
@@ -144,7 +147,11 @@ test "[integration] - [parameter namespaces]: reencoding keeps reference and mem
                 var buffer: [8192]u8 = undefined;
                 var sink = std.Io.Writer.fixed(&buffer);
                 try support.writeSingleRecord(allocator, &sink, prepared.header, prepared.record.node, indexed, &.{prepared.payload});
-                var lookup = try mzml.IndexedReader.build(allocator, .{ .bytes = sink.buffered() }, .{ .policy = if (indexed) .open_embedded else .rebuild });
+                var lookup = try mzml.IndexedReader.build(
+                    allocator,
+                    .{ .bytes = sink.buffered() },
+                    .{ .policy = if (indexed) .open_embedded else .rebuild },
+                );
                 defer lookup.deinit();
                 var decoded = mzml.DecodedArrays.init(allocator, .{});
                 defer decoded.deinit();
@@ -233,17 +240,41 @@ test "[integration] - [mzML containers]: prepared writing preserves extra contai
 }
 
 test "[integration] - [group reencoding]: handles partial groups, ID collisions, and ordered XML" {
-    const xml: mzml.cv.ParameterXml = .{ .attributes = &.{.{ .name = "extra", .value = "keep" }}, .content = &.{.{ .xml = "<e:detail xmlns:e='urn:producer'/>" }} };
-    const primitive: mzml.model.Node = .{ .kind = .referenceable_param_group, .attributes = &.{.{ .name = "id", .value = " zmz-reencoded-0 " }}, .params = &.{.{ .cv = .{ .accession = .{ .raw = "MS:1000523" }, .name = "64-bit float", .xml = &xml } }} };
-    const codec: mzml.model.Node = .{ .kind = .referenceable_param_group, .attributes = &.{.{ .name = "id", .value = "codec" }}, .params = &.{.{ .cv = .{ .accession = .{ .raw = "MS:1000576" }, .name = "no compression" } }} };
-    const unused: mzml.model.Node = .{ .kind = .referenceable_param_group, .attributes = &.{.{ .name = "id", .value = "unused" }}, .params = &.{.{ .group_ref = .{ .ref = "absent" } }} };
-    const list: mzml.model.Node = .{ .kind = .referenceable_param_group_list, .attributes = &.{ .{ .name = "count", .value = "3" }, .{ .name = "extra", .value = "list" } }, .children = &.{ primitive, codec, unused }, .content = &.{ .items = &.{ .{ .children = 3 }, .{ .xml = "<e:note xmlns:e='urn:producer'/>" } } } };
+    const xml: mzml.cv.ParameterXml = .{
+        .attributes = &.{.{ .name = "extra", .value = "keep" }},
+        .content = &.{.{ .xml = "<e:detail xmlns:e='urn:producer'/>" }},
+    };
+    const primitive: mzml.model.Node = .{
+        .kind = .referenceable_param_group,
+        .attributes = &.{.{ .name = "id", .value = " zmz-reencoded-0 " }},
+        .params = &.{.{ .cv = .{ .accession = .{ .raw = "MS:1000523" }, .name = "64-bit float", .xml = &xml } }},
+    };
+    const codec: mzml.model.Node = .{
+        .kind = .referenceable_param_group,
+        .attributes = &.{.{ .name = "id", .value = "codec" }},
+        .params = &.{.{ .cv = .{ .accession = .{ .raw = "MS:1000576" }, .name = "no compression" } }},
+    };
+    const unused: mzml.model.Node = .{
+        .kind = .referenceable_param_group,
+        .attributes = &.{.{ .name = "id", .value = "unused" }},
+        .params = &.{.{ .group_ref = .{ .ref = "absent" } }},
+    };
+    const list: mzml.model.Node = .{
+        .kind = .referenceable_param_group_list,
+        .attributes = &.{ .{ .name = "count", .value = "3" }, .{ .name = "extra", .value = "list" } },
+        .children = &.{ primitive, codec, unused },
+        .content = &.{ .items = &.{ .{ .children = 3 }, .{ .xml = "<e:note xmlns:e='urn:producer'/>" } } },
+    };
     const header: mzml.model.Header = .{ .document = .{ .kind = .mzml, .children = &.{list} }, .run = .{ .kind = .run }, .groups = &.{} };
     var owner = mzml.Builder.init(std.testing.allocator, .{});
     defer owner.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
-    const prepared = try owner.reencoding(header, &.{ .{ .primitive = .float32, .pipeline = .zlib }, .{ .primitive = .float64, .pipeline = .zlib }, .{ .primitive = .float32, .pipeline = .zlib } });
+    const prepared = try owner.reencoding(header, &.{
+        .{ .primitive = .float32, .pipeline = .zlib },
+        .{ .primitive = .float64, .pipeline = .zlib },
+        .{ .primitive = .float32, .pipeline = .zlib },
+    });
     try std.testing.expectEqual(@as(usize, 5), prepared.header.groups.len);
     try std.testing.expectEqualStrings("zmz-reencoded-1", prepared.header.groups[3].id);
     try std.testing.expectEqualStrings("zmz-reencoded-2", prepared.header.groups[4].id);
@@ -255,13 +286,20 @@ test "[integration] - [group reencoding]: handles partial groups, ID collisions,
     try std.testing.expectEqualDeep(&xml, prepared.header.groups[3].entries[0].cv.xml.?);
     var builder = mzml.Builder.init(std.testing.allocator, .{});
     defer builder.deinit();
-    const array: mzml.model.Node = .{ .kind = .binary_data_array, .params = &.{ .{ .group_ref = .{ .ref = "zmz-reencoded-0", .xml = &xml } }, .{ .group_ref = .{ .ref = " codec ", .xml = &xml } } }, .children = &.{.{ .kind = .binary }} };
+    const array: mzml.model.Node = .{
+        .kind = .binary_data_array,
+        .params = &.{ .{ .group_ref = .{ .ref = "zmz-reencoded-0", .xml = &xml } }, .{ .group_ref = .{ .ref = " codec ", .xml = &xml } } },
+        .children = &.{.{ .kind = .binary }},
+    };
     const result = try prepared.prepareArray(&builder, f32, &.{ 1, 2 }, array, .{ .pipeline = .zlib }, &encoder);
     try std.testing.expectEqualStrings("zmz-reencoded-1", result.array.node.params[0].group_ref.ref.?);
     try std.testing.expectEqualStrings("zmz-reencoded-2", result.array.node.params[1].group_ref.ref.?);
     try std.testing.expectEqualDeep(&xml, result.array.node.params[0].group_ref.xml.?);
     try std.testing.expectEqualDeep(&xml, result.array.node.params[1].group_ref.xml.?);
-    try std.testing.expectError(error.GroupRewriteRequired, prepared.prepareArray(&builder, i32, &.{1}, array, .{ .pipeline = .zlib }, &encoder));
+    try std.testing.expectError(
+        error.GroupRewriteRequired,
+        prepared.prepareArray(&builder, i32, &.{1}, array, .{ .pipeline = .zlib }, &encoder),
+    );
     var limited = mzml.Builder.init(std.testing.allocator, .{ .bytes = 1 });
     defer limited.deinit();
     try std.testing.expectError(error.LimitExceeded, limited.reencoding(header, &.{.{ .primitive = .float32, .pipeline = .zlib }}));
@@ -281,6 +319,7 @@ fn replaceArrayAllocated(allocator: std.mem.Allocator) !void {
         .attributes = &.{
             .{ .name = "dataProcessingRef", .value = "array-processing" },
             .{ .name = "arrayLength", .value = "3" },
+            .{ .name = "encodedLength", .value = "12" },
             .{ .name = "extra", .value = "keep" },
         },
         .params = &.{ .{ .group_ref = .{ .ref = "encoding" } }, .{ .user = .{ .name = "local note", .value = "" } }, params[1], params[2] },
@@ -307,9 +346,11 @@ fn replaceArrayAllocated(allocator: std.mem.Allocator) !void {
             try std.testing.expect(source.attribute("dataProcessingRef").?.ptr != result.array.node.attribute("dataProcessingRef").?.ptr);
             try std.testing.expectEqualStrings("keep", result.array.node.attribute("extra").?);
             try std.testing.expectEqual(length, try mzml.cv.parseInteger(usize, result.array.node.attribute("arrayLength")));
-            // The source's encodedLength is kept; the writer replaces it.
-            try std.testing.expectEqualDeep(source.attribute("encodedLength"), result.array.node.attribute("encodedLength"));
-            try std.testing.expectEqualDeep(mzml.model.Encoding{ .primitive = .float32, .pipeline = pipeline }, try mzml.model.arrayEncoding(result.array.node, &.{}));
+            try std.testing.expectEqualStrings("12", result.array.node.attribute("encodedLength").?);
+            try std.testing.expectEqualDeep(
+                mzml.model.Encoding{ .primitive = .float32, .pipeline = pipeline },
+                try mzml.model.arrayEncoding(result.array.node, &.{}),
+            );
             try std.testing.expectEqual(@as(usize, 8), result.array.node.params.len);
             try std.testing.expectEqualDeep(params[0], result.array.node.params[0]);
             try std.testing.expectEqualDeep(params[3], result.array.node.params[3]);
@@ -470,7 +511,10 @@ test "[integration] - [prepared construction]: declares the encoding and borrows
                 try std.testing.expectEqual(@as(?[]const u8, null), result.array.node.child(.binary).?.text);
                 try std.testing.expectEqual(null, result.array.node.attribute("encodedLength"));
                 try std.testing.expectEqual(length, result.array.length);
-                try std.testing.expectEqual(std.mem.sliceAsBytes(values[0..length]).ptr, std.mem.sliceAsBytes(@field(result.payload.source.values, @tagName(mzml.model.Primitive.of(T)))).ptr);
+                try std.testing.expectEqual(
+                    std.mem.sliceAsBytes(values[0..length]).ptr,
+                    std.mem.sliceAsBytes(@field(result.payload.source.values, @tagName(mzml.model.Primitive.of(T)))).ptr,
+                );
                 const declared = try mzml.model.arrayEncoding(result.array.node, &.{});
                 try std.testing.expectEqual(mzml.model.Primitive.of(T), declared.primitive);
                 var output: [5]T = undefined;
@@ -488,7 +532,7 @@ test "[integration] - [prepared construction]: keeps builder and writer failure 
     defer encoder.deinit();
     var other = mzml.Builder.init(std.testing.allocator, .{});
     defer other.deinit();
-    const options: mzml.Builder.ArrayOptions = .{ .cv_ref = "MS", .role = .{ .cv_ref = "MS", .accession = mzml.model.Terms.MZ_ARRAY, .name = "m/z array" } };
+    const options = support.MZ_OPTIONS;
     var intensity_options = options;
     intensity_options.role.accession = mzml.model.Terms.INTENSITY_ARRAY;
     intensity_options.role.name = "intensity array";
@@ -496,17 +540,18 @@ test "[integration] - [prepared construction]: keeps builder and writer failure 
     const b = try builder.prepareArray(f64, &.{2}, intensity_options, &encoder);
     try std.testing.expectError(error.InvalidState, other.record(.spectrum, "scan=1", 0, 1, &.{}, &.{}, &.{ a.array, b.array }));
     try std.testing.expectError(error.InvalidOptions, builder.record(.spectrum, "scan=1", 0, 2, &.{}, &.{}, &.{ a.array, b.array }));
-    // Every argument the builder cannot use is the same caller mistake.
     try std.testing.expectError(error.InvalidOptions, builder.record(.scan, "bad", 0, 0, &.{}, &.{}, &.{}));
     try std.testing.expectError(error.InvalidOptions, builder.record(.spectrum, "", 0, 0, &.{}, &.{}, &.{}));
-    try std.testing.expectError(error.InvalidOptions, builder.record(.spectrum, "scan=1", 0, 0, &.{}, &.{.{ .kind = .binary_data_array_list }}, &.{}));
+    try std.testing.expectError(
+        error.InvalidOptions,
+        builder.record(.spectrum, "scan=1", 0, 0, &.{}, &.{.{ .kind = .binary_data_array_list }}, &.{}),
+    );
     try std.testing.expectError(error.InvalidOptions, builder.cvDeclaration(.{ .id = "MS", .uri = "urn:ms" }));
     var unnamed = options;
     unnamed.role.name = null;
     try std.testing.expectError(error.InvalidOptions, builder.prepareArray(f64, &.{1}, unnamed, &encoder));
     const single = try builder.record(.spectrum, "scan=1", 0, 1, &.{}, &.{}, &.{a.array});
     try std.testing.expectEqual(@as(usize, 1), single.binaryArrays().len);
-    // A reset frees what the arrays point into.
     var stale = mzml.Builder.init(std.testing.allocator, .{});
     defer stale.deinit();
     const old = try stale.prepareArray(f64, &.{1}, options, &encoder);
@@ -518,13 +563,11 @@ test "[integration] - [prepared construction]: keeps builder and writer failure 
     try std.testing.expectEqualDeep(bad.role.unit, partial.array.node.params[0].cv.unit);
     bad = options;
     bad.encoding.pipeline = .zlib;
-    // The encoder supplies its own compressor for zlib pipelines when the record is written.
     try std.testing.expect((try builder.prepareArray(f64, &.{1}, bad, &encoder)).payload == .source);
     bad.encoding.pipeline = .linear;
     try std.testing.expectError(error.MissingFixedPoint, builder.prepareArray(f64, &.{1}, bad, &encoder));
     try std.testing.expectError(error.MissingFixedPoint, builder.prepareArray(f32, &.{1}, bad, &encoder));
     try std.testing.expectError(error.TypeMismatch, builder.prepareArray(i32, &.{1}, bad, &encoder));
-    // A bad fixed point fails here, not midway through a written record.
     for ([_]mzml.arrays.Pipeline{ .linear, .slof_zlib }) |pipeline| {
         bad.encoding.pipeline = pipeline;
         for ([_]f64{ 0, -1, std.math.nan(f64), std.math.inf(f64) }) |fixed_point| {
@@ -577,7 +620,6 @@ test "[integration] - [mzML construction]: writes and decodes every declared pip
             if (encoding.pipeline == .pic or encoding.pipeline == .pic_zlib) {
                 const decoded = try mzml.base64.decode(&wire_buffer, array.node.child(.binary).?.text.?);
                 const wire = if (encoding.pipeline == .pic_zlib) try mzml.zlib.decompress(&transformed, decoded) else decoded;
-                // Each PIC integer has seven leading zero nibbles, followed by 1, 2, or 3.
                 try std.testing.expectEqualSlices(u8, &.{ 0x71, 0x72, 0x73 }, wire);
             }
         }
@@ -621,7 +663,7 @@ test "[integration] - [mzML construction]: cleans failed allocations and keeps s
         try std.testing.expectEqualStrings(spelling, (try builder.number(.{}, value)).value.?);
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
-    const options: mzml.Builder.ArrayOptions = .{ .cv_ref = "MS", .role = .{ .cv_ref = "MS", .accession = mzml.model.Terms.MZ_ARRAY, .name = "m/z array" } };
+    const options = support.MZ_OPTIONS;
     const array = (try builder.prepareArray(f64, &.{1}, options, &encoder)).array;
     try std.testing.expectEqual(null, array.node.attribute("arrayLength"));
     try std.testing.expectEqual(null, array.node.attribute("dataProcessingRef"));
@@ -640,7 +682,6 @@ test "[integration] - [mzML construction]: cleans failed allocations and keeps s
     bad = options;
     bad.encoding.pipeline = .pic;
     try std.testing.expectError(error.TypeMismatch, builder.prepareArray(i64, &.{1}, bad, &encoder));
-    // f32 Numpress input keeps its declared 32-bit float term; reading decodes it to f64.
     const narrow = (try builder.prepareArray(f32, &.{1}, bad, &encoder)).array;
     try std.testing.expectEqualStrings("MS:1000521", narrow.node.params[1].cv.accession.?.raw);
 }
@@ -699,8 +740,12 @@ test "[integration] - [mzML construction]: preserves partial fields and supplied
     var arrays: [3]mzml.Builder.Array = undefined;
     var payloads: [3]mzml.Writer.ArrayPayload = undefined;
     const values = [_]f64{ 1, 2, 3 };
-    for ([_]mzml.cv.Accession{ mzml.model.Terms.INTENSITY_ARRAY, mzml.model.Terms.TIME_ARRAY, mzml.model.Terms.MZ_ARRAY }, &arrays, &payloads, 0..) |role, *array, *payload, position| {
-        const prepared = try builder.prepareArray(f64, values[position..][0..1], .{ .cv_ref = "MS", .role = .{ .cv_ref = "MS", .accession = role, .name = "caller role" } }, &encoder);
+    const roles = [_]mzml.cv.Accession{ mzml.model.Terms.INTENSITY_ARRAY, mzml.model.Terms.TIME_ARRAY, mzml.model.Terms.MZ_ARRAY };
+    for (roles, &arrays, &payloads, 0..) |role, *array, *payload, position| {
+        const prepared = try builder.prepareArray(f64, values[position..][0..1], .{
+            .cv_ref = "MS",
+            .role = .{ .cv_ref = "MS", .accession = role, .name = "caller role" },
+        }, &encoder);
         array.* = prepared.array;
         payload.* = prepared.payload;
     }
@@ -727,7 +772,7 @@ test "[integration] - [mzML construction]: preserves partial fields and supplied
 
 test "[integration] - [mzML header IDs]: preserves document labels, run labels, and source references" {
     inline for (.{ "sw", "", "ic" }) |id| {
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "id='example'", "id='" ++ id ++ "'");
+        const source = try support.replaced(support.DOCUMENT, "id='example'", "id='" ++ id ++ "'");
         defer std.testing.allocator.free(source);
         var input = std.Io.Reader.fixed(source);
         var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
@@ -738,7 +783,7 @@ test "[integration] - [mzML header IDs]: preserves document labels, run labels, 
         try std.testing.expectEqualStrings(id, copied.document.attribute("id").?);
     }
     inline for (.{ "sw", "ic", "run label: 1" }) |id| {
-        const source = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, "id='r'", "id='" ++ id ++ "'");
+        const source = try support.replaced(support.DOCUMENT, "id='r'", "id='" ++ id ++ "'");
         defer std.testing.allocator.free(source);
         var source_input = std.Io.Reader.fixed(source);
         var source_reader = try mzml.StreamReader.init(std.testing.allocator, &source_input, .{});
@@ -754,7 +799,6 @@ test "[integration] - [mzML header IDs]: preserves document labels, run labels, 
     var header = (try reader.readHeader()).*;
     var builder = mzml.Builder.init(std.testing.allocator, .{});
     defer builder.deinit();
-    // A reference to the document's ID, to no ID, and to an ID of another kind stays as written.
     for ([_][]const u8{ "example", "missing", "sw" }) |reference| {
         header.run.attributes = &.{
             .{ .name = "id", .value = "r" },
@@ -780,14 +824,16 @@ test "[failure] - [group reencoding]: refuses a reencoding whose builder was res
     const values = [_]f32{1};
     _ = try prepared.prepareArray(&builder, f32, &values, record.binaryArrays()[0], .{ .pipeline = .zlib }, &encoder);
     header_builder.reset();
-    try std.testing.expectError(error.InvalidState, prepared.prepareArray(&builder, f32, &values, record.binaryArrays()[0], .{ .pipeline = .zlib }, &encoder));
+    try std.testing.expectError(
+        error.InvalidState,
+        prepared.prepareArray(&builder, f32, &values, record.binaryArrays()[0], .{ .pipeline = .zlib }, &encoder),
+    );
 }
 
 test "[failure] - [mzML builder]: resolves an annotated group reference as parameter expansion does" {
     const float32: mzml.cv.Entry = .{ .cv = .{ .accession = .{ .raw = "MS:1000521" } } };
     const float64: mzml.cv.Entry = .{ .cv = .{ .accession = .{ .raw = "MS:1000523" } } };
     const none: mzml.cv.Entry = .{ .cv = .{ .accession = .{ .raw = "MS:1000576" } } };
-    // The reader accepts a repeated group ID, which the schema forbids.
     const groups = [_]mzml.cv.Group{
         .{ .id = "g", .entries = &.{ float32, none } },
         .{ .id = "g", .entries = &.{ float64, none } },
@@ -809,15 +855,18 @@ test "[failure] - [mzML builder]: resolves an annotated group reference as param
         }
     }.array;
 
-    // A reference that names its group's position means that group, the second "g" here, whose
-    // 64-bit type needs no rewrite; the first "g" would.
-    const hinted = try builder.prepareArrayFrom(f64, &values, referring(.{ .ref = "g", .xml = &annotation, .position = 1 }), &groups, .{}, &encoder);
+    const second = referring(.{ .ref = "g", .xml = &annotation, .position = 1 });
+    const hinted = try builder.prepareArrayFrom(f64, &values, second, &groups, .{}, &encoder);
     try std.testing.expectEqualStrings("g", hinted.array.node.params[0].group_ref.ref.?);
-    try std.testing.expectError(error.GroupRewriteRequired, builder.prepareArrayFrom(f64, &values, referring(.{ .ref = "g", .xml = &annotation, .position = 0 }), &groups, .{}, &encoder));
-    // A position whose ID does not match is no hint, and the repeated ID is then ambiguous.
-    try std.testing.expectError(error.DuplicateGroup, builder.prepareArrayFrom(f64, &values, referring(.{ .ref = "g", .xml = &annotation, .position = 2 }), &groups, .{}, &encoder));
-    try std.testing.expectError(error.DuplicateGroup, builder.prepareArrayFrom(f64, &values, referring(.{ .ref = "g", .xml = &annotation }), &groups, .{}, &encoder));
-    try std.testing.expectError(error.MissingGroup, builder.prepareArrayFrom(f64, &values, referring(.{ .ref = "absent", .xml = &annotation }), &groups, .{}, &encoder));
+    for ([_]struct { anyerror, mzml.cv.GroupRef }{
+        .{ error.GroupRewriteRequired, .{ .ref = "g", .xml = &annotation, .position = 0 } },
+        .{ error.DuplicateGroup, .{ .ref = "g", .xml = &annotation, .position = 2 } },
+        .{ error.DuplicateGroup, .{ .ref = "g", .xml = &annotation } },
+        .{ error.MissingGroup, .{ .ref = "absent", .xml = &annotation } },
+    }) |case| {
+        const refused = builder.prepareArrayFrom(f64, &values, referring(case[1]), &groups, .{}, &encoder);
+        try std.testing.expectError(case[0], refused);
+    }
     const unique = try builder.prepareArrayFrom(f64, &values, referring(.{ .ref = " other ", .xml = &annotation }), &groups, .{}, &encoder);
     try std.testing.expectEqualStrings(" other ", unique.array.node.params[0].group_ref.ref.?);
 }
