@@ -52,6 +52,11 @@ New here? [Getting started](https://github.com/eneskemalergin/zmz/wiki/Getting-s
 
 zmz needs Zig 0.16.0 and nothing else; zlib and Zstandard come from [zipir](https://github.com/eneskemalergin/zipir), fetched by hash.
 
+> [!NOTE]
+> **No macOS support for the time being.** GitHub's CI is the only place where I can test zmz on a Mac, and right now I cannot rely on it. Version 0.5.0 was finished, every other test had passed, and GitHub could not find one free Mac. It waited fifteen minutes, gave up without running a single test, and then did the same thing twice more. I do not have a good replacement, and I will not promise something that I cannot check.
+>
+> zmz may well run on your Mac. Nothing was taken out, and the tests passed when a machine finally showed up. But if a later version breaks there, you will know before I do. I would like to support macOS properly again, and I will as soon as I can test there. I am sorry about that and, to put it professionally, not amused.
+
 ```sh
 zig fetch --save git+https://github.com/eneskemalergin/zmz#v0.5.0
 ```
@@ -159,10 +164,11 @@ The tools with a lock are not public yet. [Built with zmz](https://github.com/en
 
 ## Status and limits
 
-zmz is in early development. Until 1.0 the API can change between versions. The tests run on x86_64 and aarch64 Linux on every pull request and every push to `main`, and on aarch64 macOS before each release; big-endian and 32-bit targets are refused at build time.
+zmz is in early development. Until 1.0 the API can change between versions. The tests run on x86_64 and aarch64 Linux on every pull request and every push to `main`; big-endian and 32-bit targets are refused at build time.
 
 Not supported yet:
 
+- macOS, for the reason given under [Install](#install);
 - formats other than mzML, MGF, and imzML (mzPeak, SDRF, and ProForma are planned);
 - looking records up in a gzip file; `.mzML.gz` and `.mgf.gz` are read and written forward;
 - in imzML, writing compressed arrays, the 8-bit and 16-bit integer types, or chromatograms, all of which are read;

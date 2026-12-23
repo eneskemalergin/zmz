@@ -63,9 +63,9 @@ One object belongs to one thread. Open one reader for each: [the recipe](Recipes
 
 No. zmz is a Zig library.
 
-**Does it work on Windows?**
+**Does it work on Windows or macOS?**
 
-It is not tested there. It is tested on x86_64 and aarch64 Linux and on aarch64 macOS ([Versions and compatibility](Versions-and-compatibility#zig-and-machines)).
+It is not tested on either, so there is no promise. The tests run on x86_64 and aarch64 Linux ([Versions and compatibility](Versions-and-compatibility#zig-and-machines)).
 
 **How much does it add to my program?**
 

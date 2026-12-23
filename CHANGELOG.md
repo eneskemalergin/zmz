@@ -6,9 +6,9 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-22
+## [0.5.0] - 2026-12-23
 
-zmz reads and writes gzipped mzML and MGF files, takes less time to read, copy, and write plain ones, and needs less memory for indexes. Values and written files are the same as with 0.4.0. Some files that 0.4.0 read are refused now, because their XML is broken or because they were made to use up time or memory.
+zmz reads and writes gzipped mzML and MGF files, takes less time to read, copy, and write plain ones, and needs less memory for indexes. Values and written files are the same as with 0.4.0. Some files that 0.4.0 read are refused now, because their XML is broken or because they were made to use up time or memory. This version supports Linux only: macOS is out for the time being.
 
 Four changes need action:
 
@@ -31,6 +31,10 @@ Four changes need action:
 - **Speed and memory**: reading, copying, and writing take less time, above all for metadata and for files with many small spectra. Decoding gains little where compressed arrays are nearly all of a file. Indexes and parsed vocabularies take less memory, and so does writing compressed arrays to a stream.
 - **API documentation**: the [API reference](https://github.com/eneskemalergin/zmz/wiki/API-reference) in the wiki has every public type, function, and field. The source has no documentation comments any more, so editors show none.
 - **Parsed vocabularies** (`cv.Vocabulary.Owned`): the field `storage` holds the tables, in place of `arena`.
+
+### Removed
+
+- **macOS support**: zmz is no longer tested on macOS, so it is not supported for the time being. Nothing was taken out, and it may still work there. The [README](https://github.com/eneskemalergin/zmz#install) says why.
 
 ### Fixed
 
