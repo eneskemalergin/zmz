@@ -64,7 +64,7 @@ I wrote it because I kept needing the same mzML layer in my own Zig tools, and I
 ## At a glance
 
 - **Needs:** Zig 0.16.0. No C library, no system packages.
-- **Runs on:** x86_64 and aarch64 Linux, and aarch64 macOS, each tested. 64-bit and little-endian only.
+- **Runs on:** x86_64 and aarch64 Linux, each tested. 64-bit and little-endian only.
 - **Memory:** the largest record, not the file. An index adds about 30 bytes a record, more when IDs follow no pattern.
 - **Safety:** every input is untrusted. Wrong bytes and calls out of order return errors, in every build mode.
 - **Does not:** validate files against the standard, pick peaks, read vendor `.raw` or `.d` data, or start threads.

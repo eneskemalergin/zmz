@@ -49,7 +49,7 @@ flowchart TB
 ## What CI does
 
 - **Every push** to `main` and to a release branch: formatting, and all tests in Debug on x86_64 and aarch64 Linux.
-- **Every pull request** to `main`: the same, the tests in ReleaseFast on both, on x86_64 with and without CPU-specific code, and in Debug on aarch64 macOS.
+- **Every pull request** to `main`: the same, and the tests in ReleaseFast on both, on x86_64 with and without CPU-specific code.
 - **Once a week** a workflow looks for new releases of PSI-MS and the Unit Ontology, and opens a pull request when there is one.
 - **A release** starts from a signed version tag on `main`. All of the above runs again on that commit, and the source archive is used as a fresh dependency, before it is published with a checksum and a build attestation.
 - **This wiki** is the `wiki/` folder of `main`. To correct a page, change it there.
