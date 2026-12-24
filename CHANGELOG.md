@@ -6,6 +6,10 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- **A header that ends after a parameter** (`mzml.StreamReader`, `mzml.IndexedReader`, and the imzML readers): an `mzML` element without a `run` is refused with `InvalidStructure` when a parameter stands last in it too. Before, such a file aborted a build with safety checks and left any other in an undefined state.
+
 ## [0.5.0] - 2026-12-23
 
 zmz reads and writes gzipped mzML and MGF files, takes less time to read, copy, and write plain ones, and needs less memory for indexes. Values and written files are the same as with 0.4.0. Some files that 0.4.0 read are refused now, because their XML is broken or because they were made to use up time or memory. This version supports Linux only: macOS is out for the time being.

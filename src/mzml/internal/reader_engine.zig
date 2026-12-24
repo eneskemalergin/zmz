@@ -322,9 +322,9 @@ fn readDocument(self: *Engine) Error!model.Node {
     try parts.children.ensureTotalCapacity(self.allocator, schema.children(.mzml).len - 1);
     var seen = std.EnumSet(model.Kind).initEmpty();
     while (true) {
+        try self.readHeaderParams(&parts);
         const event = self.cursor.current orelse return error.UnexpectedEnd;
         if (event.data != .start_element) return error.InvalidStructure;
-        try self.readHeaderParams(&parts);
         const kind_value = self.firstChildKind(.mzml, seen) orelse {
             try self.readHeaderXml(&parts);
             continue;

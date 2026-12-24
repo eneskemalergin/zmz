@@ -2295,6 +2295,27 @@ test "[integration] - [mzML header]: preserves present sections without requirin
     try std.testing.expectError(error.InvalidStructure, support.readAll(std.testing.allocator, opening ++ software ++ "</mzML>", .{}));
 }
 
+test "[failure] - [mzML header]: refuses a document without a run, whatever stands before its end" {
+    const opening = "<mzML xmlns='http://psi.hupo.org/ms/mzml' version='1.1.0'>";
+    const parameter = "<cvParam cvRef='MS' accession='MS:1000576' name='no compression'/>";
+    for ([_][]const u8{
+        opening ++ "</mzML>",
+        opening ++ "<cvList count='0'/></mzML>",
+        opening ++ parameter ++ "</mzML>",
+        opening ++ "<userParam name='p'>text</userParam></mzML>",
+        opening ++ "<referenceableParamGroupRef ref='g'/></mzML>",
+        opening ++ "<cvList count='0'/>" ++ parameter ++ parameter ++ "</mzML>",
+        "<indexedmzML xmlns='http://psi.hupo.org/ms/mzml'>" ++ opening ++ parameter ++ "</mzML></indexedmzML>",
+    }) |source| {
+        try std.testing.expectError(error.InvalidStructure, support.readAll(std.testing.allocator, source, .{}));
+        for ([_]mzml.IndexedReader.Policy{ .rebuild, .open_embedded }) |policy| {
+            const report = try support.refusedBuild(error.InvalidStructure, .{ .bytes = source }, .{ .policy = policy });
+            try std.testing.expectEqual(std.mem.indexOf(u8, source, "</mzML>").?, report.location.?.input_event);
+        }
+    }
+    try support.readAll(std.testing.allocator, opening ++ parameter ++ "<run/></mzML>", .{});
+}
+
 test "[integration] - [mzML lists]: reads absent and empty lists without requiring records" {
     const Case = struct { xml: []const u8, spectra: ?usize = null, chromatograms: ?usize = null };
     inline for ([_]Case{
