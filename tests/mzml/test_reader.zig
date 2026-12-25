@@ -3944,6 +3944,169 @@ test "[fuzz] - [mzML decoded arrays]: any array text decodes to the same values 
     try support.fuzzSeeded({}, arrayTextInAnyRuns, &ARRAY_TEXT_CORPUS, 400);
 }
 
+fn declaringXsi(comptime document: []const u8) []const u8 {
+    @setEvalBranchQuota(10_000);
+    const end = std.mem.indexOfPos(u8, document, std.mem.indexOf(u8, document, "<mzML ").?, " version=").?;
+    return document[0..end] ++ " xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'" ++ document[end..];
+}
+
+const RESTRUCTURED = [_][]const u8{
+    declaringXsi(support.REFERENCED_DOCUMENT), declaringXsi(support.EXTENSIONS),        declaringXsi(support.HISTORICAL),
+    support.STREAM_EXTENSIONS,                 support.KNOWN_CHILDREN,                  support.REPEATED_CONTAINERS,
+    support.ORDERED_METADATA,                  @embedFile("data/writer_raw_zlib.mzML"),
+};
+
+fn expectSameReading(allocator: std.mem.Allocator, expected: []const u8, actual: []const u8, chunk: usize) !void {
+    var whole_input = std.Io.Reader.fixed(expected);
+    var whole = try mzml.StreamReader.init(allocator, &whole_input, .{});
+    defer whole.deinit();
+    var buffer: [64]u8 = undefined;
+    var input: std.testing.Reader = .init(buffer[0..chunk], &.{.{ .buffer = actual }});
+    input.artificial_limit = .limited(chunk);
+    var split = try mzml.StreamReader.init(allocator, &input.interface, .{});
+    defer split.deinit();
+    if (whole.readHeader()) |header| {
+        const other = try split.readHeader();
+        try support.expectNode(header.document, other.document);
+        try support.expectNode(header.run, other.run);
+    } else |err| {
+        try std.testing.expectError(err, split.readHeader());
+        return std.testing.expectEqualDeep(whole.diagnostic(), split.diagnostic());
+    }
+    while (whole.nextItem()) |next| {
+        const other = try split.nextItem();
+        try support.expectItem(next orelse return std.testing.expectEqual(null, other), other.?);
+    } else |err| {
+        try std.testing.expectError(err, split.nextItem());
+        try std.testing.expectEqualDeep(whole.diagnostic(), split.diagnostic());
+    }
+}
+
+fn expectSameLookups(allocator: std.mem.Allocator, document: []const u8, policy: mzml.IndexedReader.Policy) !void {
+    const outcome = support.readAll(allocator, document, .{});
+    var index = mzml.IndexedReader.build(allocator, .{ .bytes = document }, .{ .policy = policy }) catch |err|
+        return if (err != error.DuplicateId) std.testing.expectError(err, outcome);
+    defer index.deinit();
+    try outcome;
+    var input = std.Io.Reader.fixed(document);
+    var reader = try mzml.StreamReader.init(allocator, &input, .{});
+    defer reader.deinit();
+    var counts: [2]usize = .{ 0, 0 };
+    while (try reader.nextRecord()) |record| {
+        const ordinal = &counts[@intFromBool(record.node.kind == .chromatogram)];
+        var found = (try index.at(allocator, record.node.kind, ordinal.*)).?;
+        defer found.deinit();
+        try support.expectDecodedNode(record.node, found.value.node, .kept);
+        ordinal.* += 1;
+    }
+    try std.testing.expectEqual(counts, support.kindCounts(&index));
+}
+
+fn declaresAfterText(record: mzml.model.Record) bool {
+    for (record.binaryArrays()) |array| {
+        const content = array.content orelse continue;
+        var text_read = false;
+        for (content.items) |item| switch (item) {
+            .children => |count| text_read = text_read or count != 0,
+            .params => |count| if (text_read and count != 0) return true,
+            .xml => {},
+        };
+    }
+    return false;
+}
+
+fn expectSameDecoding(allocator: std.mem.Allocator, document: []const u8) !void {
+    var inputs: [2]std.Io.Reader = .{ .fixed(document), .fixed(document) };
+    var retained = try mzml.StreamReader.init(allocator, &inputs[0], .{});
+    defer retained.deinit();
+    var streamed = try mzml.StreamReader.init(allocator, &inputs[1], .{});
+    defer streamed.deinit();
+    var arrays: [2]mzml.DecodedArrays = .{ .init(allocator, .{}), .init(allocator, .{}) };
+    defer for (&arrays) |*output| output.deinit();
+    while (retained.nextRecord() catch null) |record| {
+        const other = streamed.nextDecodedRecord(&arrays[1]);
+        const late = declaresAfterText(record);
+        arrays[0].decodeRecord(record, (try retained.readHeader()).groups) catch |err|
+            return if (!late) std.testing.expectError(err, other);
+        try support.expectDecodedNode(record.node, (other catch |err| return if (!late) err).?.node, .dropped);
+        try std.testing.expectEqual(arrays[0].len(), arrays[1].len());
+        for (0..arrays[0].len()) |i| try support.expectSameValues(arrays[0].get(i).?.values, arrays[1].get(i).?.values);
+    }
+    const ended = if (streamed.nextDecodedRecord(&arrays[1])) |record| record == null else |_| false;
+    try std.testing.expectEqual(retained.diagnostic() == null, ended);
+}
+
+fn elementNames(allocator: std.mem.Allocator, document: []const u8) ![]u8 {
+    var names: std.Io.Writer.Allocating = .init(allocator);
+    errdefer names.deinit();
+    var tags = std.mem.tokenizeScalar(u8, document[std.mem.indexOf(u8, document, "<mzML ").?..], '<');
+    var depth: usize = 0;
+    while (tags.next()) |tag| {
+        if (tag[0] == '!') continue;
+        const name = tag[0 .. std.mem.indexOfAny(u8, tag, " \t\r\n/>") orelse 0];
+        if (name.len != 0) {
+            try names.writer.print("{s} ", .{name[if (std.mem.indexOfScalar(u8, name, ':')) |colon| colon + 1 else 0..]});
+            depth += 1;
+            if (tag[std.mem.indexOfScalar(u8, tag, '>').? - 1] != '/') continue;
+        }
+        try names.writer.writeAll("/ ");
+        depth -= 1;
+        if (depth == 0) break;
+    }
+    return names.toOwnedSlice();
+}
+
+fn copiesWhole(allocator: std.mem.Allocator, document: []const u8, sink: *std.Io.Writer, indexed: bool) !bool {
+    var input = std.Io.Reader.fixed(document);
+    var reader = try mzml.StreamReader.init(allocator, &input, .{});
+    defer reader.deinit();
+    const header = reader.readHeader() catch return false;
+    var writer = try support.startWriter(allocator, sink, indexed);
+    defer writer.deinit();
+    try writer.writeHeader(header.*);
+    while (reader.nextItem() catch return false) |item| writer.writeItem(item) catch |err| switch (err) {
+        error.CountMismatch, error.InvalidIndex, error.DuplicateId, error.MissingAttribute, error.InvalidOptions => return false,
+        error.InvalidStructure => return if (writer.diagnostic().?.stage != .xml) err else false,
+        else => return err,
+    };
+    try writer.finish();
+    return true;
+}
+
+fn expectAlikeOnEveryPath(allocator: std.mem.Allocator, draws: support.Draws) !void {
+    const document = try support.restructured(allocator, draws, RESTRUCTURED[draws.index(RESTRUCTURED.len)]);
+    defer allocator.free(document);
+    errdefer std.debug.print("{s}\n", .{document});
+    try expectSameReading(allocator, document, document, draws.valueRangeAtMost(u8, 1, 64));
+    try expectSameLookups(allocator, document, .rebuild);
+    try expectSameDecoding(allocator, document);
+    var copies: [2]std.Io.Writer.Allocating = .{ .init(allocator), .init(allocator) };
+    defer for (&copies) |*copy| copy.deinit();
+    const indexed = draws.chance(1, 1);
+    if (!try copiesWhole(allocator, document, &copies[0].writer, indexed)) return;
+    const copy = copies[0].written();
+    try expectSameReading(allocator, document, copy, 64);
+    const names = [_][]u8{ try elementNames(allocator, document), try elementNames(allocator, copy) };
+    defer for (names) |list| allocator.free(list);
+    try std.testing.expectEqualStrings(names[0], names[1]);
+    if (indexed) try expectSameLookups(allocator, copy, .open_embedded);
+    try std.testing.expect(try copiesWhole(allocator, copy, &copies[1].writer, indexed));
+    try std.testing.expectEqualStrings(copy, copies[1].written());
+}
+
+fn restructuredDocument(_: void, draws: support.Draws) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tracker: support.PeakAllocator = .{ .child = arena.allocator() };
+    try expectAlikeOnEveryPath(tracker.allocator(), draws);
+    try std.testing.expectEqual(@as(usize, 0), tracker.held);
+}
+
+test "[fuzz] - [mzML reader]: elements dropped, moved, repeated, and renamed read alike on every path" {
+    try std.testing.fuzz({}, support.underSmith(void, restructuredDocument), .{});
+    try support.fuzzSeeded({}, restructuredDocument, &.{}, 200);
+}
+
 fn repeatedSpectra(allocator: std.mem.Allocator, count: usize) ![]u8 {
     var document: std.Io.Writer.Allocating = .init(allocator);
     errdefer document.deinit();
