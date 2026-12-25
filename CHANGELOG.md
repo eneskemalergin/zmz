@@ -14,6 +14,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
   - A `defaultArrayLength` that is not a number is refused, as an `index` is.
   - XML that a program adds itself is `InvalidStructure` where a reader would take it for the run, a list, or the text of an array.
 - **Spectra inside extensions** (`mzml.Writer`): a record that holds a `spectrum` element somewhere inside an extension can be copied. Before, the copy stopped with `InvalidStructure`.
+- **Comparison with other libraries**: the figures in the README and on the [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) page are measured again, each library in its newest release. The earlier ones were unfair to mzdata, which was built without its default zlib library. With it, mzdata takes 18% to 38% less time.
 
 ## [0.5.0] - 2026-12-23
 
