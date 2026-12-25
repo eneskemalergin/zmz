@@ -4066,7 +4066,6 @@ fn copiesWhole(allocator: std.mem.Allocator, document: []const u8, sink: *std.Io
     try writer.writeHeader(header.*);
     while (reader.nextItem() catch return false) |item| writer.writeItem(item) catch |err| switch (err) {
         error.CountMismatch, error.InvalidIndex, error.DuplicateId, error.MissingAttribute, error.InvalidOptions => return false,
-        error.InvalidStructure => return if (writer.diagnostic().?.stage != .xml) err else false,
         else => return err,
     };
     try writer.finish();

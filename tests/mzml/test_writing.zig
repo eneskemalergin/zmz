@@ -32,7 +32,8 @@ test "[failure] - [mzML diagnostics]: reports writer counts, indexes, and alloca
         try writer.writeHeader(header);
         try writer.beginListWithAttributes(.spectrum_list, 1, &.{});
         const index: mzml.model.Attribute = .{ .name = "index", .value = if (case == 0) "4" else "0" };
-        const node: mzml.model.Node = .{ .kind = .spectrum, .attributes = if (case == 3) &.{} else &.{index} };
+        const id: mzml.model.Attribute = .{ .name = "id", .value = "s" };
+        const node: mzml.model.Node = .{ .kind = .spectrum, .attributes = if (case == 3) &.{id} else &.{ id, index } };
         switch (case) {
             0 => try std.testing.expectError(error.InvalidIndex, writer.writeRecord(node)),
             1 => try std.testing.expectError(error.CountMismatch, writer.endList()),
@@ -90,33 +91,33 @@ test "[failure] - [mzML diagnostics]: reports writer counts, indexes, and alloca
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
-test "[failure] - [mzML diagnostics]: names a non-integer index and an indexed record without an ID" {
-    const header: mzml.model.Header = .{ .document = .{ .kind = .mzml }, .run = .{ .kind = .run } };
-    for ([_]bool{ false, true }) |indexed| {
+test "[failure] - [mzML diagnostics]: names a record's missing ID, and an index or array length that is no integer" {
+    const id: mzml.model.Attribute = .{ .name = "id", .value = "x" };
+    const index: mzml.model.Attribute = .{ .name = "index", .value = "0" };
+    const Case = struct { []const mzml.model.Attribute, mzml.Writer.Error, mzml.Diagnostic.Attribute };
+    for ([_]Case{
+        .{ &.{index}, error.MissingAttribute, .id },
+        .{ &.{ id, .{ .name = "index", .value = "first" } }, error.InvalidValue, .index },
+        .{ &.{ id, index, .{ .name = "defaultArrayLength", .value = "three" } }, error.InvalidValue, .default_array_length },
+        .{ &.{ id, index, .{ .name = "defaultArrayLength", .value = "" } }, error.EmptyValue, .default_array_length },
+    }) |case| for ([_]bool{ false, true }) |indexed| for ([_]mzml.model.Kind{ .spectrum, .chromatogram }) |kind| {
+        const attributes, const failure, const attribute = case;
         var bytes: [4096]u8 = undefined;
         var sink = std.Io.Writer.fixed(&bytes);
-        var writer = if (indexed)
-            try mzml.Writer.initIndexed(std.testing.allocator, &sink, .{}, .{})
-        else
-            try mzml.Writer.init(std.testing.allocator, &sink, .{});
+        var writer = try support.startWriter(std.testing.allocator, &sink, indexed);
         defer writer.deinit();
-        try writer.writeHeader(header);
-        try writer.beginListWithAttributes(.spectrum_list, 1, &.{});
-        const index: mzml.model.Attribute = .{ .name = "index", .value = if (indexed) "0" else "first" };
-        const result = writer.writeRecord(.{ .kind = .spectrum, .attributes = &.{index} });
+        try writer.writeHeader(support.BARE_HEADER);
+        try writer.beginListWithAttributes(if (kind == .spectrum) .spectrum_list else .chromatogram_list, 1, &.{});
+        const written = writer.outputPosition();
+        try std.testing.expectError(failure, writer.writeRecord(.{ .kind = kind, .attributes = attributes }));
         const report = writer.diagnostic().?;
-        if (indexed) {
-            try std.testing.expectError(error.MissingAttribute, result);
-            try std.testing.expectEqual(.id, report.detail.attribute);
-            try std.testing.expectEqual(.index, report.stage);
-        } else {
-            try std.testing.expectError(error.InvalidValue, result);
-            try std.testing.expectEqual(.index, report.detail.attribute);
-            try std.testing.expectEqual(.metadata, report.stage);
-        }
+        try std.testing.expectEqual(attribute, report.detail.attribute);
+        try std.testing.expectEqual(.metadata, report.stage);
         try std.testing.expectEqual(.write_record, report.operation);
+        try std.testing.expectEqualDeep(mzml.Diagnostic.RecordPosition.of(kind, 0), report.record.?);
+        try std.testing.expectEqual(written, writer.outputPosition());
         try std.testing.expectError(error.FailedState, writer.endList());
-    }
+    };
 }
 
 test "[integration] - [mzML items]: retains empty-list XML and indexes following chromatograms" {
@@ -2655,17 +2656,76 @@ test "[failure] - [mzML writing]: counts parameters against the nodes limit, and
     try std.testing.expectEqual(@as(usize, 0), pieces.calls);
 }
 
-test "[failure] - [mzML writing]: refuses retained XML that would be a record of the open list" {
-    var input = std.Io.Reader.fixed(support.DOCUMENT);
-    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
-    defer reader.deinit();
-    const header = try reader.readHeader();
+test "[failure] - [mzML writing]: refuses XML that a reader would take for the run, a list, or a record" {
+    const Place = enum { document, run, before_list, list, after_run };
+    const Case = struct { Place, []const u8, bool };
+    for ([_]Case{
+        .{ .document, "run", true },                  .{ .document, "softwareList", false },
+        .{ .run, "spectrumList", true },              .{ .run, "chromatogramList", true },
+        .{ .run, "sourceFileRefList", false },        .{ .run, "spectrum", false },
+        .{ .before_list, "spectrumList", true },      .{ .before_list, "chromatogramList", true },
+        .{ .before_list, "sourceFileRefList", true }, .{ .before_list, "spectrum", false },
+        .{ .list, "spectrum", true },                 .{ .list, "chromatogram", false },
+        .{ .list, "spectrumList", false },            .{ .after_run, "run", true },
+        .{ .after_run, "cvList", true },              .{ .after_run, "spectrum", false },
+    }) |case| for ([_][]const u8{ "http://psi.hupo.org/ms/mzml", "http://psi.hupo.org/schema_revision/mzML_1.0.0", "urn:other" }) |namespace| {
+        const place, const name, const structural = case;
+        const xml = try std.fmt.allocPrint(std.testing.allocator, "<{s} xmlns=\"{s}\" id=\"x\"/>", .{ name, namespace });
+        defer std.testing.allocator.free(xml);
+        const content: mzml.model.Content = .{ .items = &.{.{ .xml = xml }} };
+        var header = support.BARE_HEADER;
+        if (place == .document) header.document.content = &content;
+        if (place == .run) header.run.content = &content;
+        var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer sink.deinit();
+        var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+        defer writer.deinit();
+        const result = written: {
+            writer.writeHeader(header) catch |err| break :written err;
+            if (place == .before_list) writer.writeItem(.{ .xml = xml }) catch |err| break :written err;
+            try writer.beginList(.spectrum_list, 0, "dp");
+            if (place == .list) writer.writeItem(.{ .xml = xml }) catch |err| break :written err;
+            try writer.endList();
+            try writer.writeItem(.run_end);
+            if (place == .after_run) writer.writeItem(.{ .xml = xml }) catch |err| break :written err;
+            break :written writer.finish();
+        };
+        if (structural and !std.mem.eql(u8, namespace, "urn:other")) {
+            try std.testing.expectError(error.InvalidStructure, result);
+            try std.testing.expectEqual(.xml, writer.diagnostic().?.stage);
+        } else {
+            try result;
+            try support.readAll(std.testing.allocator, sink.written(), .{});
+        }
+    };
+}
+
+test "[failure] - [mzML writing]: refuses a parameter group without an ID, writing nothing, and XML in or beside an array's text" {
+    var header = support.BARE_HEADER;
+    header.document.children = &.{.{ .kind = .referenceable_param_group_list, .children = &.{.{ .kind = .referenceable_param_group }} }};
     var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
     var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
     defer writer.deinit();
-    try writer.writeHeader(header.*);
-    try writer.beginList(.spectrum_list, 0, "dp");
-    try writer.writeItem(.{ .xml = "<chromatogram xmlns='http://psi.hupo.org/ms/mzml' id='c'/>" });
-    try std.testing.expectError(error.InvalidStructure, writer.writeItem(.{ .xml = "<spectrum xmlns='http://psi.hupo.org/ms/mzml' id='x' index='0' defaultArrayLength='0'/>" }));
+    try std.testing.expectError(error.MissingAttribute, writer.writeHeader(header));
+    const report = writer.diagnostic().?;
+    try std.testing.expectEqual(.id, report.detail.attribute);
+    try std.testing.expectEqual(.referenceable_param_group, report.element.?);
+    try std.testing.expectEqual(.write_header, report.operation);
+    try std.testing.expectEqualStrings("", sink.written());
+
+    const note: mzml.model.Content = .{ .items = &.{.{ .xml = "<note/>" }} };
+    const second: mzml.model.Content = .{ .items = &.{ .{ .children = 1 }, .{ .xml = "<binary xmlns='http://psi.hupo.org/ms/mzml'/>" } } };
+    for ([_]mzml.model.Node{
+        .{ .kind = .binary_data_array, .children = &.{.{ .kind = .binary, .text = "AA==", .content = &note }} },
+        .{ .kind = .binary_data_array, .children = &.{.{ .kind = .binary, .text = "AA==" }}, .content = &second },
+    }) |array| {
+        const record: mzml.model.Node = .{ .kind = .spectrum, .attributes = &.{
+            .{ .name = "id", .value = "x" }, .{ .name = "index", .value = "0" },
+        }, .children = &.{.{ .kind = .binary_data_array_list, .children = &.{array} }} };
+        for ([_]?[]const mzml.Writer.ArrayPayload{ null, &.{.{ .wire = "" }} }) |payloads| try std.testing.expectError(
+            error.InvalidStructure,
+            support.writeSingleRecord(std.testing.allocator, &sink.writer, support.BARE_HEADER, record, false, payloads),
+        );
+    }
 }

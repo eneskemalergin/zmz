@@ -600,7 +600,7 @@ pub fn diagnostic(self: *const Writer) ?Diagnostic
 - **`writeItem`** writes whatever `nextItem` returned.
 - **`finish`** closes the document. It does not flush your sink.
 - **`outputPosition`** is the number of bytes written so far, null after the output has failed.
-- Records need consecutive `index` attributes from 0 (`InvalidIndex`).
+- Records need an `id` (`MissingAttribute`) and consecutive `index` attributes from 0 (`InvalidIndex`). Parameter groups need an `id` too.
 - Arguments are borrowed until the call returns, and the sink until `deinit`. After a failure every call returns `FailedState`.
 
 <!-- zig: skip interface -->

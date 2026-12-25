@@ -147,6 +147,7 @@ pub fn writeHeader(self: *Writer, header: model.Header) Error!void {
     errdefer |err| self.fail(err, .write_header);
     if (self.phase != .initial) return error.InvalidState;
     try schema.checkHeader(header);
+    try self.checkGroups(header.document);
     self.namespace_uri = if (std.mem.eql(u8, header.namespace_uri, xml.NAMESPACE))
         xml.NAMESPACE
     else if (std.mem.eql(u8, header.namespace_uri, xml.NAMESPACE_1_0))
@@ -215,9 +216,14 @@ pub fn writeItem(self: *Writer, item: model.Item) Error!void {
             self.phase = .document;
         },
         .xml => |bytes| {
-            if (self.phase != .run and self.phase != .list and self.phase != .document) return error.InvalidState;
+            const parent: model.Kind = switch (self.phase) {
+                .run => .run,
+                .list => self.list_kind.?,
+                .document => .mzml,
+                .initial, .done => return error.InvalidState,
+            };
             var budget = self.limits.nodes;
-            try self.writeXml(bytes, &budget);
+            try self.writeXml(bytes, &budget, parent);
         },
     }
 }
@@ -308,11 +314,15 @@ fn sizeError(self: *Writer, err: Error, expected: usize, actual: usize, unit: Di
     return err;
 }
 
-fn integerAttribute(self: *Writer, node: model.Node, attribute: Diagnostic.Attribute) Error!usize {
-    const value = node.attribute(attribute.xmlName()) orelse {
+fn requiredAttribute(self: *Writer, node: model.Node, attribute: Diagnostic.Attribute) Error![]const u8 {
+    return node.attribute(attribute.xmlName()) orelse {
         self.capture(error.MissingAttribute, .metadata, .{ .attribute = attribute });
+        self.failure.?.element = node.kind;
         return error.MissingAttribute;
     };
+}
+
+fn integerAttribute(self: *Writer, value: []const u8, attribute: Diagnostic.Attribute) Error!usize {
     return cv.parseInteger(usize, value) catch |err| {
         self.capture(err, .metadata, .{ .attribute = attribute });
         return @as(Error!usize, err);
@@ -382,9 +392,11 @@ fn writeRecordInner(self: *Writer, node: model.Node, comptime replace_arrays: bo
         return try self.sizeError(error.CountMismatch, self.expected_count, self.written_count +| 1, .records);
     self.plans.clearRetainingCapacity();
     if (replace_arrays) try self.planArrays(node, payloads);
-    const index = try self.integerAttribute(node, .index);
+    const id = try self.requiredAttribute(node, .id);
+    const index = try self.integerAttribute(try self.requiredAttribute(node, .index), .index);
     if (index != self.written_count) return try self.sizeError(error.InvalidIndex, self.written_count, index, .index);
-    if (self.index) |state| try self.indexRecord(state, node);
+    if (node.attribute("defaultArrayLength")) |value| _ = try self.integerAttribute(value, .default_array_length);
+    if (self.index) |state| try self.indexRecord(state, node, id);
     var remaining: []const Plan = self.plans.items;
     var budget = self.limits.nodes;
     try self.writeNode(node, replace_arrays, &remaining, &budget);
@@ -430,15 +442,11 @@ fn planArrays(self: *Writer, node: model.Node, payloads: anytype) Error!void {
     }
 }
 
-fn indexRecord(self: *Writer, state: *Index, node: model.Node) Error!void {
+fn indexRecord(self: *Writer, state: *Index, node: model.Node, id: []const u8) Error!void {
     try self.engine.text("");
     const offset = self.engine.byteOffset() orelse return error.LimitExceeded;
     if (offset > std.math.maxInt(i64)) return error.LimitExceeded;
     errdefer |err| self.capture(err, .index, .none);
-    const id = node.attribute("id") orelse {
-        self.capture(error.MissingAttribute, .index, .{ .attribute = .id });
-        return error.MissingAttribute;
-    };
     if (state.offsets.items.len == state.options.records) return try self.limitError(.index, .records, state.options.records, null);
     try self.chargeId(state, id.len);
     state.id_bytes += id.len;
@@ -689,7 +697,7 @@ fn writeNode(self: *Writer, node: model.Node, comptime replace_arrays: bool, rem
         break :blk remaining.*[0];
     } else .keep;
     if (node.kind == .binary) {
-        if (node.params.len != 0) return error.InvalidStructure;
+        if (node.params.len != 0 or node.content != null) return error.InvalidStructure;
         if (plan == .keep and node.text == null) return error.PayloadNotRetained;
     } else if (node.text != null) return error.InvalidStructure;
     try self.startKnown(node.kind.xmlName(), node.attributes, false);
@@ -755,7 +763,7 @@ fn writeContent(self: *Writer, node: model.Node, comptime replace_arrays: bool, 
                 try self.writeChild(node, child, position, &seen, replace_arrays, remaining, budget);
             children += count;
         },
-        .xml => |bytes| try self.writeXml(bytes, budget),
+        .xml => |bytes| try self.writeXml(bytes, budget, node.kind),
     };
     if (params != node.params.len or children != node.children.len) return error.InvalidStructure;
 }
@@ -781,7 +789,7 @@ fn writeChild(
     try self.writeNode(child, replace_arrays, remaining, budget);
 }
 
-noinline fn writeXml(self: *Writer, bytes: []const u8, budget: *usize) Error!void {
+noinline fn writeXml(self: *Writer, bytes: []const u8, budget: *usize, parent: ?model.Kind) Error!void {
     if (bytes.len > self.limits.text_bytes) return try self.limitError(.metadata, .text_bytes, self.limits.text_bytes, bytes.len);
     var input = std.Io.Reader.fixed(bytes);
     var cursor = try xml.Cursor.init(self.allocator, &input, @max(1, bytes.len / 4), self.limits.text_bytes);
@@ -796,16 +804,22 @@ noinline fn writeXml(self: *Writer, bytes: []const u8, budget: *usize) Error!voi
     }
     try cursor.advanceFragment(true);
     if (cursor.current == null or cursor.current.?.data != .start_element) return error.InvalidStructure;
-    if (self.phase == .list) {
-        const name = cursor.current.?.data.start_element.name;
-        const kind: model.Kind = if (self.list_kind == .spectrum_list) .spectrum else .chromatogram;
-        for ([_][]const u8{ xml.NAMESPACE, xml.NAMESPACE_1_0 }) |namespace| {
-            if (name.eql(namespace, kind.xmlName())) return error.InvalidStructure;
-        }
-    }
+    if (parent) |kind| if (self.readsAsPart(kind, cursor.current.?.data.start_element.name)) return error.InvalidStructure;
     try cursor.writeElement(&self.engine, budget);
     try cursor.advanceFragment(false);
     if (cursor.current != null) return error.InvalidStructure;
+}
+
+fn readsAsPart(self: *const Writer, parent: model.Kind, name: xml.Name) bool {
+    const kind = for (schema.children(parent)) |rule| {
+        if (name.eql(xml.NAMESPACE, rule.kind.xmlName()) or name.eql(xml.NAMESPACE_1_0, rule.kind.xmlName())) break rule.kind;
+    } else return false;
+    return switch (parent) {
+        .spectrum_list, .chromatogram_list, .binary_data_array => true,
+        .run => self.phase == .run or kind != .source_file_ref_list,
+        .mzml => self.phase == .document or kind == .run,
+        else => false,
+    };
 }
 
 fn writeAttributes(self: *Writer, attrs: []const model.Attribute) !void {
@@ -864,6 +878,13 @@ fn startKnown(self: *Writer, name: []const u8, attrs: []const model.Attribute, r
     for (attrs) |attr| if (namespacePrefix(attr)) |prefix| {
         if (!std.mem.eql(u8, self.engine.namespaceUri(prefix) orelse "", attr.value))
             try self.engine.namespace(if (prefix.len == 0) null else prefix, attr.value);
+    };
+}
+
+fn checkGroups(self: *Writer, document: model.Node) Error!void {
+    const list = document.child(.referenceable_param_group_list) orelse return;
+    for (list.children) |group| if (group.kind == .referenceable_param_group) {
+        _ = try self.requiredAttribute(group, .id);
     };
 }
 
@@ -931,7 +952,7 @@ fn writeParam(
     }
     try self.writeAttributes(attrs);
     if (extra) |value| for (value.content) |part| switch (part) {
-        .xml => |bytes| try self.writeXml(bytes, budget),
+        .xml => |bytes| try self.writeXml(bytes, budget, null),
         .text => |bytes| {
             if (bytes.len > self.limits.text_bytes)
                 return try self.limitError(.metadata, .text_bytes, self.limits.text_bytes, bytes.len);
