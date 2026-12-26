@@ -229,41 +229,6 @@ test "[failure] - [imzML reading]: refuses an array outside the binary file befo
     try std.testing.expectEqual(imzml.Diagnostic.Id.size_overflow, report.id);
 }
 
-test "[failure] - [imzML reading]: applies the array limits and names the one that stopped a read" {
-    var pair = try onePair(&.{ .of(f64, &MZ_A, support.MZ), .of(f32, &INTENSITY_A, support.INTENSITY) });
-    defer pair.deinit();
-    var report = try expectFirstFails(error.LimitExceeded, &pair, .{ .array_bytes = 23 });
-    try std.testing.expectEqual(imzml.Diagnostic.Id.limit_exceeded, report.id);
-    try std.testing.expectEqual(mzml.Diagnostic.Limit.array_bytes, report.detail.limit.name);
-    try std.testing.expectEqual(@as(u64, 23), report.detail.limit.maximum);
-    try std.testing.expectEqual(@as(u64, 24), report.detail.limit.needed.?);
-    try std.testing.expectEqual(@as(usize, 0), report.array_position.?);
-    report = try expectFirstFails(error.LimitExceeded, &pair, .{ .record_array_bytes = 39 });
-    try std.testing.expectEqual(mzml.Diagnostic.Limit.record_array_bytes, report.detail.limit.name);
-    try std.testing.expectEqual(@as(usize, 1), report.array_position.?);
-    try std.testing.expectEqual(1, try readAll(std.testing.allocator, &pair, .{}));
-
-    var compressor = try zmz.zlib.Compressor.init(std.testing.allocator, .fast);
-    defer compressor.deinit();
-    var random_bytes: [64]u8 = undefined;
-    var prng = std.Random.DefaultPrng.init(7);
-    prng.random().bytes(&random_bytes);
-    var packed_bytes: [128]u8 = undefined;
-    const stream = try compressor.compress(&packed_bytes, &random_bytes);
-    try std.testing.expect(stream.len > 64);
-    var packed_pair = try onePair(&.{.{
-        .bytes = stream,
-        .count = 16,
-        .type_term = support.FLOAT32,
-        .compression = support.ZLIB,
-        .encoded_length = stream.len,
-    }});
-    defer packed_pair.deinit();
-    report = try expectFirstFails(error.LimitExceeded, &packed_pair, .{ .array_bytes = 64 });
-    try std.testing.expectEqual(@as(u64, stream.len), report.detail.limit.needed.?);
-    try std.testing.expectEqual(@as(usize, 1), try readAll(std.testing.allocator, &packed_pair, .{}));
-}
-
 test "[failure] - [imzML reading]: refuses a zlib array that does not hold exactly its values" {
     var compressor = try zmz.zlib.Compressor.init(std.testing.allocator, .fast);
     defer compressor.deinit();

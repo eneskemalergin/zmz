@@ -5,6 +5,9 @@
 //! Decoding takes a whole payload and writes straight into the output, which is also its history,
 //! so no window is kept beside it. `Decoder` and `Compressor` own their storage, serve one payload
 //! after another, and must not be copied.
+//!
+//! `contentBound` is internal: it reads the headers of a payload's frames and blocks, without
+//! decoding them, and says how much they can hold at most.
 
 const std = @import("std");
 const zipir = @import("zipir");
@@ -119,6 +122,32 @@ pub fn compressBound(source_len: usize) usize {
     return source_len +| 3 * BLOCK_PARTS *| (source_len / BLOCK_MAX +| 1) +| 18 +| 4;
 }
 
+pub fn contentBound(source: []const u8) usize {
+    var rest = source;
+    var total: usize = 0;
+    while (rest.len >= 8) {
+        const start = std.mem.readInt(u64, rest[0..8], .little);
+        if (@as(u32, @truncate(start)) & 0xffff_fff0 == SKIPPABLE) {
+            rest = rest[@intCast(@min(rest.len, 8 + (start >> 32)))..];
+            continue;
+        }
+        const has: packed struct(u8) { dictionary: u2, checksum: bool, unused: u2, single_segment: bool, content: u2 } = @bitCast(rest[4]);
+        var at: usize = 5 + @as(usize, @intFromBool(!has.single_segment)) + ([_]usize{ 0, 1, 2, 4 })[has.dictionary];
+        at += if (has.content == 0) @intFromBool(has.single_segment) else @as(usize, 1) << has.content;
+        while (true) {
+            if (rest.len -| at < 3) return total;
+            const block: packed struct(u24) { last: bool, kind: enum(u2) { raw, repeated, compressed, reserved }, size: u21 } =
+                @bitCast(std.mem.readInt(u24, rest[at..][0..3], .little));
+            at += 3 + @as(usize, if (block.kind == .repeated) 1 else block.size);
+            total +|= if (block.kind == .compressed) BLOCK_MAX else @min(block.size, BLOCK_MAX);
+            if (block.last) break;
+        }
+        rest = rest[@min(rest.len, at + @as(usize, if (has.checksum) 4 else 0))..];
+    }
+    return total;
+}
+
+const SKIPPABLE = 0x184d2a50;
 const BLOCK_MAX = 128 * 1024;
 const BLOCK_PARTS = 16;
 
@@ -143,6 +172,12 @@ fn decodeWith(state: *zipir.zstd.SliceDecoder, output: []u8, source: []const u8)
 }
 
 // --- Tests ---
+
+test "[edge] - [zstd]: a block counts for no more than a block may hold, whatever size it names" {
+    const start = "\x28\xb5\x2f\xfd\x00\x58";
+    const repeated = "\xfa\xff\xff" ++ "x";
+    try std.testing.expectEqual(3 * BLOCK_MAX, contentBound(start ++ repeated ** 3));
+}
 
 test "[property] - [zstd]: the bound covers input that mixes compressible and random stretches" {
     const allocator = std.testing.allocator;

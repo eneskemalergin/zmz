@@ -604,7 +604,7 @@ test "[cli] - [mzml-rewrite]: filtering assigns missing indexes and retains attr
     const header = try original.readHeader();
     var known_bytes: [8192]u8 = undefined;
     var known_sink = std.Io.Writer.fixed(&known_bytes);
-    var known = try mzml.Writer.init(std.testing.allocator, &known_sink, .{});
+    var known = mzml.Writer.init(std.testing.allocator, &known_sink);
     defer known.deinit();
     try known.writeHeader(header.*);
     try known.beginListWithAttributes(.spectrum_list, 2, header.spectrum_list.?.attributes);

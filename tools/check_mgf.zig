@@ -78,7 +78,7 @@ fn checkFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, report:
     var built: ?mgf.IndexedReader = if (decompressor != null)
         null
     else
-        try mgf.IndexedReader.buildWithDiagnostic(allocator, .{ .file = .{ .handle = file, .io = io } }, .{}, report);
+        try mgf.IndexedReader.buildWithDiagnostic(allocator, .{ .file = .{ .handle = file, .io = io } }, report);
     defer if (built) |*index| index.deinit();
 
     const source = if (decompressor) |*gz| gz.startReader(&input.interface, .{}) else &input.interface;

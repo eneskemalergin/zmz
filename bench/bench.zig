@@ -90,7 +90,7 @@ fn binaryPath(buffer: []u8, document: []const u8) ![]const u8 {
 fn generate(allocator: std.mem.Allocator, writer: *mzml.Writer, plan: Plan, seed: u64) !void {
     var prng = std.Random.DefaultPrng.init(seed);
     const random = prng.random();
-    var builder = mzml.Builder.init(allocator, .{});
+    var builder = mzml.Builder.init(allocator);
     defer builder.deinit();
     try writer.writeHeader(try header(&builder));
     builder.reset();
@@ -152,7 +152,7 @@ const IMAGE_ARRAYS = [_]mzml.model.Node{.{
 fn generateImage(allocator: std.mem.Allocator, writer: *imzml.Writer, plan: ImagePlan, seed: u64) !void {
     var prng = std.Random.DefaultPrng.init(seed);
     const random = prng.random();
-    var builder = mzml.Builder.init(allocator, .{});
+    var builder = mzml.Builder.init(allocator);
     defer builder.deinit();
     const source = try header(&builder);
     try writer.writeHeader(source);
@@ -543,7 +543,7 @@ fn copy(allocator: std.mem.Allocator, io: std.Io, path: []const u8, indexed: boo
     defer reader.deinit();
     var output_buffer: [64 * 1024]u8 = undefined;
     var sink: std.Io.Writer.Hashing(std.hash.Wyhash) = .initHasher(.init(0), &output_buffer);
-    var writer = if (indexed) try mzml.Writer.initIndexed(allocator, &sink.writer, .{}, .{}) else try mzml.Writer.init(allocator, &sink.writer, .{});
+    var writer = if (indexed) try mzml.Writer.initIndexed(allocator, &sink.writer, .{}) else mzml.Writer.init(allocator, &sink.writer);
     defer writer.deinit();
     try writer.writeHeader((try reader.readHeader()).*);
     while (try reader.nextItem()) |item| try writer.writeItem(item);
@@ -627,13 +627,13 @@ fn encode(allocator: std.mem.Allocator, io: std.Io, path: []const u8, target: Ta
     defer input.close(io);
     var reader = try mzml.StreamReader.init(allocator, source, .{});
     defer reader.deinit();
-    var header_builder = mzml.Builder.init(allocator, .{});
+    var header_builder = mzml.Builder.init(allocator);
     defer header_builder.deinit();
     const reencoding = try header_builder.reencoding((try reader.readHeader()).*, targetEncodings(target));
     try writer.writeHeader(reencoding.header);
     var decoded = mzml.DecodedArrays.init(allocator, .{});
     defer decoded.deinit();
-    var builder = mzml.Builder.init(allocator, .{});
+    var builder = mzml.Builder.init(allocator);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(allocator, .fast);
     defer encoder.deinit();
@@ -682,7 +682,7 @@ fn encode(allocator: std.mem.Allocator, io: std.Io, path: []const u8, target: Ta
 fn encodeToSink(allocator: std.mem.Allocator, io: std.Io, path: []const u8, target: Target) !u64 {
     var buffer: [64 * 1024]u8 = undefined;
     var sink: std.Io.Writer.Hashing(std.hash.Wyhash) = .initHasher(.init(0), &buffer);
-    var writer = try mzml.Writer.initIndexed(allocator, &sink.writer, .{}, .{});
+    var writer = try mzml.Writer.initIndexed(allocator, &sink.writer, .{});
     defer writer.deinit();
     try encode(allocator, io, path, target, &writer);
     try sink.writer.flush();
@@ -696,7 +696,7 @@ fn encodeToFile(allocator: std.mem.Allocator, io: std.Io, case: Operation, path:
         defer destination.close(io);
         var buffer: [64 * 1024]u8 = undefined;
         var output = destination.writer(io, &buffer);
-        var writer = try mzml.Writer.initFile(allocator, &output, .{}, .{});
+        var writer = try mzml.Writer.initFile(allocator, &output, .{});
         defer writer.deinit();
         try encode(allocator, io, path, targetOf(case).?, &writer);
         try output.interface.flush();
@@ -721,7 +721,7 @@ fn write(allocator: std.mem.Allocator, path: []const u8) !u64 {
     const input = try inputOf(path);
     var buffer: [64 * 1024]u8 = undefined;
     var sink: std.Io.Writer.Hashing(std.hash.Wyhash) = .initHasher(.init(0), &buffer);
-    var writer = try mzml.Writer.initIndexed(allocator, &sink.writer, .{}, .{});
+    var writer = try mzml.Writer.initIndexed(allocator, &sink.writer, .{});
     defer writer.deinit();
     try generate(allocator, &writer, planOf(input.shape, input.size), @intFromEnum(input.shape));
     try sink.writer.flush();
@@ -807,7 +807,7 @@ fn mgfWrite(path: []const u8) !u64 {
 fn mgfIndex(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
-    var index = try mgf.IndexedReader.build(allocator, .{ .file = .{ .handle = file, .io = io } }, .{});
+    var index = try mgf.IndexedReader.build(allocator, .{ .file = .{ .handle = file, .io = io } });
     defer index.deinit();
     var checksum: Checksum = .{};
     var position: usize = 0;
@@ -995,7 +995,7 @@ fn writeInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, shape:
         defer file.close(io);
         var buffer: [64 * 1024]u8 = undefined;
         var output = file.writer(io, &buffer);
-        var writer = try mzml.Writer.initFile(allocator, &output, .{}, .{});
+        var writer = try mzml.Writer.initFile(allocator, &output, .{});
         defer writer.deinit();
         try generate(allocator, &writer, planOf(shape, size), @intFromEnum(shape));
         try output.interface.flush();
@@ -1073,7 +1073,7 @@ test "[unit] - [zmz-bench]: generated inputs repeat, read back exactly, and open
         var second: std.Io.Writer.Allocating = .init(allocator);
         defer second.deinit();
         for ([_]*std.Io.Writer.Allocating{ &first, &second }) |sink| {
-            var writer = try mzml.Writer.initIndexed(allocator, &sink.writer, .{}, .{});
+            var writer = try mzml.Writer.initIndexed(allocator, &sink.writer, .{});
             defer writer.deinit();
             try generate(allocator, &writer, plan, @intFromEnum(shape));
         }
@@ -1095,7 +1095,7 @@ test "[unit] - [zmz-bench]: generated inputs repeat, read back exactly, and open
             fillValues(prng.random(), plan, mz, intensity);
             if (plan.rich) {
                 var text: Text = .{};
-                var builder = mzml.Builder.init(allocator, .{});
+                var builder = mzml.Builder.init(allocator);
                 defer builder.deinit();
                 var nodes: [2]mzml.model.Node = undefined;
                 const survey = records % 5 == 0;
@@ -1157,7 +1157,7 @@ test "[unit] - [zmz-bench]: the MGF input repeats, reads back every value, copie
     try copier.copy(reader.trailer());
     try std.testing.expectEqual(plan.spectra, blocks);
     try std.testing.expectEqualStrings(first.written(), copied.written());
-    var index = try mgf.IndexedReader.build(allocator, .{ .bytes = first.written() }, .{});
+    var index = try mgf.IndexedReader.build(allocator, .{ .bytes = first.written() });
     defer index.deinit();
     try std.testing.expectEqual(plan.spectra, index.entryCount());
 }
@@ -1195,7 +1195,7 @@ test "[integration] - [zmz-bench]: the index, copying, and encoding cases read b
     var source: std.Io.Writer.Allocating = .init(allocator);
     defer source.deinit();
     {
-        var writer = try mzml.Writer.initIndexed(allocator, &source.writer, .{}, .{});
+        var writer = try mzml.Writer.initIndexed(allocator, &source.writer, .{});
         defer writer.deinit();
         try generate(allocator, &writer, plan, 7);
     }

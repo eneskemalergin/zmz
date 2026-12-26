@@ -8,15 +8,13 @@
 //!
 //! Terms are read into an arena and sorted, `Graph` turns the names they point at into table
 //! positions, and `Tables` appends everything twice: first to count, then to write into one block
-//! of that size.
+//! of that size. Positions are 32-bit numbers, and only what they cannot count is `TooLarge`. The
+//! tables hold all ancestors of every term, which for a long chain of terms is far more than the
+//! file.
 
 const std = @import("std");
 const TextTable = @import("../text_table.zig").TextTable;
 const Vocabulary = @import("vocabulary.zig");
-
-const MAX_BYTES = 32 * 1024 * 1024;
-const MAX_CLOSURE_ENTRIES = 1 << 24;
-const MAX_CLOSURE_WORK = 1 << 26;
 
 pub const Error = std.mem.Allocator.Error || error{
     TooLarge,
@@ -62,7 +60,7 @@ pub fn parse(
     core: *Vocabulary.Core,
     parsed: *Vocabulary.Parsed,
 ) Error!Storage {
-    if (bytes.len > MAX_BYTES) return error.TooLarge;
+    if (bytes.len > std.math.maxInt(u32)) return error.TooLarge;
     if (!std.unicode.utf8ValidateSlice(bytes) or std.mem.indexOfScalar(u8, bytes, 0) != null)
         return error.InvalidObo;
     var scratch: std.heap.ArenaAllocator = .init(gpa);
@@ -179,8 +177,8 @@ const Graph = struct {
     aliases: []const u32,
     terms: usize,
     externals: TextTable = .{},
-    subsets: std.ArrayList([]const u8) = .empty,
-    kinds: std.ArrayList([]const u8) = .empty,
+    subsets: TextTable = .{},
+    kinds: TextTable = .{},
 
     fn target(self: *Graph, allocator: std.mem.Allocator, id: []const u8) Error!u32 {
         if (self.positions.find(id)) |position|
@@ -188,11 +186,8 @@ const Graph = struct {
         return Vocabulary.EXTERNAL | (try put(allocator, &self.externals, id)).position;
     }
 
-    fn named(allocator: std.mem.Allocator, names: *std.ArrayList([]const u8), name: []const u8) Error!u8 {
-        for (names.items, 0..) |known, k| if (std.mem.eql(u8, known, name)) return @intCast(k);
-        if (names.items.len == std.math.maxInt(u8)) return error.InvalidObo;
-        try names.append(allocator, name);
-        return @intCast(names.items.len - 1);
+    fn named(allocator: std.mem.Allocator, names: *TextTable, name: []const u8) Error!u16 {
+        return std.math.cast(u16, (try put(allocator, names, name)).position) orelse error.TooLarge;
     }
 };
 
@@ -210,8 +205,9 @@ fn closure(allocator: std.mem.Allocator, parents: []const []const u32) Error![]c
     const ancestors = try allocator.alloc([]const u32, terms);
     var scratch: std.ArrayList(u32) = .empty;
     var stack: std.ArrayList(u32) = .empty;
+    const collected_for = try allocator.alloc(u32, terms);
+    @memset(collected_for, std.math.maxInt(u32));
     var entries: usize = 0;
-    var work: usize = 0;
     for (0..terms) |root| {
         if (state[root] == .done) continue;
         try stack.append(allocator, @intCast(root));
@@ -237,22 +233,20 @@ fn closure(allocator: std.mem.Allocator, parents: []const []const u32) Error![]c
             if (pending) continue;
             scratch.clearRetainingCapacity();
             for (parents[index]) |parent| {
-                if (parent & Vocabulary.EXTERNAL != 0) continue;
-                work += 1 + ancestors[parent].len;
-                if (work > MAX_CLOSURE_WORK) return error.TooLarge;
+                if (parent & Vocabulary.EXTERNAL != 0 or collected_for[parent] == index) continue;
+                collected_for[parent] = index;
                 try scratch.append(allocator, parent);
-                try scratch.appendSlice(allocator, ancestors[parent]);
+                try scratch.ensureUnusedCapacity(allocator, ancestors[parent].len);
+                for (ancestors[parent]) |ancestor| {
+                    if (collected_for[ancestor] == index) continue;
+                    collected_for[ancestor] = index;
+                    scratch.appendAssumeCapacity(ancestor);
+                }
             }
             std.mem.sort(u32, scratch.items, {}, std.sort.asc(u32));
-            var unique: usize = 0;
-            for (scratch.items) |value| {
-                if (unique != 0 and scratch.items[unique - 1] == value) continue;
-                scratch.items[unique] = value;
-                unique += 1;
-            }
-            entries += unique;
-            if (entries > MAX_CLOSURE_ENTRIES) return error.TooLarge;
-            ancestors[index] = try allocator.dupe(u32, scratch.items[0..unique]);
+            entries += scratch.items.len;
+            if (entries > std.math.maxInt(u32)) return error.TooLarge;
+            ancestors[index] = try allocator.dupe(u32, scratch.items);
             state[index] = .done;
             _ = stack.pop();
         }
@@ -341,7 +335,7 @@ const Tables = struct {
     names: StringsBuilder = .{},
     obsolete: Array(bool) = .{},
     subset_names: StringsBuilder = .{},
-    subsets: ListsBuilder(u8) = .{},
+    subsets: ListsBuilder(u16) = .{},
     alias_ids: StringsBuilder = .{},
     alias_terms: Array(u32) = .{},
     parents: ListsBuilder(u32) = .{},
@@ -416,8 +410,8 @@ const Tables = struct {
             self.header_tags.append(field.tag);
             self.header_values.append(field.value);
         }
-        for (graph.subsets.items) |name| self.subset_names.append(name);
-        for (graph.kinds.items) |name| self.relation_kinds.append(name);
+        for (graph.subsets.texts.items) |name| self.subset_names.append(name);
+        for (graph.kinds.texts.items) |name| self.relation_kinds.append(name);
         for (graph.externals.texts.items) |name| self.externals.append(name);
     }
 

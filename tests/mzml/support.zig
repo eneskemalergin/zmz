@@ -516,7 +516,7 @@ pub fn expectSameDocument(expected: []const u8, actual: []const u8) !void {
 }
 
 pub fn startWriter(allocator: std.mem.Allocator, sink: *std.Io.Writer, indexed: bool) !mzml.Writer {
-    return if (indexed) mzml.Writer.initIndexed(allocator, sink, .{}, .{}) else mzml.Writer.init(allocator, sink, .{});
+    return if (indexed) mzml.Writer.initIndexed(allocator, sink, .{}) else mzml.Writer.init(allocator, sink);
 }
 
 pub fn rewriteDocument(allocator: std.mem.Allocator, source: []const u8, sink: *std.Io.Writer, indexed: bool) !void {
@@ -537,7 +537,7 @@ pub fn constructFixture(allocator: std.mem.Allocator, sink: *std.Io.Writer, inde
     var input = std.Io.Reader.fixed(DOCUMENT);
     var reader = try mzml.StreamReader.init(allocator, &input, .{});
     defer reader.deinit();
-    var metadata = mzml.Builder.init(allocator, .{});
+    var metadata = mzml.Builder.init(allocator);
     defer metadata.deinit();
     var encoder = mzml.arrays.Encoder.init(allocator, .fast);
     defer encoder.deinit();
@@ -555,7 +555,7 @@ pub fn constructFixture(allocator: std.mem.Allocator, sink: *std.Io.Writer, inde
     }
     source_header.document.children = metadata_nodes[0..source_header.document.children.len];
     const header = try metadata.header(source_header);
-    var builder = mzml.Builder.init(allocator, .{});
+    var builder = mzml.Builder.init(allocator);
     defer builder.deinit();
     var writer = try startWriter(allocator, sink, indexed);
     defer writer.deinit();
@@ -801,11 +801,6 @@ pub fn refusedBuild(expected: anyerror, source: mzml.IndexedReader.Source, optio
     const result = mzml.IndexedReader.buildWithDiagnostic(std.testing.allocator, source, options, &report);
     try std.testing.expectError(expected, result);
     return report.?;
-}
-
-pub fn expectBuildLimit(source: mzml.IndexedReader.Source, options: mzml.IndexedReader.Options, name: mzml.Diagnostic.Limit) !void {
-    const report = try refusedBuild(error.LimitExceeded, source, options);
-    try std.testing.expectEqual(name, report.detail.limit.name);
 }
 
 pub fn crowdedIds() [2100]u32 {

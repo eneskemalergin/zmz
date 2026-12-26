@@ -187,4 +187,4 @@ var resolver = cv.Resolver.init(declarations);
 resolver.resources = &resources;
 ```
 
-A parsed vocabulary has no release history, so a file that declares an earlier release comes out as `unrecognized_version`, where the bundled one may say `historical`. [Limits and safety](Limits-and-safety#the-fixed-bounds) has the bounds on such a file.
+A parsed vocabulary has no release history, so a file that declares an earlier release comes out as `unrecognized_version`, where the bundled one may say `historical`. An OBO file stays below 4 GiB. Parsing one takes about four times its size, and the tables that remain 1.7 times, as long as the terms form no long chains: the tables hold all ancestors of every term.

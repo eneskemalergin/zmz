@@ -7,7 +7,7 @@
 //! call made back is refused. An array's text is decoded before it counts as read, so errors keep
 //! the order of the text.
 //!
-//! Internal, but for `Limits`, `Payload`, `Selection`, `ArraySelector`, and `Options`, which reach
+//! Internal, but for `Payload`, `Selection`, `ArraySelector`, and `Options`, which reach
 //! callers through `StreamReader`.
 
 const std = @import("std");
@@ -25,16 +25,6 @@ const Arena = @import("arena.zig");
 
 const Engine = @This();
 
-pub const Limits = struct {
-    attributes: usize = 64,
-    attribute_bytes: usize = 1024 * 1024,
-    header_bytes: usize = 32 * 1024 * 1024,
-    record_bytes: usize = 256 * 1024 * 1024,
-    nodes: usize = 100_000,
-    list_entries: usize = 100_000,
-    binary_text_bytes: usize = 256 * 1024 * 1024,
-};
-
 pub const Payload = enum { retain, skip };
 
 pub const Selection = struct {
@@ -50,7 +40,6 @@ pub const ArraySelector = struct {
 };
 
 pub const Options = struct {
-    limits: Limits = .{},
     payload: Payload = .retain,
     array_selector: ?ArraySelector = null,
     retain_index: bool = false,
@@ -88,6 +77,8 @@ list_scopes: [2]?Scope = .{ null, null },
 child_scratch: std.ArrayList(model.Node) = .empty,
 param_scratch: std.ArrayList(cv.Entry) = .empty,
 decoded_arrays: ?*DecodedArrays = null,
+declarations: std.ArrayList(Declaration) = .empty,
+outer_namespaces: usize = 0,
 scope_declarations: struct {
     storage: ?*const Storage = null,
     resets: usize = 0,
@@ -101,15 +92,14 @@ decode_binary: bool = false,
 fragment_ancestors: ?xml.Ancestors = null,
 
 pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader, options: Options) xml.InitError!Engine {
-    if (options.limits.nodes == 0 or options.limits.list_entries == 0) return error.InvalidOptions;
     var kept = options;
     kept.gzip = zlib.gzip.Decompressor.behind(input, options.gzip);
     return .{
         .allocator = allocator,
-        .cursor = try xml.Cursor.init(allocator, input, options.limits.attributes, options.limits.attribute_bytes),
+        .cursor = try xml.Cursor.init(allocator, input),
         .options = kept,
-        .header_store = Storage.init(allocator, options.limits.header_bytes),
-        .record_store = Storage.init(allocator, options.limits.record_bytes),
+        .header_store = .{ .arena = .init(allocator) },
+        .record_store = .{ .arena = .init(allocator) },
     };
 }
 
@@ -117,6 +107,7 @@ pub fn deinit(self: *Engine) void {
     self.cursor.deinit();
     self.child_scratch.deinit(self.allocator);
     self.param_scratch.deinit(self.allocator);
+    self.declarations.deinit(self.allocator);
     self.group_ids.deinit(self.allocator);
     self.group_positions.deinit(self.allocator);
     self.header_store.arena.deinit();
@@ -248,22 +239,10 @@ fn capture(self: *Engine, err: FragmentError, stage: Diagnostic.Stage, detail: D
     } else if (self.decoded_arrays != null and self.decoded_arrays.?.failure != null) {
         const decoded = self.decoded_arrays.?.failure.?;
         report = Diagnostic.init(err, .read_record, decoded.stage, decoded.detail);
-    } else if (self.record_store.exceeded or self.header_store.exceeded) {
-        const record = self.record_store.exceeded;
-        report = Diagnostic.init(err, .read_record, .metadata, .{ .limit = .{
-            .name = if (record) .record_bytes else .header_bytes,
-            .maximum = if (record) self.record_store.limit else self.header_store.limit,
-            .needed = if (record) self.record_store.needed else self.header_store.needed,
-        } });
     }
     report.location = .{ .input_event = self.cursor.offset };
     report.element = self.current_kind;
     self.failure = report;
-}
-
-fn limitError(self: *Engine, stage: Diagnostic.Stage, name: Diagnostic.Limit, maximum: usize, needed: ?usize) Error!noreturn {
-    self.capture(error.LimitExceeded, stage, .{ .limit = .{ .name = name, .maximum = maximum, .needed = needed } });
-    return error.LimitExceeded;
 }
 
 fn attributeError(self: *Engine, err: Error, attribute: Diagnostic.Attribute) Error!noreturn {
@@ -293,7 +272,7 @@ fn readHeaderInner(self: *Engine) Error!void {
     const document = try self.readDocument();
     const run = try self.readRun();
     const group_nodes = if (document.child(.referenceable_param_group_list)) |list| list.children else &.{};
-    const groups = try self.header_store.alloc(cv.Group, group_nodes.len);
+    const groups = try self.header_store.arena.take(cv.Group, group_nodes.len);
     for (group_nodes, groups) |node, *group| {
         const id = node.attribute("id") orelse return error.MissingAttribute;
         group.* = try .init(self.header_store.arena.allocator(), id, node.params);
@@ -439,6 +418,7 @@ fn nextItemInner(self: *Engine, comptime retention: Retention, comptime retain_x
             }
             const kind_value = self.childKind(list_kind) orelse
                 return .{ .xml = try self.readXml(&self.record_store, retain_xml) };
+            self.outer_namespaces = self.cursor.outerNamespaces();
             const list = if (list_kind == .spectrum_list) &self.header.spectrum_list.? else &self.header.chromatogram_list.?;
             const ordinal = list.observed_count;
             errdefer |err| {
@@ -557,12 +537,9 @@ pub fn readFragment(
         self.cursor.reset(input);
     }
     defer self.cursor.detachFragment();
-    self.record_store.arena.deinit();
-    self.record_store = Storage.init(allocator, self.options.limits.record_bytes);
-    defer {
-        self.record_store.arena.deinit();
-        self.record_store = Storage.init(self.allocator, self.options.limits.record_bytes);
-    }
+    self.outer_namespaces = 0;
+    self.record_store.moveTo(allocator);
+    defer self.record_store.moveTo(self.allocator);
     errdefer |err| self.fail(err, .lookup_record);
     for (0..if (reuse_ancestors) 0 else ancestors) |i| {
         try self.cursor.advance(false);
@@ -649,7 +626,7 @@ pub fn resumeFollowingList(
 ) FragmentError!void {
     std.debug.assert(self.active_list == .spectrum_list and ancestors == self.scope_count + 1);
     std.debug.assert(physical_start >= prefix_length);
-    const replacement = try xml.Cursor.init(self.allocator, input, self.options.limits.attributes, self.options.limits.attribute_bytes);
+    const replacement = try xml.Cursor.init(self.allocator, input);
     self.cursor.deinit();
     self.cursor = replacement;
     defer self.cursor.detachFragment();
@@ -660,8 +637,7 @@ pub fn resumeFollowingList(
         try self.cursor.advance(false);
     }
     if (try self.kind() != .spectrum) return error.InvalidIndex;
-    var budget: usize = std.math.maxInt(usize);
-    try self.cursor.skipElement(&budget);
+    try self.cursor.skipElement();
     try self.cursor.advance(false);
     try self.finishSpectrumList();
     if (self.active_list != .chromatogram_list) return error.InvalidIndex;
@@ -713,8 +689,6 @@ fn shiftOffsets(node: *model.Node, delta: u64) Error!void {
 // --- Element parsing ---
 
 fn startNodeFor(self: *Engine, node: *model.Node, storage: *Storage, comptime retain: bool) Error!void {
-    if (storage.nodes == self.options.limits.nodes) return try self.limitError(.metadata, .nodes, self.options.limits.nodes, null);
-    storage.nodes += 1;
     const event = if (self.cursor.current) |*current| current else return error.UnexpectedEnd;
     node.start_offset = event.span.start;
     node.content_offset = event.span.end;
@@ -742,7 +716,6 @@ const TextSource = struct {
     storage: *Storage,
     retain: bool,
     text: std.ArrayList(u8) = .empty,
-    size: usize = 0,
     pending: ?[]const u8 = null,
     started: bool = false,
     ended: bool = false,
@@ -752,10 +725,7 @@ const TextSource = struct {
         const reader = self.reader;
         if (self.pending) |bytes| {
             self.pending = null;
-            if (self.retain) {
-                if (self.size > self.storage.limit -| self.storage.used) return try self.storage.limitError(self.size);
-                try self.text.appendSlice(self.storage.arena.allocator(), bytes);
-            }
+            if (self.retain) try self.text.appendSlice(self.storage.arena.allocator(), bytes);
         }
         if (self.started) try reader.cursor.advance(true);
         self.started = true;
@@ -767,13 +737,8 @@ const TextSource = struct {
             self.ended = true;
             return null;
         }
-        const bytes = event.data.text.bytes;
-        self.size = std.math.add(usize, self.size, bytes.len) catch return error.LimitExceeded;
-        const maximum = reader.options.limits.binary_text_bytes;
-        if (self.size > maximum and reader.cursor.chunk_used == 0)
-            return try reader.limitError(.array, .binary_text_bytes, maximum, self.size);
-        self.pending = bytes;
-        return bytes;
+        self.pending = event.data.text.bytes;
+        return event.data.text.bytes;
     }
 };
 
@@ -785,19 +750,16 @@ inline fn parseText(self: *Engine, node: *model.Node, storage: *Storage, kind_va
     if (kind_value == .binary) {
         const hint = self.encoded_length;
         self.encoded_length = null;
-        if (retain) if (hint) |declared| try source.text.ensureTotalCapacityPrecise(
-            storage.arena.allocator(),
-            @min(declared, self.options.limits.binary_text_bytes, storage.limit -| storage.used -| storage.unused, RESERVE_BYTES),
-        );
+        if (retain) if (hint) |declared|
+            try source.text.ensureTotalCapacityPrecise(storage.arena.allocator(), @min(declared, RESERVE_BYTES));
     }
     if (kind_value == .binary and self.decode_binary) {
         try self.decoded_arrays.?.decodeText(&source);
     } else while (try source.next()) |_| {}
     self.cursor.text_pieces = false;
     if (retain) {
-        storage.used += source.text.items.len;
-        storage.unused +|= source.text.capacity - source.text.items.len;
         node.text = source.text.items;
+        _ = storage.arena.allocator().resize(source.text.allocatedSlice(), source.text.items.len);
     }
 }
 
@@ -811,7 +773,10 @@ fn parseNodeFor(
     payload: Payload,
     comptime retention: Retention,
 ) Error!void {
-    if (depth > schema.MAX_DEPTH) return try self.limitError(.metadata, .depth, schema.MAX_DEPTH, depth);
+    if (depth > schema.MAX_DEPTH) {
+        self.capture(error.LimitExceeded, .metadata, .{ .limit = .{ .name = .depth, .maximum = schema.MAX_DEPTH } });
+        return error.LimitExceeded;
+    }
     if (kind_value == .binary_data_array) {
         const declared = if (payload == .retain) self.cursor.current.?.data.start_element.attribute(null, "encodedLength") else null;
         self.encoded_length = if (declared) |attribute| cv.parseInteger(usize, attribute.value) catch null else null;
@@ -866,11 +831,7 @@ fn parseNodeFor(
         var seen = std.EnumSet(model.Kind).initEmpty();
         const children_start = self.child_scratch.items.len;
         defer self.child_scratch.shrinkRetainingCapacity(children_start);
-        if (retention == .tree and children.allowed.count() != 0)
-            try self.child_scratch.ensureUnusedCapacity(
-                self.allocator,
-                @min(4, self.options.limits.list_entries, (storage.limit -| storage.used) / @sizeOf(model.Node)),
-            );
+        if (retention == .tree and children.allowed.count() != 0) try self.child_scratch.ensureUnusedCapacity(self.allocator, 4);
         var child_count: usize = 0;
         var array_terms: ?encoding.Terms = null;
         while (self.cursor.current) |*event| {
@@ -898,8 +859,6 @@ fn parseNodeFor(
             };
             if (child_kind == .binary and seen.contains(.binary)) return error.InvalidStructure;
             seen.insert(child_kind);
-            if (child_count == self.options.limits.list_entries)
-                return try self.limitError(.metadata, .list_entries, self.options.limits.list_entries, null);
             if (child_kind == .binary_data_array_list and storage == &self.record_store and child_payload == .retain) {
                 var view = node.*;
                 view.params = self.param_scratch.items[params_start..];
@@ -1008,8 +967,6 @@ fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *
         if (event.data != .start_element) break;
         const start = &event.data.start_element;
         const selected = self.paramKind(start) orelse break;
-        if (count.* == self.options.limits.list_entries)
-            return try self.limitError(.metadata, .list_entries, self.options.limits.list_entries, null);
         var has_extra = retain and self.cursor.hasAdditionalNamespaces();
         var values = ParamValues.initFill(null);
         for (start.attributes) |*attribute| {
@@ -1039,22 +996,13 @@ fn parseParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *
                     var bytes: std.ArrayList(u8) = .empty;
                     while (self.cursor.current) |text| {
                         if (text.data != .text) break;
-                        if (retain) {
-                            if (text.data.text.bytes.len > storage.limit -| storage.used -| bytes.items.len)
-                                return try storage.limitError(bytes.items.len +| text.data.text.bytes.len);
-                            try bytes.appendSlice(storage.arena.allocator(), text.data.text.bytes);
-                        }
+                        if (retain) try bytes.appendSlice(storage.arena.allocator(), text.data.text.bytes);
                         try self.cursor.advance(true);
                     }
-                    storage.used += bytes.items.len;
                     break :blk .{ .text = bytes.items };
                 },
             };
-            if (retain) {
-                if (content.items.len == self.options.limits.list_entries)
-                    return try self.limitError(.metadata, .list_entries, self.options.limits.list_entries, null);
-                try content.append(self.allocator, part);
-            }
+            if (retain) try content.append(self.allocator, part);
             if (part != .text) try self.cursor.advance(true);
         }
         if (retain) extra.?.content = try storage.copy(cv.ParameterXml.Part, content.items);
@@ -1074,7 +1022,7 @@ fn addParam(self: *Engine, storage: *Storage, selected: ParamKind, values: *cons
     for (values.values) |value| if (value) |bytes| {
         length += bytes.len;
     };
-    var kept: KeptBytes = .{ .rest = (try storage.alloc(u8, length)).ptr };
+    var kept: KeptBytes = .{ .rest = (try storage.arena.take(u8, length)).ptr };
     const entries = &self.param_scratch;
     const entry = try entries.addOne(self.allocator);
     entry.* = switch (selected) {
@@ -1118,7 +1066,7 @@ const KeptBytes = struct {
 fn takeParams(self: *Engine, storage: *Storage, comptime retain: bool, count: *usize) Error!void {
     if (retain and self.cursor.hasAdditionalNamespaces()) return;
     var values: ParamValues = undefined;
-    while (count.* != self.options.limits.list_entries) {
+    while (true) {
         const position = self.cursor.takePlainElement(&PLAIN_PARAMS, &values.values) orelse return;
         try self.addParam(storage, PARAM_ELEMENTS[position][1], &values, retain);
         count.* += 1;
@@ -1134,7 +1082,7 @@ inline fn parameterAttribute(name: *const xml.ExpandedName, selected: ParamKind)
 }
 
 fn copyParamExtra(self: *Engine, storage: *Storage, start: xml.StartElement, selected: ParamKind) Error!*cv.ParameterXml {
-    const result = &(try storage.alloc(cv.ParameterXml, 1))[0];
+    const result = &(try storage.arena.take(cv.ParameterXml, 1))[0];
     result.* = .{ .attributes = try self.copyForeignAttributes(storage, start, selected) };
     return result;
 }
@@ -1182,8 +1130,8 @@ fn copyAttributes(
         }
         length += name.local.len + attribute.value.len;
     }
-    const result = try storage.alloc(model.Attribute, start.attributes.len);
-    var kept: KeptBytes = .{ .rest = (try storage.alloc(u8, length)).ptr };
+    const result = try storage.arena.take(model.Attribute, start.attributes.len);
+    var kept: KeptBytes = .{ .rest = (try storage.arena.take(u8, length)).ptr };
     for (start.attributes, result) |attribute, *copied| copied.* = .{
         .name = kept.add(attribute.name.expanded.local).?,
         .namespace_uri = if (attribute.name.expanded.namespace_uri != null) xml.XSI else null,
@@ -1193,21 +1141,21 @@ fn copyAttributes(
 }
 
 fn copyForeignAttributes(self: *Engine, storage: *Storage, start: xml.StartElement, parameter: ?ParamKind) Error![]const model.Attribute {
-    const scope = try self.scopeDeclarations(storage);
+    const scope = try self.scopeDeclarations(storage, &start);
     var own: usize = 0;
     for (start.attributes) |attribute| {
         if (parameter) |selected| if (parameterAttribute(&attribute.name.expanded, selected) != null) continue;
         own += 1;
     }
     if (own == 0) return scope;
-    const result = try storage.alloc(model.Attribute, scope.len + own);
+    const result = try storage.arena.take(model.Attribute, scope.len + own);
     @memcpy(result[0..scope.len], scope);
     var i = scope.len;
     for (start.attributes) |attribute| {
         if (parameter) |selected| if (parameterAttribute(&attribute.name.expanded, selected) != null) continue;
         result[i] = .{
             .name = try storage.copy(u8, attribute.name.raw),
-            .namespace_uri = if (attribute.name.expanded.namespace_uri) |uri| try storage.copy(u8, uri) else null,
+            .namespace_uri = if (attribute.name.expanded.prefix) |prefix| try self.keptUri(storage, prefix) else null,
             .value = try storage.copy(u8, attribute.value),
         };
         i += 1;
@@ -1215,34 +1163,47 @@ fn copyForeignAttributes(self: *Engine, storage: *Storage, start: xml.StartEleme
     return result;
 }
 
-fn scopeDeclarations(self: *Engine, storage: *Storage) Error![]const model.Attribute {
+fn scopeDeclarations(self: *Engine, storage: *Storage, start: *const xml.StartElement) Error![]const model.Attribute {
     const cache = &self.scope_declarations;
-    if (cache.storage == storage and cache.resets == storage.resets and cache.scope == self.cursor.namespace_scope)
+    const shared = !self.cursor.namespacesAreMany();
+    if (shared and cache.storage == storage and cache.resets == storage.resets and cache.scope == self.cursor.namespace_scope)
         return cache.attributes;
-    var count: usize = 0;
-    var position: usize = 0;
-    var has_default = false;
-    while (self.cursor.namespaceAt(&position)) |binding| {
-        count += 1;
-        has_default = has_default or binding.prefix.len == 0;
-    }
-    if (!has_default) count += 1;
-    const result = try storage.alloc(model.Attribute, count);
-    position = 0;
-    var i: usize = 0;
-    while (self.cursor.namespaceAt(&position)) |binding| {
-        const name = try storage.alloc(u8, if (binding.prefix.len == 0) 5 else 6 + binding.prefix.len);
-        @memcpy(name[0..5], "xmlns");
-        if (binding.prefix.len != 0) {
-            name[5] = ':';
-            @memcpy(name[6..], binding.prefix);
-        }
-        result[i] = .{ .name = name, .namespace_uri = xml.XMLNS_NAMESPACE, .value = try storage.copy(u8, binding.uri) };
-        i += 1;
-    }
-    if (!has_default) result[i] = .{ .name = "xmlns", .namespace_uri = xml.XMLNS_NAMESPACE, .value = "" };
-    cache.* = .{ .storage = storage, .resets = storage.resets, .scope = self.cursor.namespace_scope, .attributes = result };
+    const kept = try self.cursor.namespacesOf(start);
+    const has_default = self.cursor.findNamespace("") != null;
+    const result = try storage.arena.take(model.Attribute, kept.len + @intFromBool(!has_default));
+    for (kept, result[0..kept.len]) |index, *declared| declared.* = try self.declaration(storage, index);
+    if (!has_default) result[kept.len] = .{ .name = "xmlns", .namespace_uri = xml.XMLNS_NAMESPACE, .value = "" };
+    if (shared) cache.* = .{ .storage = storage, .resets = storage.resets, .scope = self.cursor.namespace_scope, .attributes = result };
     return result;
+}
+
+const Declaration = struct {
+    serial: u64 = 0,
+    storage: ?*const Storage = null,
+    resets: usize = 0,
+    attribute: model.Attribute = undefined,
+};
+
+fn declaration(self: *Engine, storage: *Storage, index: usize) Error!model.Attribute {
+    const home = if (index < self.outer_namespaces) &self.header_store else storage;
+    if (index >= self.declarations.items.len)
+        try self.declarations.appendNTimes(self.allocator, .{}, index + 1 - self.declarations.items.len);
+    const kept = &self.declarations.items[index];
+    const source = self.cursor.namespaceOf(index);
+    if (kept.serial != source.serial or kept.storage != home or kept.resets != home.resets) {
+        const name = if (source.prefix.len == 0) "xmlns" else try std.mem.concat(home.arena.allocator(), u8, &.{ "xmlns:", source.prefix });
+        kept.* = .{ .serial = source.serial, .storage = home, .resets = home.resets, .attribute = .{
+            .name = name,
+            .namespace_uri = xml.XMLNS_NAMESPACE,
+            .value = try home.copy(u8, source.uri),
+        } };
+    }
+    return kept.attribute;
+}
+
+fn keptUri(self: *Engine, storage: *Storage, prefix: []const u8) Error![]const u8 {
+    if (std.mem.eql(u8, prefix, "xml")) return xml.XML_NAMESPACE;
+    return (try self.declaration(storage, self.cursor.findNamespace(prefix).?)).value;
 }
 
 fn startContent(self: *Engine, content: *std.ArrayList(model.Content.Item), params: usize, children: usize) Error!void {
@@ -1252,115 +1213,44 @@ fn startContent(self: *Engine, content: *std.ArrayList(model.Content.Item), para
 
 fn saveContent(storage: *Storage, items: []const model.Content.Item) Error!?*const model.Content {
     if (items.len == 0) return null;
-    const result = &(try storage.alloc(model.Content, 1))[0];
+    const result = &(try storage.arena.take(model.Content, 1))[0];
     result.* = .{ .items = try storage.copy(model.Content.Item, items) };
     return result;
 }
 
 fn readXml(self: *Engine, storage: *Storage, comptime retain: bool) Error![]const u8 {
-    var remaining = self.options.limits.nodes - storage.nodes;
     if (!retain) {
-        self.cursor.skipElement(&remaining) catch |err| return switch (err) {
-            error.LimitExceeded => if (self.cursor.limit_failure == .nodes)
-                try self.limitError(.metadata, .nodes, self.options.limits.nodes, null)
-            else
-                err,
-            else => err,
-        };
-        storage.nodes = self.options.limits.nodes - remaining;
+        try self.cursor.skipElement();
         return &.{};
     }
-    var output: FragmentBuffer = .{ .allocator = self.allocator, .limit = storage.limit -| storage.used };
-    defer output.bytes.deinit(self.allocator);
-    var writer = xml.Writer.init(self.allocator, &output.writer, .{ .fragment = true });
-    defer writer.deinit();
-    self.cursor.writeElement(&writer, &remaining) catch |err| return switch (err) {
-        error.WriteFailed => if ((output.failure orelse error.InvalidXml) == error.LimitExceeded)
-            try storage.limitError(null)
-        else
-            output.failure orelse error.InvalidXml,
+    var output: std.Io.Writer.Allocating = .init(self.allocator);
+    defer output.deinit();
+    self.cursor.copyElement(&output) catch |err| return switch (err) {
+        error.WriteFailed => error.OutOfMemory,
         error.InvalidName, error.InvalidCharacter, error.InvalidNamespace, error.DuplicateAttribute => error.InvalidXml,
-        error.LimitExceeded => if (self.cursor.limit_failure == .nodes)
-            try self.limitError(.metadata, .nodes, self.options.limits.nodes, null)
-        else if (writer.failure != null)
-            try self.limitError(.metadata, .depth, schema.MAX_DEPTH, null)
-        else
-            error.LimitExceeded,
         else => |other| other,
     };
-    storage.nodes = self.options.limits.nodes - remaining;
-    return try storage.copy(u8, output.bytes.items);
+    return storage.copy(u8, output.written());
 }
-
-const FragmentBuffer = struct {
-    allocator: std.mem.Allocator,
-    limit: usize,
-    bytes: std.ArrayList(u8) = .empty,
-    failure: ?Error = null,
-    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
-
-    fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *FragmentBuffer = @alignCast(@fieldParentPtr("writer", writer));
-        std.debug.assert(writer.end == 0 and data.len == 1 and splat == 1);
-        const bytes = data[0];
-        if (bytes.len > self.limit - self.bytes.items.len) {
-            self.failure = error.LimitExceeded;
-            return error.WriteFailed;
-        }
-        const needed = self.bytes.items.len + bytes.len;
-        if (needed > self.bytes.capacity) {
-            const capacity = @min(self.limit, @max(needed, self.bytes.capacity +| self.bytes.capacity / 2 +| 256));
-            self.bytes.ensureTotalCapacityPrecise(self.allocator, capacity) catch {
-                self.failure = error.OutOfMemory;
-                return error.WriteFailed;
-            };
-        }
-        self.bytes.appendSliceAssumeCapacity(bytes);
-        return bytes.len;
-    }
-};
 
 const Storage = struct {
     arena: Arena,
-    limit: usize,
-    used: usize = 0,
-    nodes: usize = 0,
     arrays: usize = 0,
-    exceeded: bool = false,
-    needed: ?usize = null,
     resets: usize = 0,
-    unused: usize = 0,
-
-    fn init(allocator: std.mem.Allocator, limit: usize) Storage {
-        return .{ .arena = .init(allocator), .limit = limit };
-    }
 
     fn reset(self: *Storage) void {
         self.arena.reset(RETAINED_BYTES);
-        self.used = 0;
-        self.nodes = 0;
         self.arrays = 0;
-        self.exceeded = false;
-        self.needed = null;
-        self.unused = 0;
-        self.resets +%= 1;
+        self.resets += 1;
     }
 
-    fn limitError(self: *Storage, request: ?usize) Error!noreturn {
-        self.exceeded = true;
-        self.needed = if (request) |bytes| self.used +| bytes else null;
-        return error.LimitExceeded;
+    fn moveTo(self: *Storage, allocator: std.mem.Allocator) void {
+        self.arena.deinit();
+        self.* = .{ .arena = .init(allocator), .resets = self.resets + 1 };
     }
 
-    fn alloc(self: *Storage, comptime T: type, count: usize) Error![]T {
-        const bytes = std.math.mul(usize, count, @sizeOf(T)) catch return error.LimitExceeded;
-        if (bytes > self.limit -| self.used) return try self.limitError(bytes);
-        self.used += bytes;
-        return self.arena.take(T, count);
-    }
-
-    fn copy(self: *Storage, comptime T: type, values: []const T) Error![]T {
-        const result = try self.alloc(T, values.len);
+    fn copy(self: *Storage, comptime T: type, values: []const T) error{OutOfMemory}![]T {
+        const result = try self.arena.take(T, values.len);
         @memcpy(result, values);
         return result;
     }

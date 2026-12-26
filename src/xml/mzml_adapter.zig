@@ -6,7 +6,13 @@
 //! and offsets count source bytes. A scan of the buffer that cannot take what it finds leaves it
 //! unread for the path that reads one character at a time, so both give the same events and errors.
 //! The writer checks and escapes as it writes. Its `...Trusted` functions take names from the mzML
-//! writer's own tables only.
+//! writer's own tables, or ones the cursor has read. `binds` compares a namespace name once for all
+//! uses of the same memory, until `forgetInput` says that the caller may have changed it.
+//!
+//! Nothing here limits how much a document holds, except that elements nest at most `MAX_DEPTH`
+//! deep. What is quick for the few attributes and namespaces of a real document has a second way
+//! for very many: repeats are found by sorting, and prefixes through hash tables. An element that
+//! is kept on its own declares all namespaces in scope, or only those it uses when they are many.
 //!
 //! Internal. The event types, `Cursor.Namespace`, `ReadError`, `Rule`, and `MAX_DEPTH` reach
 //! callers through `mzml.Events`, `Diagnostic`, and `mzml.MAX_DEPTH`.
@@ -16,14 +22,18 @@ const builtin = @import("builtin");
 const kernel = @import("kernel_options");
 const base64 = @import("../binary/base64.zig");
 const core = @import("../binary/core.zig");
+const PositionTable = @import("../text_table.zig").PositionTable;
 const overlaps = core.overlaps;
 
 pub const NAMESPACE = "http://psi.hupo.org/ms/mzml";
 pub const NAMESPACE_1_0 = "http://psi.hupo.org/schema_revision/mzML_1.0.0";
 pub const XSI = "http://www.w3.org/2001/XMLSchema-instance";
 pub const XMLNS_NAMESPACE = "http://www.w3.org/2000/xmlns/";
+pub const XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace";
 pub const MAX_DEPTH = 64;
-pub const MAX_DECLARATION_BYTES = 4096;
+const FEW_ATTRIBUTES = 64;
+const FEW_NAMESPACES = 64;
+const FEW_NAMESPACE_BYTES = 4096;
 
 pub const ReadError = error{
     InvalidXml,
@@ -60,6 +70,7 @@ pub const Error = ReadError || std.mem.Allocator.Error || error{
     UnexpectedEnd,
 };
 pub const AdvanceError = ReadError || std.mem.Allocator.Error;
+pub const CopyError = AdvanceError || WriterError || error{UnexpectedEnd};
 
 pub const ExpandedName = struct {
     prefix: ?[]const u8,
@@ -139,8 +150,6 @@ pub const Cursor = struct {
 
     allocator: std.mem.Allocator,
     source: Source,
-    max_attributes: usize,
-    max_attribute_bytes: usize,
     current: ?Event = null,
     offset: u64 = 0,
     document_started: bool = false,
@@ -166,32 +175,21 @@ pub const Cursor = struct {
     mzml_is_default: bool = false,
     additional_namespaces: ?bool = null,
     namespace_scope: u64 = 0,
+    used_namespaces: std.ArrayList(u32) = .empty,
+    declarations: std.ArrayList(u8) = .empty,
+    declarations_scope: ?u64 = null,
     skip_whitespace_text: bool = false,
     text_pieces: bool = false,
     chunk_used: usize = 0,
     failure: ?Error = null,
-    limit_failure: ?enum { depth, attributes, attribute_bytes, nodes, declaration_bytes } = null,
+    too_deep: bool = false,
     xml_rule: ?Rule = null,
     failure_offset: ?u64 = null,
     declaration_start: u64 = 0,
-    limit_needed: ?usize = null,
 
-    pub fn init(
-        allocator: std.mem.Allocator,
-        input: *std.Io.Reader,
-        max_attributes: usize,
-        max_attribute_bytes: usize,
-    ) InitError!Cursor {
-        if (max_attributes == 0 or max_attribute_bytes == 0) {
-            return error.InvalidOptions;
-        }
+    pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader) InitError!Cursor {
         if (input.buffer.len == 0 and input.vtable != std.Io.Reader.ending.vtable) return error.InvalidOptions;
-        return .{
-            .allocator = allocator,
-            .source = .{ .reader = input },
-            .max_attributes = max_attributes,
-            .max_attribute_bytes = max_attribute_bytes,
-        };
+        return .{ .allocator = allocator, .source = .{ .reader = input } };
     }
 
     pub fn deinit(self: *Cursor) void {
@@ -203,6 +201,8 @@ pub const Cursor = struct {
         self.attributes.deinit(self.allocator);
         self.open_names.deinit(self.allocator);
         self.namespaces.deinit(self.allocator);
+        self.used_namespaces.deinit(self.allocator);
+        self.declarations.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -235,13 +235,7 @@ pub const Cursor = struct {
         self.document_started = true;
         self.depth = saved.depth;
         self.open_names.items = self.open_names.allocatedSlice()[0..saved.names];
-        self.namespaces.bytes.items = self.namespaces.bytes.allocatedSlice()[0..saved.namespace_bytes];
-        const bindings = self.namespaces.bindings.allocatedSlice()[0..saved.bindings];
-        for (bindings) |*binding| binding.shadowed = false;
-        for (bindings) |binding| if (binding.shadows) |hidden| {
-            bindings[hidden].shadowed = true;
-        };
-        self.namespaces.bindings.items = bindings;
+        self.namespaces.cutTo(saved.bindings, saved.namespace_bytes);
         self.mzml_namespace = saved.mzml_namespace;
         self.scopeChanged();
         self.pending_empty = saved.pending_empty;
@@ -263,8 +257,8 @@ pub const Cursor = struct {
     pub fn hasAdditionalNamespaces(self: *Cursor) bool {
         if (self.additional_namespaces) |value| return value;
         for (0..self.namespaces.bindings.items.len) |i| {
-            const prefix = self.namespaces.prefix(i);
-            const uri = self.namespaces.uri(i);
+            const prefix = self.namespaces.text(.prefix, i);
+            const uri = self.namespaces.text(.uri, i);
             if (prefix.len == 0 and std.mem.eql(u8, uri, self.mzml_namespace)) continue;
             if (std.mem.eql(u8, prefix, "xsi") and std.mem.eql(u8, uri, XSI)) continue;
             if (std.mem.eql(u8, prefix, "xml") and std.mem.eql(u8, uri, XML_NAMESPACE)) continue;
@@ -279,42 +273,141 @@ pub const Cursor = struct {
         while (position.* < self.namespaces.bindings.items.len) {
             const index = position.*;
             position.* += 1;
-            const prefix = self.namespaces.prefix(index);
+            const prefix = self.namespaces.text(.prefix, index);
             if (self.namespaces.bindings.items[index].shadowed or std.mem.eql(u8, prefix, "xml")) continue;
-            return .{ .prefix = prefix, .uri = self.namespaces.uri(index) };
+            return .{ .prefix = prefix, .uri = self.namespaces.text(.uri, index) };
         }
         return null;
     }
 
-    pub fn writeElement(
-        self: *Cursor,
-        output: *Writer,
-        remaining_nodes: *usize,
-    ) (AdvanceError || WriterError || error{UnexpectedEnd})!void {
+    pub fn namespacesAreMany(self: *const Cursor) bool {
+        return self.namespaces.bindings.items.len > FEW_NAMESPACES;
+    }
+
+    pub fn namespacesOf(self: *Cursor, start: *const StartElement) error{OutOfMemory}![]const u32 {
+        const all = self.namespaces.bindings.items.len;
+        const many = self.namespacesAreMany();
+        self.forgetUses();
+        if (many) try self.usePrefix("", all);
+        for (if (many) self.outerNamespaces() else 0..all) |index| {
+            if (!self.namespaces.bindings.items[index].shadowed) try self.use(index);
+        }
+        if (many) try self.useNames(start, all);
+        return self.used_namespaces.items;
+    }
+
+    pub fn namespaceOf(self: *const Cursor, index: usize) struct { prefix: []const u8, uri: []const u8, serial: u64 } {
+        return .{
+            .prefix = self.namespaces.text(.prefix, index),
+            .uri = self.namespaces.text(.uri, index),
+            .serial = self.namespaces.bindings.items[index].serial,
+        };
+    }
+
+    pub fn findNamespace(self: *const Cursor, prefix: []const u8) ?usize {
+        return self.namespaces.find(.prefix, prefix);
+    }
+
+    pub fn outerNamespaces(self: *const Cursor) usize {
+        return self.frames[self.depth - 1].binding_start;
+    }
+
+    fn forgetUses(self: *Cursor) void {
+        self.used_namespaces.clearRetainingCapacity();
+        self.namespaces.uses += 1;
+    }
+
+    fn useNames(self: *Cursor, start: *const StartElement, outer: usize) error{OutOfMemory}!void {
+        if (start.name.expanded.prefix) |prefix| try self.usePrefix(prefix, outer);
+        for (start.attributes) |*attribute| {
+            if (attribute.name.expanded.prefix) |prefix| try self.usePrefix(prefix, outer);
+            try self.useValue(attribute.value, outer);
+        }
+    }
+
+    fn useValue(self: *Cursor, value: []const u8, outer: usize) error{OutOfMemory}!void {
+        var from: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, value, from, ':')) |colon| : (from = colon + 1) {
+            var start = colon;
+            while (start > from and isAsciiNameChar(value[start - 1])) start -= 1;
+            try self.usePrefix(value[start..colon], outer);
+        }
+    }
+
+    fn usePrefix(self: *Cursor, prefix: []const u8, outer: usize) error{OutOfMemory}!void {
+        const index = self.namespaces.find(.prefix, prefix) orelse return;
+        if (index < outer) try self.use(index);
+    }
+
+    fn use(self: *Cursor, index: usize) error{OutOfMemory}!void {
+        const binding = &self.namespaces.bindings.items[index];
+        if (binding.used == self.namespaces.uses or std.mem.eql(u8, self.namespaces.text(.prefix, index), "xml")) return;
+        try self.used_namespaces.append(self.allocator, @intCast(index));
+        binding.used = self.namespaces.uses;
+    }
+
+    pub fn copyElement(self: *Cursor, output: *std.Io.Writer.Allocating) CopyError!void {
+        const name_end = "<".len + self.current.?.data.start_element.name.raw.len;
+        const outer = self.outerNamespaces();
+        const many = self.namespacesAreMany() or self.namespaces.bytes.items.len > FEW_NAMESPACE_BYTES;
+        self.forgetUses();
+        if (!many and self.declarations_scope != self.namespace_scope) {
+            for (0..outer) |index| if (!self.namespaces.bindings.items[index].shadowed) try self.use(index);
+            try self.declareUsed();
+            self.declarations_scope = self.namespace_scope;
+        }
+        var writer = Writer.init(self.allocator, &output.writer, .{ .fragment = true });
+        defer writer.deinit();
+        try self.writeElementUsing(&writer, if (many) outer else null);
+        if (many) {
+            self.declarations_scope = null;
+            try self.declareUsed();
+        }
+        if (self.declarations.items.len == 0) return;
+        var bytes = output.toArrayList();
+        defer output.* = .fromArrayList(output.allocator, &bytes);
+        try bytes.insertSlice(output.allocator, name_end, self.declarations.items);
+    }
+
+    fn declareUsed(self: *Cursor) CopyError!void {
+        var output: std.Io.Writer.Allocating = .fromArrayList(self.allocator, &self.declarations);
+        defer self.declarations = output.toArrayList();
+        output.clearRetainingCapacity();
+        var writer = Writer.init(self.allocator, &output.writer, .{ .fragment = true });
+        defer writer.deinit();
+        for (self.used_namespaces.items) |index| {
+            const used = self.namespaceOf(index);
+            try writer.writeNamespace(used.prefix, used.uri);
+        }
+    }
+
+    pub fn writeElement(self: *Cursor, output: *Writer) CopyError!void {
+        return self.writeElementUsing(output, null);
+    }
+
+    fn writeElementUsing(self: *Cursor, output: *Writer, outer: ?usize) CopyError!void {
         std.debug.assert(self.current.?.data == .start_element);
         const outside = self.depth - 1;
-        while (self.current) |event| {
+        if (outer) |count| try self.usePrefix("", count);
+        while (self.current) |*event| {
             switch (event.data) {
-                .start_element => |start| {
-                    if (remaining_nodes.* == 0) return self.limitError(.nodes);
-                    remaining_nodes.* -= 1;
-                    const outermost = self.depth == outside + 1;
-                    try output.startElement(start.name.raw);
-                    var position: usize = if (outermost) 0 else self.frames[self.depth - 1].binding_start;
-                    var default_seen = false;
-                    while (self.namespaceAt(&position)) |binding| {
-                        default_seen = default_seen or binding.prefix.len == 0;
-                        if (!optionalSliceEql(output.namespaceUri(binding.prefix), binding.uri))
-                            try output.namespace(if (binding.prefix.len == 0) null else binding.prefix, binding.uri);
-                    }
-                    if (outermost and !default_seen and !optionalSliceEql(output.namespaceUri(""), "")) try output.namespace(null, "");
-                    for (start.attributes) |attribute| try output.attribute(attribute.name.raw, attribute.value);
+                .start_element => |*start| {
+                    try output.startElementTrusted(start.name.raw);
+                    var position = self.frames[self.depth - 1].binding_start;
+                    while (self.namespaceAt(&position)) |declared| try output.scope(declared.prefix, declared.uri);
+                    if (!output.fragment and self.depth == outside + 1 and self.namespaces.find(.prefix, "") == null)
+                        try output.scope("", "");
+                    if (outer) |count| try self.useNames(start, count);
+                    for (start.attributes) |*attribute| try output.attributeTrusted(attribute.name.raw, attribute.value, false);
                 },
                 .end_element => {
                     try output.endElement();
                     if (self.depth == outside) return;
                 },
-                .text => |value| try output.text(value.bytes),
+                .text => |*text| {
+                    if (outer) |count| try self.useValue(text.bytes, count);
+                    try output.text(text.bytes);
+                },
             }
             try self.advanceFragment(true);
         }
@@ -337,13 +430,12 @@ pub const Cursor = struct {
         inline for (shapes, 0..) |shape, i| {
             if (bytes.len - opening > shape.name.len and std.mem.eql(u8, bytes[opening + 1 ..][0..shape.name.len], shape.name)) {
                 const taken = plainAttributes(shape.attributes, bytes, opening + 1 + shape.name.len, values) orelse return null;
-                if (taken.count > self.max_attributes or taken.end - opening > self.max_attribute_bytes) return null;
                 if (!self.mzml_is_default) return null;
-                const end = std.math.add(u64, self.source.position, taken.end) catch return null;
+                const end = std.math.add(u64, self.source.position, taken) catch return null;
                 self.current = null;
                 self.offset = self.source.position + opening;
                 self.normal_text_brackets = 0;
-                reader.toss(taken.end);
+                reader.toss(taken);
                 self.source.position = end;
                 return i;
             }
@@ -351,18 +443,11 @@ pub const Cursor = struct {
         return null;
     }
 
-    pub fn skipElement(self: *Cursor, remaining_nodes: *usize) (AdvanceError || error{UnexpectedEnd})!void {
+    pub fn skipElement(self: *Cursor) (AdvanceError || error{UnexpectedEnd})!void {
         std.debug.assert(self.current.?.data == .start_element);
         const outside = self.depth - 1;
         while (self.current) |event| {
-            switch (event.data) {
-                .start_element => {
-                    if (remaining_nodes.* == 0) return self.limitError(.nodes);
-                    remaining_nodes.* -= 1;
-                },
-                .end_element => if (self.depth == outside) return,
-                .text => {},
-            }
+            if (event.data == .end_element and self.depth == outside) return;
             try self.advanceFragment(true);
         }
         return error.UnexpectedEnd;
@@ -370,8 +455,7 @@ pub const Cursor = struct {
 
     fn resetState(self: *Cursor, keep_ancestors: bool) void {
         self.failure = null;
-        self.limit_failure = null;
-        self.limit_needed = null;
+        self.too_deep = false;
         self.xml_rule = null;
         self.failure_offset = null;
         self.current = null;
@@ -394,8 +478,7 @@ pub const Cursor = struct {
         self.attributes.clearRetainingCapacity();
         if (!keep_ancestors) {
             self.open_names.clearRetainingCapacity();
-            self.namespaces.bytes.clearRetainingCapacity();
-            self.namespaces.bindings.clearRetainingCapacity();
+            self.namespaces.truncate(0);
         }
         self.scopeChanged();
     }
@@ -588,22 +671,9 @@ pub const Cursor = struct {
         };
     }
 
-    fn appendEventByte(self: *Cursor, value: u8) AdvanceError!void {
-        return self.appendEventSlice(&.{value});
-    }
-
-    fn appendEventSlice(self: *Cursor, value: []const u8) AdvanceError!void {
-        const next_length = std.math.add(usize, self.event_bytes.items.len, value.len) catch return error.LimitExceeded;
-        if (next_length > self.max_attribute_bytes) {
-            self.limit_needed = next_length;
-            return self.limitError(.attribute_bytes);
-        }
-        try self.event_bytes.appendSlice(self.allocator, value);
-    }
-
     fn appendCodepoint(self: *Cursor, value: u21) AdvanceError!void {
         var encoded: [4]u8 = undefined;
-        try self.appendEventSlice(encodeChar(value, &encoded) orelse return self.malformed(.invalid_character));
+        try self.event_bytes.appendSlice(self.allocator, encodeChar(value, &encoded) orelse return self.malformed(.invalid_character));
     }
 
     fn appendTextCodepoint(self: *Cursor, value: u21) AdvanceError!void {
@@ -655,12 +725,11 @@ pub const Cursor = struct {
         while (true) {
             if (!segment_start) {
                 if (try self.source.peekSingleByte()) |bytes| {
-                    const bound = @min(bytes.len, self.max_attribute_bytes -| self.event_bytes.items.len);
                     var length: usize = 0;
-                    while (length < bound and isAsciiNameChar(bytes[length])) : (length += 1) {}
+                    while (length < bytes.len and isAsciiNameChar(bytes[length])) : (length += 1) {}
                     const finished = length < bytes.len and isNameDelimiter(bytes[length]);
                     if (length != 0) {
-                        try self.appendEventSlice(bytes[0..length]);
+                        try self.event_bytes.appendSlice(self.allocator, bytes[0..length]);
                         self.source.borrowed_len = length;
                         try self.source.commitBorrowed();
                     }
@@ -675,17 +744,17 @@ pub const Cursor = struct {
                 if (prefix_len != 0 or segment_start) return self.malformed(.invalid_name);
                 prefix_len = self.event_bytes.items.len - start;
                 segment_start = true;
-                try self.appendEventByte(byte);
+                try self.event_bytes.append(self.allocator, byte);
                 continue;
             }
             if (segment_start) {
                 if (!isAsciiNameStart(byte)) return self.malformed(.invalid_name);
                 segment_start = false;
-                try self.appendEventByte(byte);
+                try self.event_bytes.append(self.allocator, byte);
                 continue;
             }
             if (isAsciiNameChar(byte)) {
-                try self.appendEventByte(byte);
+                try self.event_bytes.append(self.allocator, byte);
                 continue;
             }
             if (isNameDelimiter(value.value)) {
@@ -701,10 +770,9 @@ pub const Cursor = struct {
         const start = self.event_bytes.items.len;
         while (true) {
             if (try self.source.peekSingleByte()) |bytes| {
-                const bound = @min(bytes.len, self.max_attribute_bytes -| self.event_bytes.items.len);
-                const length = ordinaryAttributeRun(bytes[0..bound], @intCast(quote));
+                const length = ordinaryAttributeRun(bytes, @intCast(quote));
                 if (length != 0) {
-                    try self.appendEventSlice(bytes[0..length]);
+                    try self.event_bytes.appendSlice(self.allocator, bytes[0..length]);
                     self.source.borrowed_len = length;
                     try self.source.commitBorrowed();
                     continue;
@@ -719,7 +787,7 @@ pub const Cursor = struct {
             }
             if (value.value == '\r' or value.value == '\n' or value.value == '\t') {
                 if (value.value == '\r') try self.skipLineFeed();
-                try self.appendEventByte(' ');
+                try self.event_bytes.append(self.allocator, ' ');
             } else {
                 try self.appendCodepoint(value.value);
             }
@@ -764,7 +832,7 @@ pub const Cursor = struct {
         const bytes = reader.buffered();
         const element = bufferedName(bytes, 0) orelse return false;
         const attributes = self.attributes.allocatedSlice();
-        const room = @min(attributes.len, self.max_attributes);
+        const room = @min(attributes.len, FEW_ATTRIBUTES);
         var count: usize = 0;
         var entities = false;
         var position = element.len;
@@ -821,7 +889,6 @@ pub const Cursor = struct {
             position += 1;
         };
         position += 1;
-        if (position > self.max_attribute_bytes) return false;
         if (entities and position > self.event_bytes.capacity) return false;
         const end = std.math.add(u64, self.source.position, position) catch return false;
         self.attributes.items.len = count;
@@ -884,7 +951,6 @@ pub const Cursor = struct {
             }
             try self.source.unread(marker);
 
-            if (self.attribute_ranges.items.len == self.max_attributes) return self.limitError(.attributes);
             const attribute_offset = self.source.currentOffset();
             const attribute_name = try self.parseQName();
             if (attribute_offset == unspaced) return self.malformedAt(.malformed_tag, attribute_offset);
@@ -907,10 +973,10 @@ pub const Cursor = struct {
             };
             const attribute_value = try self.parseAttributeValue(quote);
             const raw_name = self.event_bytes.items[attribute_name.start..][0..attribute_name.len];
-            for (self.attribute_ranges.items) |previous| {
+            if (self.attribute_ranges.items.len < FEW_ATTRIBUTES) for (self.attribute_ranges.items) |previous| {
                 if (std.mem.eql(u8, self.event_bytes.items[previous.name.start..][0..previous.name.len], raw_name))
                     return self.malformedAt(.duplicate_attribute, attribute_offset);
-            }
+            };
             const declared: ?Range = if (std.mem.eql(u8, raw_name, "xmlns"))
                 .{ .start = attribute_name.start, .len = 0 }
             else if (std.mem.startsWith(u8, raw_name, "xmlns:"))
@@ -938,6 +1004,7 @@ pub const Cursor = struct {
             self.default_namespace
         else
             self.namespaces.resolve(element[0..name_range.prefix_len]) orelse return self.malformedAt(.unbound_prefix, name_offset);
+        const few = self.attribute_ranges.items.len <= FEW_ATTRIBUTES;
         try self.attributes.ensureTotalCapacity(self.allocator, self.attribute_ranges.items.len);
         for (self.attribute_ranges.items) |range| {
             if (range.namespace_declaration) continue;
@@ -948,8 +1015,9 @@ pub const Cursor = struct {
             else
                 null;
             const local = if (prefix) |value| raw[value.len + 1 ..] else raw;
-            if (prefix != null) for (self.attributes.items) |previous| {
-                if (previous.name.expanded.prefix != null and previous.name.eql(namespace_uri, local))
+            if (namespace_uri != null and few) for (self.attributes.items) |*previous| {
+                const other = previous.name.expanded.namespace_uri orelse continue;
+                if (other.ptr == namespace_uri.?.ptr and std.mem.eql(u8, previous.name.expanded.local, local))
                     return self.malformedAt(.duplicate_attribute, range.offset);
             };
             self.attributes.appendAssumeCapacity(.{
@@ -958,12 +1026,33 @@ pub const Cursor = struct {
                 .offset = range.offset,
             });
         }
+        if (!few) try self.checkRepeats();
         try self.openElement(element, name_range.prefix_len, element_namespace, start_offset, empty, binding_start);
+    }
+
+    noinline fn checkRepeats(self: *Cursor) AdvanceError!void {
+        const names = try self.allocator.alloc(Named, self.attribute_ranges.items.len);
+        defer self.allocator.free(names);
+        for (self.attributes.items, names[0..self.attributes.items.len]) |*attribute, *name| name.* = .{
+            .uri = attribute.name.expanded.namespace_uri,
+            .local = attribute.name.expanded.local,
+            .place = attribute.offset,
+        };
+        var next = self.attributes.items.len;
+        for (self.attribute_ranges.items) |range| if (range.namespace_declaration) {
+            names[next] = .{ .uri = null, .local = self.event_bytes.items[range.name.start..][0..range.name.len], .place = range.offset };
+            next += 1;
+        };
+        if (firstRepeat(names)) |offset| return self.malformedAt(.duplicate_attribute, offset);
     }
 
     fn checkOpening(self: *Cursor, start_offset: u64) AdvanceError!void {
         if (self.root_closed) return self.malformedAt(.content_after_root, start_offset);
-        if (self.depth == MAX_DEPTH) return self.limitError(.depth);
+        if (self.depth == MAX_DEPTH) {
+            self.too_deep = true;
+            self.failure_offset = start_offset;
+            return error.LimitExceeded;
+        }
     }
 
     inline fn openElement(
@@ -1240,23 +1329,18 @@ pub const Cursor = struct {
                 if (value.value == '?') {
                     const following = try self.requiredCodepoint();
                     if (following.value == '>') break;
-                    if (declaration) try self.appendDeclarationByte('?');
+                    if (declaration) try self.declaration_bytes.append(self.allocator, '?');
                     try self.source.unread(following);
                     continue;
                 }
                 if (!isXmlChar(value.value)) return self.malformed(.invalid_character);
                 if (declaration) {
                     if (value.value > 0x7F) return self.malformed(.malformed_declaration);
-                    try self.appendDeclarationByte(@intCast(value.value));
+                    try self.declaration_bytes.append(self.allocator, @intCast(value.value));
                 }
             }
         }
         if (declaration) try self.parseXmlDeclaration();
-    }
-
-    fn appendDeclarationByte(self: *Cursor, value: u8) AdvanceError!void {
-        if (self.declaration_bytes.items.len == MAX_DECLARATION_BYTES) return self.limitError(.declaration_bytes);
-        try self.declaration_bytes.append(self.allocator, value);
     }
 
     fn malformed(self: *Cursor, rule: Rule) AdvanceError {
@@ -1280,11 +1364,6 @@ pub const Cursor = struct {
         if (self.failure_offset) |offset| return offset;
         if (err == error.InvalidEncoding) return self.source.last_start;
         return self.source.currentOffset();
-    }
-
-    fn limitError(self: *Cursor, limit: @TypeOf(self.limit_failure.?)) AdvanceError {
-        self.limit_failure = limit;
-        return error.LimitExceeded;
     }
 
     fn parseXmlDeclaration(self: *Cursor) AdvanceError!void {
@@ -1356,7 +1435,6 @@ pub const Cursor = struct {
     }
 };
 
-const XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace";
 const TEXT_CHUNK_BYTES = 64 * 1024;
 
 const ParserError = AdvanceError || error{EndOfStream};
@@ -1577,7 +1655,7 @@ fn plainAttributes(
     bytes: []const u8,
     name_end: usize,
     values: []?[]const u8,
-) ?struct { end: usize, count: usize } {
+) ?usize {
     const openings, const slots = comptime openings: {
         var result: [2 * attributes.len]Opening = undefined;
         var places: [attributes.len]usize = undefined;
@@ -1592,13 +1670,12 @@ fn plainAttributes(
     };
     @memset(values, null);
     var at = name_end;
-    var count: usize = 0;
     var next: usize = 0;
     while (bytes.len - at >= Opening.WIDTH) {
         const start = bytes[at..][0..Opening.WIDTH].*;
         if (!openings[next].starts(start)) {
-            if (std.mem.eql(u8, start[0..2], "/>")) return .{ .end = at + 2, .count = count };
-            if (std.mem.eql(u8, start[0..3], " />")) return .{ .end = at + 3, .count = count };
+            if (std.mem.eql(u8, start[0..2], "/>")) return at + 2;
+            if (std.mem.eql(u8, start[0..3], " />")) return at + 3;
             next = for (next + 1..next + attributes.len) |i| {
                 if (openings[i].starts(start)) break if (i < attributes.len) i else i - attributes.len;
             } else return null;
@@ -1610,7 +1687,6 @@ fn plainAttributes(
         if (at == bytes.len or bytes[at] != '"') return null;
         values[slot] = bytes[value_start..at];
         at += 1;
-        count += 1;
         next = if (next + 1 == attributes.len) 0 else next + 1;
     }
     return null;
@@ -1855,59 +1931,186 @@ const NamespaceDeclaration = struct {
     offset: u64,
 };
 
+const Named = struct { uri: ?[]const u8, local: []const u8, place: u64 };
+
+fn firstRepeat(names: []Named) ?u64 {
+    const order = struct {
+        fn of(a: Named, b: Named) std.math.Order {
+            return switch (std.math.order(address(a), address(b))) {
+                .eq => std.mem.order(u8, a.local, b.local),
+                else => |different| different,
+            };
+        }
+
+        fn address(name: Named) usize {
+            return if (name.uri) |uri| @intFromPtr(uri.ptr) else 0;
+        }
+
+        fn less(_: void, a: Named, b: Named) bool {
+            return switch (of(a, b)) {
+                .lt => true,
+                .gt => false,
+                .eq => a.place < b.place,
+            };
+        }
+    };
+    std.mem.sortUnstable(Named, names, {}, order.less);
+    var first: ?u64 = null;
+    for (names[0 .. names.len - 1], names[1..]) |a, b| {
+        if (order.of(a, b) == .eq and (first == null or b.place < first.?)) first = b.place;
+    }
+    return first;
+}
+
 const Namespaces = struct {
     bytes: std.ArrayList(u8) = .empty,
     bindings: std.ArrayList(Binding) = .empty,
+    tables: [2]PositionTable = .{ .{}, .{} },
+    declared: u64 = 0,
+    uses: u64 = 0,
 
-    const Binding = struct { start: usize, prefix_len: usize, uri_len: usize, shadowed: bool = false, shadows: ?usize };
+    const Key = enum { prefix, uri };
+
+    const Binding = struct {
+        start: usize,
+        prefix_len: usize,
+        uri_len: usize,
+        first_with_uri: usize,
+        shadows: ?usize,
+        shadowed: bool = false,
+        serial: u64,
+        used: u64 = 0,
+        same: ?[*]const u8 = null,
+    };
+
+    const Texts = struct {
+        namespaces: *const Namespaces,
+        key: Key,
+        wanted: []const u8 = "",
+
+        pub fn eql(self: Texts, position: u32) bool {
+            return std.mem.eql(u8, self.namespaces.text(self.key, position), self.wanted);
+        }
+
+        pub fn len(self: Texts) usize {
+            return self.namespaces.bindings.items.len;
+        }
+
+        pub fn at(self: Texts, position: usize) ?[]const u8 {
+            const binding = &self.namespaces.bindings.items[position];
+            const held = if (self.key == .prefix) !binding.shadowed else binding.first_with_uri == position;
+            return if (held) self.namespaces.text(self.key, position) else null;
+        }
+    };
 
     fn deinit(self: *Namespaces, allocator: std.mem.Allocator) void {
         self.bytes.deinit(allocator);
         self.bindings.deinit(allocator);
+        for (&self.tables) |*table| table.deinit(allocator);
     }
 
-    fn prefix(self: *const Namespaces, index: usize) []const u8 {
-        const binding = self.bindings.items[index];
-        return self.bytes.items[binding.start..][0..binding.prefix_len];
+    fn text(self: *const Namespaces, key: Key, index: usize) []const u8 {
+        const binding = &self.bindings.items[index];
+        const bytes = self.bytes.items[binding.start..][0 .. binding.prefix_len + binding.uri_len];
+        return if (key == .prefix) bytes[0..binding.prefix_len] else bytes[binding.prefix_len..];
     }
 
-    fn uri(self: *const Namespaces, index: usize) []const u8 {
-        const binding = self.bindings.items[index];
-        return self.bytes.items[binding.start + binding.prefix_len ..][0..binding.uri_len];
-    }
-
-    inline fn find(self: *const Namespaces, wanted: []const u8) ?usize {
+    fn find(self: *const Namespaces, key: Key, wanted: []const u8) ?usize {
         var index = self.bindings.items.len;
+        if (index > FEW_NAMESPACES) {
+            const table = &self.tables[@intFromEnum(key)];
+            const found = table.search(table.hashOf(wanted), Texts{ .namespaces = self, .key = key, .wanted = wanted });
+            return if (found == .position) found.position else null;
+        }
         while (index != 0) {
             index -= 1;
-            if (std.mem.eql(u8, self.prefix(index), wanted)) return index;
+            if (std.mem.eql(u8, self.text(key, index), wanted)) return index;
         }
         return null;
     }
 
-    fn resolve(self: *const Namespaces, wanted: []const u8) ?[]const u8 {
-        if (std.mem.eql(u8, wanted, "xml")) return XML_NAMESPACE;
-        return self.uri(self.find(wanted) orelse return null);
+    fn resolve(self: *const Namespaces, prefix: []const u8) ?[]const u8 {
+        if (std.mem.eql(u8, prefix, "xml")) return XML_NAMESPACE;
+        const index = self.find(.prefix, prefix) orelse return null;
+        return self.text(.uri, self.bindings.items[index].first_with_uri);
     }
 
-    fn add(self: *Namespaces, allocator: std.mem.Allocator, new_prefix: []const u8, new_uri: []const u8) error{OutOfMemory}!void {
+    fn add(self: *Namespaces, allocator: std.mem.Allocator, prefix: []const u8, uri: []const u8) error{OutOfMemory}!void {
+        const count = self.bindings.items.len;
+        if (count == std.math.maxInt(u32)) return error.OutOfMemory;
         try self.bindings.ensureUnusedCapacity(allocator, 1);
+        try self.bytes.ensureUnusedCapacity(allocator, prefix.len + uri.len);
+        const hashed = count >= FEW_NAMESPACES or self.tables[0].len != 0;
+        if (hashed) try self.growTables(allocator);
+        const shadows = self.find(.prefix, prefix);
+        const with_uri = self.find(.uri, uri);
+        if (hashed) {
+            const position: u32 = @intCast(count);
+            const prefixes, const uris = .{ &self.tables[0], &self.tables[1] };
+            if (shadows) |hidden|
+                prefixes.replace(prefixes.hashOf(prefix), @intCast(hidden), position)
+            else
+                _ = prefixes.insert(prefix, position, Texts{ .namespaces = self, .key = .prefix, .wanted = prefix });
+            if (with_uri == null) _ = uris.insert(uri, position, Texts{ .namespaces = self, .key = .uri, .wanted = uri });
+        }
         const start = self.bytes.items.len;
-        const shadows = self.find(new_prefix);
-        try self.bytes.appendSlice(allocator, new_prefix);
-        try self.bytes.appendSlice(allocator, new_uri);
-        if (shadows) |index| self.bindings.items[index].shadowed = true;
-        self.bindings.appendAssumeCapacity(.{ .start = start, .prefix_len = new_prefix.len, .uri_len = new_uri.len, .shadows = shadows });
+        self.bytes.appendSliceAssumeCapacity(prefix);
+        self.bytes.appendSliceAssumeCapacity(uri);
+        if (shadows) |hidden| self.bindings.items[hidden].shadowed = true;
+        self.declared += 1;
+        self.bindings.appendAssumeCapacity(.{
+            .start = start,
+            .prefix_len = prefix.len,
+            .uri_len = uri.len,
+            .first_with_uri = if (with_uri) |index| self.bindings.items[index].first_with_uri else count,
+            .shadows = shadows,
+            .serial = self.declared,
+        });
+    }
+
+    noinline fn growTables(self: *Namespaces, allocator: std.mem.Allocator) error{OutOfMemory}!void {
+        for (&self.tables, [_]Key{ .prefix, .uri }) |*table, key| {
+            const texts: Texts = .{ .namespaces = self, .key = key };
+            if (table.len != 0) {
+                try table.reserve(allocator, texts);
+            } else {
+                try table.expect(allocator, 2 * FEW_NAMESPACES, texts);
+                table.refill(texts);
+            }
+        }
     }
 
     fn truncate(self: *Namespaces, count: usize) void {
-        const closed = self.bindings.items[count..];
-        if (closed.len == 0) return;
-        self.bytes.items.len = closed[0].start;
-        for (closed) |binding| if (binding.shadows) |hidden| {
-            self.bindings.items[hidden].shadowed = false;
-        };
-        self.bindings.items.len = count;
+        if (self.bindings.items.len == count) return;
+        while (self.bindings.items.len != count) {
+            const position = self.bindings.items.len - 1;
+            const binding = &self.bindings.items[position];
+            const prefixes, const uris = .{ &self.tables[0], &self.tables[1] };
+            if (prefixes.len != 0) {
+                const hash = prefixes.hashOf(self.text(.prefix, position));
+                if (binding.shadows) |hidden|
+                    prefixes.replace(hash, @intCast(position), @intCast(hidden))
+                else
+                    prefixes.remove(hash, @intCast(position));
+            }
+            if (uris.len != 0 and binding.first_with_uri == position)
+                uris.remove(uris.hashOf(self.text(.uri, position)), @intCast(position));
+            if (binding.shadows) |hidden| self.bindings.items[hidden].shadowed = false;
+            self.bytes.items.len = binding.start;
+            self.bindings.items.len = position;
+        }
+    }
+
+    fn cutTo(self: *Namespaces, bindings: usize, bytes: usize) void {
+        self.bytes.items = self.bytes.allocatedSlice()[0..bytes];
+        self.bindings.items = self.bindings.allocatedSlice()[0..bindings];
+        for (self.bindings.items) |*binding| {
+            binding.shadowed = false;
+            if (binding.shadows) |hidden| self.bindings.items[hidden].shadowed = true;
+        }
+        for (&self.tables, [_]Key{ .prefix, .uri }) |*table, key| {
+            if (table.len != 0) table.refill(Texts{ .namespaces = self, .key = key });
+        }
     }
 };
 
@@ -1995,12 +2198,18 @@ pub const Writer = struct {
     open_names: std.ArrayList(u8) = .empty,
     attribute_names: std.ArrayList(u8) = .empty,
     namespaces: Namespaces = .{},
+    fragment: bool = false,
     text_brackets: u2 = 0,
     binary_carry: [3]u8 = undefined,
     binary_carry_len: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, options: struct { fragment: bool = false }) Writer {
-        return .{ .allocator = allocator, .sink = sink, .state = if (options.fragment) .epilog else .initial };
+        return .{
+            .allocator = allocator,
+            .sink = sink,
+            .state = if (options.fragment) .epilog else .initial,
+            .fragment = options.fragment,
+        };
     }
 
     pub fn deinit(self: *Writer) void {
@@ -2039,7 +2248,7 @@ pub const Writer = struct {
         if (self.state != .epilog and self.state != .content and self.state != .start_tag) return self.fail(error.InvalidState);
         if (self.frame_count == MAX_DEPTH) return self.fail(error.LimitExceeded);
         if (self.state == .start_tag) {
-            try self.checkOpeningName();
+            try self.checkOpening();
             try self.writeByte('>');
         }
         const name_start = self.open_names.items.len;
@@ -2070,27 +2279,42 @@ pub const Writer = struct {
             return self.fail(error.InvalidNamespace);
         const frame = &self.frames[self.frame_count - 1];
         const actual_prefix = prefix orelse "";
-        if (self.namespaces.find(actual_prefix)) |index| if (index >= frame.binding_start) return self.fail(error.DuplicateAttribute);
+        if (self.namespaces.find(.prefix, actual_prefix)) |index| if (index >= frame.binding_start) return self.fail(error.DuplicateAttribute);
         if (prefix != null) {
             var position = frame.attribute_start;
             while (position < self.attribute_names.items.len) {
-                const length = std.mem.bytesToValue(usize, self.attribute_names.items[position..][0..@sizeOf(usize)]);
-                position += @sizeOf(usize);
-                const name = self.attribute_names.items[position..][0..length];
+                const name = self.recordedName(&position);
                 if (name.len > actual_prefix.len and name[actual_prefix.len] == ':' and std.mem.startsWith(u8, name, actual_prefix))
                     return self.fail(error.InvalidNamespace);
-                position += length;
             }
         }
         self.namespaces.add(self.allocator, actual_prefix, uri) catch return self.fail(error.OutOfMemory);
-        try self.writeByte(' ');
-        try self.writeBytes(if (prefix == null) "xmlns=\"" else "xmlns:");
-        if (prefix) |value| {
-            try self.writeBytes(value);
-            try self.writeBytes("=\"");
-        }
+        try self.writeNamespace(actual_prefix, uri);
+    }
+
+    fn writeNamespace(self: *Writer, prefix: []const u8, uri: []const u8) WriterError!void {
+        try self.writeParts(.{ if (prefix.len == 0) " xmlns" else " xmlns:", prefix, "=\"" });
         try self.writeEscaped(uri, .attribute);
         try self.writeByte('"');
+    }
+
+    pub fn scope(self: *Writer, prefix: []const u8, uri: []const u8) WriterError!void {
+        if (!self.binds(prefix, uri)) try self.namespace(if (prefix.len == 0) null else prefix, uri);
+    }
+
+    pub fn binds(self: *Writer, prefix: []const u8, uri: []const u8) bool {
+        const index = self.namespaces.find(.prefix, prefix) orelse
+            return !self.fragment and std.mem.eql(u8, self.namespaceUri(prefix) orelse "", uri);
+        const binding = &self.namespaces.bindings.items[index];
+        if (binding.used == self.namespaces.uses and binding.same == uri.ptr and binding.uri_len == uri.len) return true;
+        if (!std.mem.eql(u8, self.namespaces.text(.uri, index), uri)) return false;
+        binding.used = self.namespaces.uses;
+        binding.same = uri.ptr;
+        return true;
+    }
+
+    pub fn forgetInput(self: *Writer) void {
+        self.namespaces.uses += 1;
     }
 
     pub fn attributeTrusted(self: *Writer, name: []const u8, value: []const u8, record: bool) WriterError!void {
@@ -2112,16 +2336,19 @@ pub const Writer = struct {
         }
         const frame = &self.frames[self.frame_count - 1];
         var position = frame.attribute_start;
-        while (position < self.attribute_names.items.len) {
-            const length = std.mem.bytesToValue(usize, self.attribute_names.items[position..][0..@sizeOf(usize)]);
-            position += @sizeOf(usize);
-            const end = position + length;
-            const previous = self.attribute_names.items[position..end];
+        while (frame.attributes <= FEW_ATTRIBUTES and position < self.attribute_names.items.len) {
+            const previous = self.recordedName(&position);
             if (std.mem.eql(u8, previous, name) or (prefix_end != null and self.sameAttribute(previous, name, prefix_end.?)))
                 return self.fail(error.DuplicateAttribute);
-            position = end;
         }
         try self.writeAttribute(name, value, true);
+    }
+
+    fn recordedName(self: *const Writer, position: *usize) []const u8 {
+        const length = std.mem.bytesToValue(usize, self.attribute_names.items[position.*..][0..@sizeOf(usize)]);
+        const name = self.attribute_names.items[position.* + @sizeOf(usize) ..][0..length];
+        position.* += @sizeOf(usize) + length;
+        return name;
     }
 
     pub fn emptyElementTrusted(
@@ -2210,7 +2437,7 @@ pub const Writer = struct {
         const frame = self.frames[self.frame_count - 1];
         const name = self.open_names.items[frame.name_start..][0..frame.name_len];
         if (self.state == .start_tag) {
-            try self.checkOpeningName();
+            try self.checkOpening();
             try self.writeBytes("/>");
         } else {
             try self.writeParts(.{ "</", name, ">" });
@@ -2280,21 +2507,39 @@ pub const Writer = struct {
     fn enterContent(self: *Writer) WriterError!void {
         if (self.state != .start_tag and self.state != .content) return self.fail(error.InvalidState);
         if (self.state != .start_tag) return;
-        try self.checkOpeningName();
+        try self.checkOpening();
         try self.writeByte('>');
         self.state = .content;
     }
 
-    fn checkOpeningName(self: *Writer) WriterError!void {
-        const frame = self.frames[self.frame_count - 1];
+    fn checkOpening(self: *Writer) WriterError!void {
+        const frame = &self.frames[self.frame_count - 1];
         const name = self.open_names.items[frame.name_start..][0..frame.name_len];
-        if (std.mem.indexOfScalar(u8, name, ':')) |colon| {
+        if (!self.fragment) if (std.mem.indexOfScalar(u8, name, ':')) |colon| {
             if (self.namespaceUri(name[0..colon]) == null) return self.fail(error.InvalidNamespace);
+        };
+        if (frame.attributes > FEW_ATTRIBUTES) try self.checkRepeats(frame);
+    }
+
+    noinline fn checkRepeats(self: *Writer, frame: *const WriterFrame) WriterError!void {
+        const names = self.allocator.alloc(Named, frame.attributes) catch return self.fail(error.OutOfMemory);
+        defer self.allocator.free(names);
+        var position = frame.attribute_start;
+        for (names) |*name| {
+            const raw = self.recordedName(&position);
+            const colon = std.mem.indexOfScalar(u8, raw, ':');
+            name.* = .{
+                .uri = if (colon) |at| self.namespaceUri(raw[0..at]) else null,
+                .local = if (colon) |at| raw[at + 1 ..] else raw,
+                .place = position,
+            };
         }
+        if (firstRepeat(names) != null) return self.fail(error.DuplicateAttribute);
     }
 
     fn writeAttribute(self: *Writer, name: []const u8, value: []const u8, record: bool) WriterError!void {
         if (record) {
+            self.frames[self.frame_count - 1].attributes += 1;
             self.attribute_names.appendSlice(self.allocator, std.mem.asBytes(&name.len)) catch return self.fail(error.OutOfMemory);
             self.attribute_names.appendSlice(self.allocator, name) catch return self.fail(error.OutOfMemory);
         }
@@ -2308,8 +2553,9 @@ pub const Writer = struct {
 
     fn sameAttribute(self: *const Writer, a: []const u8, b: []const u8, b_colon: usize) bool {
         const a_colon = std.mem.indexOfScalar(u8, a, ':') orelse return false;
-        return std.mem.eql(u8, a[a_colon + 1 ..], b[b_colon + 1 ..]) and
-            optionalSliceEql(self.namespaceUri(a[0..a_colon]), self.namespaceUri(b[0..b_colon]));
+        if (!std.mem.eql(u8, a[a_colon + 1 ..], b[b_colon + 1 ..])) return false;
+        const a_uri = self.namespaceUri(a[0..a_colon]) orelse return false;
+        return a_uri.ptr == (self.namespaceUri(b[0..b_colon]) orelse return false).ptr;
     }
 
     fn fail(self: *Writer, failure: WriterError) WriterError {
@@ -2400,6 +2646,7 @@ const WriterFrame = struct {
     name_start: usize,
     name_len: usize,
     attribute_start: usize,
+    attributes: usize = 0,
     binding_start: usize,
 };
 
@@ -2502,7 +2749,7 @@ test "[unit] - [mzML XML cursor]: skips declarations, comments, processing instr
     const source = "<?xml version='1.0' encoding='UTF-8'?><?p?><!-- - --><p:mzML xmlns:p='" ++ NAMESPACE ++
         "'><p:child xmlns:q='" ++ XSI ++ "' q:schemaLocation='a&amp;b'>A&amp;B<![CDATA[<x>]]></p:child></p:mzML>";
     var input = std.Io.Reader.fixed(source);
-    var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+    var cursor = try Cursor.init(std.testing.allocator, &input);
     defer cursor.deinit();
 
     try cursor.advance(false);
@@ -2530,18 +2777,160 @@ test "[unit] - [mzML XML cursor]: a written fragment declares its scope once and
     const source = "<r xmlns='urn:d' xmlns:a='urn:a'><f xmlns:b='urn:b'><a:x b:y='1' a:y='2'>" ++
         "<c xmlns='' xmlns:a='urn:a2'><a:z/></c><d xmlns:b='urn:b'/></a:x></f></r>";
     var input = std.Io.Reader.fixed(source);
-    var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+    var cursor = try Cursor.init(std.testing.allocator, &input);
     defer cursor.deinit();
     try cursor.advanceFragment(false);
     try cursor.advanceFragment(false);
-    var buffer: [512]u8 = undefined;
-    var sink = std.Io.Writer.fixed(&buffer);
-    var output = Writer.init(std.testing.allocator, &sink, .{ .fragment = true });
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    var remaining: usize = 100;
-    try cursor.writeElement(&output, &remaining);
+    try cursor.copyElement(&output);
     try std.testing.expectEqualStrings("<f xmlns=\"urn:d\" xmlns:a=\"urn:a\" xmlns:b=\"urn:b\"><a:x b:y=\"1\" a:y=\"2\">" ++
-        "<c xmlns=\"\" xmlns:a=\"urn:a2\"><a:z/></c><d/></a:x></f>", sink.buffered());
+        "<c xmlns=\"\" xmlns:a=\"urn:a2\"><a:z/></c><d/></a:x></f>", output.written());
+}
+
+test "[edge] - [mzML XML cursor]: a fragment declares the namespaces it uses when very many are in scope" {
+    const fragment = "<f p1:a=\"p2:x and p3:y\" b=\"q:z\"><p4:e>see p5:name</p4:e><p6:g xmlns:p7=\"urn:own\" p7:h=\"p1:i\"/></f>";
+    const own = " p1:a" ++ fragment["<f p1:a".len..];
+    const used = "<f xmlns=\"urn:d\" xmlns:p1=\"urn:1\" xmlns:p2=\"urn:2\" xmlns:p3=\"urn:3\" xmlns:p4=\"urn:4\" xmlns:p5=\"urn:5\" xmlns:p6=\"urn:6\"";
+    for ([_]usize{ FEW_NAMESPACES - 1, FEW_NAMESPACES, 1000 }) |count| {
+        var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer source.deinit();
+        var all: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer all.deinit();
+        try source.writer.writeAll("<r xmlns=\"urn:d\"");
+        for (0..count) |i| try source.writer.print(" xmlns:p{d}=\"urn:{d}\"", .{ i, i });
+        try all.writer.print("<f{s}", .{source.written()["<r".len..]});
+        try source.writer.print(">{s}</r>", .{fragment});
+        var input = std.Io.Reader.fixed(source.written());
+        var cursor = try Cursor.init(std.testing.allocator, &input);
+        defer cursor.deinit();
+        try cursor.advanceFragment(false);
+        try cursor.advanceFragment(false);
+        var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer output.deinit();
+        try cursor.copyElement(&output);
+        const expected = if (count < FEW_NAMESPACES) all.written() else used;
+        try std.testing.expectStringStartsWith(output.written(), expected);
+        try std.testing.expectEqualStrings(own, output.written()[expected.len..]);
+        try cursor.advanceFragment(false);
+        try std.testing.expectEqualStrings("r", cursor.current.?.data.end_element.name.raw);
+    }
+}
+
+test "[property] - [mzML XML cursor]: finds a repeated attribute among any number of them, and the earliest one" {
+    for ([_]usize{ 2, FEW_ATTRIBUTES - 3, FEW_ATTRIBUTES - 2, FEW_ATTRIBUTES, FEW_ATTRIBUTES + 1, 500 }) |count| {
+        for ([_]?[2][]const u8{ null, .{ "id", "id" }, .{ "a:id", "a:id" }, .{ "a:id", "b:id" }, .{ "xmlns:c", "xmlns:c" } }) |repeated| {
+            for ([_]usize{ 0, (count - 1) / 2 }) |first| {
+                var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+                defer source.deinit();
+                try source.writer.writeAll("<mzML xmlns='" ++ NAMESPACE ++ "' xmlns:a='urn:t' xmlns:b='urn:t'");
+                var expected: usize = 0;
+                for (0..count) |i| {
+                    expected = source.written().len + 1;
+                    const name: ?[]const u8 = if (i == first) "id" else if (i + 1 == count) "a:id" else null;
+                    if (repeated) |names| {
+                        if (i == first or i + 1 == count) {
+                            try source.writer.print(" {s}='urn:{d}'", .{ names[@intFromBool(i != first)], i });
+                            continue;
+                        }
+                    } else if (name) |unlike| {
+                        try source.writer.print(" {s}='{d}'", .{ unlike, i });
+                        continue;
+                    }
+                    try source.writer.print(" n{d}='{d}'", .{ i, i });
+                }
+                if (repeated) |names| if (names[1][0] != 'b') try source.writer.print(" {s}='urn:again'", .{names[0]});
+                try source.writer.writeAll("/>");
+                var input = std.Io.Reader.fixed(source.written());
+                var cursor = try Cursor.init(std.testing.allocator, &input);
+                defer cursor.deinit();
+                if (repeated == null) {
+                    try cursor.advance(false);
+                    try std.testing.expectEqual(count, cursor.current.?.data.start_element.attributes.len);
+                } else {
+                    try std.testing.expectError(error.InvalidXml, cursor.advance(false));
+                    try std.testing.expectEqual(Rule.duplicate_attribute, cursor.xml_rule.?);
+                    try std.testing.expectEqual(expected, cursor.offset);
+                }
+            }
+        }
+    }
+}
+
+test "[property] - [mzML XML namespaces]: the newest binding of a prefix and the first of a URI are found as by a plain search" {
+    const allocator = std.testing.allocator;
+    var state = std.Random.DefaultPrng.init(0x6d7a);
+    const random = state.random();
+    var namespaces: Namespaces = .{};
+    defer namespaces.deinit(allocator);
+    var plain: [400][2]u8 = undefined;
+    var ends: [401]usize = @splat(0);
+    var count: usize = 0;
+    for (0..3000) |_| {
+        switch (random.uintLessThan(u8, 12)) {
+            0 => {
+                const kept = random.uintAtMost(usize, count);
+                namespaces.truncate(kept);
+                count = random.intRangeAtMost(usize, kept, count);
+                if (count != kept or random.boolean()) namespaces.cutTo(count, ends[count]);
+            },
+            else => if (count != plain.len) {
+                plain[count] = .{ random.uintLessThan(u8, 120), random.uintLessThan(u8, 120) };
+                try namespaces.add(allocator, plain[count][0..1], plain[count][1..]);
+                count += 1;
+                ends[count] = namespaces.bytes.items.len;
+            },
+        }
+        try std.testing.expectEqual(count, namespaces.bindings.items.len);
+        for (0..6) |_| {
+            const byte = random.uintLessThan(u8, 120);
+            var newest: ?usize = null;
+            var first: ?usize = null;
+            for (plain[0..count], 0..) |pair, i| {
+                if (pair[0] == byte) newest = i;
+                if (pair[1] == byte and first == null) first = i;
+            }
+            const wanted: [1]u8 = .{byte};
+            try std.testing.expectEqual(newest, namespaces.find(.prefix, &wanted));
+            const found = namespaces.find(.uri, &wanted);
+            try std.testing.expectEqual(first, if (found) |index| namespaces.bindings.items[index].first_with_uri else null);
+            if (newest) |index| {
+                const same = for (plain[0..count], 0..) |pair, i| {
+                    if (pair[1] == plain[index][1]) break i;
+                } else unreachable;
+                try std.testing.expectEqual(namespaces.text(.uri, same).ptr, namespaces.resolve(&wanted).?.ptr);
+            }
+        }
+    }
+}
+
+test "[edge] - [mzML XML cursor]: reads a declaration, names, and values far longer than any buffer" {
+    const length = 100_000;
+    const long = try std.testing.allocator.alloc(u8, length);
+    defer std.testing.allocator.free(long);
+    @memset(long, 'x');
+    const spaces = try std.testing.allocator.alloc(u8, length);
+    defer std.testing.allocator.free(spaces);
+    @memset(spaces, ' ');
+    const source = try std.mem.concat(std.testing.allocator, u8, &.{
+        "<?xml version='1.0'", spaces, "?><mzML xmlns='" ++ NAMESPACE ++ "'><", long, " ", long, "='&lt;", long, "'/></mzML>",
+    });
+    defer std.testing.allocator.free(source);
+    var buffer: [64]u8 = undefined;
+    var fixed = std.Io.Reader.fixed(source);
+    var pieces: std.testing.Reader = .init(&buffer, &.{.{ .buffer = source }});
+    for ([_]*std.Io.Reader{ &fixed, &pieces.interface }) |input| {
+        var cursor = try Cursor.init(std.testing.allocator, input);
+        defer cursor.deinit();
+        try cursor.advance(false);
+        try cursor.advance(false);
+        const start = cursor.current.?.data.start_element;
+        try std.testing.expectEqualStrings(long, start.name.raw);
+        try std.testing.expectEqualStrings(long, start.attributes[0].name.raw);
+        try std.testing.expectEqual(length + 1, start.attributes[0].value.len);
+        for (0..2) |_| try cursor.advance(false);
+        try std.testing.expectEqualStrings("mzML", cursor.current.?.data.end_element.name.raw);
+    }
 }
 
 test "[property] - [mzML XML cursor]: decodes Latin-1 attributes, text, and CDATA across refills" {
@@ -2559,7 +2948,7 @@ test "[property] - [mzML XML cursor]: decodes Latin-1 attributes, text, and CDAT
     for ([_]usize{ 1, 7, buffer.len }) |size| {
         var input: std.testing.Reader = .init(buffer[0..size], &.{.{ .buffer = source }});
         input.artificial_limit = .limited(size);
-        var cursor = try Cursor.init(std.testing.allocator, &input.interface, 64, 1024);
+        var cursor = try Cursor.init(std.testing.allocator, &input.interface);
         defer cursor.deinit();
         try cursor.advance(false);
         try std.testing.expectEqualStrings(&utf8, cursor.current.?.data.start_element.attributeRaw("value").?.value);
@@ -2584,7 +2973,7 @@ test "[failure] - [mzML XML cursor]: keeps encoding errors distinct from Latin-1
     };
     inline for (cases) |case| {
         var input = std.Io.Reader.fixed(case[0]);
-        var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+        var cursor = try Cursor.init(std.testing.allocator, &input);
         defer cursor.deinit();
         try std.testing.expectError(case[1], cursor.advance(false));
     }
@@ -2592,7 +2981,7 @@ test "[failure] - [mzML XML cursor]: keeps encoding errors distinct from Latin-1
     var bytes: [2 + declaration.len * 2]u8 = undefined;
     for ([_]std.builtin.Endian{ .little, .big }) |endian| {
         var input = std.Io.Reader.fixed(inEncoding(&bytes, declaration, endian));
-        var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+        var cursor = try Cursor.init(std.testing.allocator, &input);
         defer cursor.deinit();
         try std.testing.expectError(error.InvalidEncoding, cursor.advance(false));
     }
@@ -2606,7 +2995,7 @@ test "[failure] - [mzML XML cursor]: rejects malformed names, namespace declarat
     };
     inline for (cases) |case| {
         var input = std.Io.Reader.fixed(case[0]);
-        var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+        var cursor = try Cursor.init(std.testing.allocator, &input);
         defer cursor.deinit();
         for (0..case[1]) |_| try cursor.advance(false);
         try std.testing.expectError(error.InvalidXml, cursor.advance(false));
@@ -2638,7 +3027,7 @@ test "[property] - [mzML XML cursor]: preserves qualified names and namespace re
         for ([_]usize{ 4, 7, 16, 31, 64, buffer.len }) |size| {
             var input: std.testing.Reader = .init(buffer[0..size], &.{.{ .buffer = bytes }});
             input.artificial_limit = .limited(size);
-            var cursor = try Cursor.init(std.testing.allocator, &input.interface, 64, 1024);
+            var cursor = try Cursor.init(std.testing.allocator, &input.interface);
             defer cursor.deinit();
             var child: usize = 0;
             const scale: u64 = if (encoding != null) 2 else 1;
@@ -2685,7 +3074,7 @@ test "[property] - [mzML XML cursor]: preserves attribute openings across refill
             for ([_]usize{ 4, 5, 7, 16, 64, buffer.len }) |size| {
                 var input: std.testing.Reader = .init(buffer[0..size], &.{.{ .buffer = bytes }});
                 input.artificial_limit = .limited(size);
-                var cursor = try Cursor.init(std.testing.allocator, &input.interface, 64, 1024);
+                var cursor = try Cursor.init(std.testing.allocator, &input.interface);
                 defer cursor.deinit();
                 try cursor.advance(false);
                 const event = cursor.current.?;
@@ -2795,46 +3184,44 @@ test "[property] - [mzML XML cursor]: buffered opening tags match incremental pa
         .{ "child?", false },
     };
     inline for (cases) |case| {
-        for ([_]usize{ 1, 10, 128 }) |limit| {
-            for ([_]usize{ 1, 4 }) |attributes| {
-                var input = std.Io.Reader.fixed(case[0]);
-                var reference_input = std.Io.Reader.fixed(case[0]);
-                var cursor = try Cursor.init(std.testing.allocator, &input, attributes, limit);
-                defer cursor.deinit();
-                var reference = try Cursor.init(std.testing.allocator, &reference_input, attributes, limit);
-                defer reference.deinit();
-                cursor.source.detected = true;
-                reference.source.detected = true;
-                try cursor.event_bytes.ensureTotalCapacity(std.testing.allocator, 128);
-                try cursor.attributes.ensureTotalCapacity(std.testing.allocator, 4);
+        for ([_]usize{ 1, 4 }) |room| {
+            var input = std.Io.Reader.fixed(case[0]);
+            var reference_input = std.Io.Reader.fixed(case[0]);
+            var cursor = try Cursor.init(std.testing.allocator, &input);
+            defer cursor.deinit();
+            var reference = try Cursor.init(std.testing.allocator, &reference_input);
+            defer reference.deinit();
+            cursor.source.detected = true;
+            reference.source.detected = true;
+            try cursor.event_bytes.ensureTotalCapacity(std.testing.allocator, 128);
+            try cursor.attributes.ensureTotalCapacityPrecise(std.testing.allocator, room);
 
-                const taken = try cursor.readBufferedStartElement(0);
-                if (limit == 128 and attributes == 4) try std.testing.expectEqual(case[1], taken);
-                if (taken) {
-                    try reference.readStartElement(0);
-                    const actual = cursor.current.?;
-                    try std.testing.expectEqualDeep(reference.current.?, actual);
-                    if (std.mem.indexOfScalar(u8, case[0], '&') != null) continue;
-                    try std.testing.expectEqual(@as(usize, 0), cursor.event_bytes.items.len);
-                    const base = @intFromPtr(case[0].ptr);
-                    const name = actual.data.start_element.name.raw;
-                    try std.testing.expect(@intFromPtr(name.ptr) >= base);
-                    try std.testing.expect(@intFromPtr(name.ptr) + name.len <= base + case[0].len);
-                    for (actual.data.start_element.attributes) |attribute| {
-                        try std.testing.expect(@intFromPtr(attribute.value.ptr) >= base);
-                        try std.testing.expect(@intFromPtr(attribute.value.ptr) + attribute.value.len <= base + case[0].len);
-                    }
-                } else {
-                    try std.testing.expectEqual(@as(u64, 0), cursor.source.position);
-                    try std.testing.expectEqualStrings(case[0], input.buffered());
-                    reference.readStartElement(0) catch |err| {
-                        try std.testing.expectError(err, cursor.readStartElement(0));
-                        try std.testing.expectEqual(reference.source.currentOffset(), cursor.source.currentOffset());
-                        continue;
-                    };
-                    try cursor.readStartElement(0);
-                    try std.testing.expectEqualDeep(reference.current, cursor.current);
+            const taken = try cursor.readBufferedStartElement(0);
+            if (room == 4) try std.testing.expectEqual(case[1], taken);
+            if (taken) {
+                try reference.readStartElement(0);
+                const actual = cursor.current.?;
+                try std.testing.expectEqualDeep(reference.current.?, actual);
+                if (std.mem.indexOfScalar(u8, case[0], '&') != null) continue;
+                try std.testing.expectEqual(@as(usize, 0), cursor.event_bytes.items.len);
+                const base = @intFromPtr(case[0].ptr);
+                const name = actual.data.start_element.name.raw;
+                try std.testing.expect(@intFromPtr(name.ptr) >= base);
+                try std.testing.expect(@intFromPtr(name.ptr) + name.len <= base + case[0].len);
+                for (actual.data.start_element.attributes) |attribute| {
+                    try std.testing.expect(@intFromPtr(attribute.value.ptr) >= base);
+                    try std.testing.expect(@intFromPtr(attribute.value.ptr) + attribute.value.len <= base + case[0].len);
                 }
+            } else {
+                try std.testing.expectEqual(@as(u64, 0), cursor.source.position);
+                try std.testing.expectEqualStrings(case[0], input.buffered());
+                reference.readStartElement(0) catch |err| {
+                    try std.testing.expectError(err, cursor.readStartElement(0));
+                    try std.testing.expectEqual(reference.source.currentOffset(), cursor.source.currentOffset());
+                    continue;
+                };
+                try cursor.readStartElement(0);
+                try std.testing.expectEqualDeep(reference.current, cursor.current);
             }
         }
     }
@@ -2888,23 +3275,21 @@ test "[property] - [mzML XML cursor]: an element taken in place equals its event
         defer std.testing.allocator.free(source);
         std.mem.replaceScalar(u8, source, '\'', case.quote);
         const tag_end = case.root.len + case.text.len;
-        for ([_]struct { usize, usize }{ .{ 64, 1024 }, .{ 2, 1024 }, .{ 64, 70 }, .{ 64, 40 } }) |limits| for (case.root.len + 1..source.len + 1) |end| {
+        for (case.root.len + 1..source.len + 1) |end| {
             var input = std.Io.Reader.fixed(source);
             var event_input = std.Io.Reader.fixed(source);
-            var cursor = try Cursor.init(std.testing.allocator, &input, limits[0], 1024);
+            var cursor = try Cursor.init(std.testing.allocator, &input);
             defer cursor.deinit();
-            var reference = try Cursor.init(std.testing.allocator, &event_input, limits[0], 1024);
+            var reference = try Cursor.init(std.testing.allocator, &event_input);
             defer reference.deinit();
             try cursor.advance(false);
             try reference.advance(false);
-            cursor.max_attribute_bytes = limits[1];
-            reference.max_attribute_bytes = limits[1];
             input.end = end;
             const position = cursor.source.position;
             var values: [4]?[]const u8 = undefined;
             const taken = cursor.takePlainElement(&shapes, &values);
             if (!case.taken or end < tag_end) try std.testing.expectEqual(null, taken);
-            if (case.taken and end >= tag_end + 32 and limits[0] == 64 and limits[1] == 1024) try std.testing.expect(taken != null);
+            if (case.taken and end >= tag_end + 32) try std.testing.expect(taken != null);
             input.end = source.len;
             if (taken) |i| {
                 try reference.advance(false);
@@ -2929,7 +3314,7 @@ test "[property] - [mzML XML cursor]: an element taken in place equals its event
             try std.testing.expectEqualDeep(reference.current, cursor.current);
             try std.testing.expectEqual(reference.offset, cursor.offset);
             try std.testing.expectEqual(reference.xml_rule, cursor.xml_rule);
-        };
+        }
     }
 }
 
@@ -2948,9 +3333,9 @@ test "[property] - [mzML XML cursor]: an attribute reads the same after any othe
         var whole = std.Io.Reader.fixed(bytes);
         var buffer: [1]u8 = undefined;
         var pieces: std.testing.Reader = .init(&buffer, &.{.{ .buffer = bytes }});
-        var cursor = try Cursor.init(std.testing.allocator, &whole, 64, 1024);
+        var cursor = try Cursor.init(std.testing.allocator, &whole);
         defer cursor.deinit();
-        var reference = try Cursor.init(std.testing.allocator, &pieces.interface, 64, 1024);
+        var reference = try Cursor.init(std.testing.allocator, &pieces.interface);
         defer reference.deinit();
         for (0..10) |_| {
             const expected: ?Error = if (reference.advanceFragment(false)) null else |err| err;
@@ -2975,7 +3360,7 @@ test "[edge] - [mzML XML cursor]: a value with a reference is decoded however mu
         try source.writer.writeAll("&#62;'/>");
     }
     var input = std.Io.Reader.fixed(source.written());
-    var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024 * 1024);
+    var cursor = try Cursor.init(std.testing.allocator, &input);
     defer cursor.deinit();
     try cursor.advanceFragment(false);
     for (lengths) |length| {
@@ -2992,7 +3377,7 @@ test "[edge] - [mzML XML cursor]: an element is taken in place only where markup
     const State = enum { ready, empty_element, open_cdata, open_text, borrowed_text, deepest, two_byte_characters, peeked };
     for (std.enums.values(State)) |state| {
         var input = std.Io.Reader.fixed("<mzML xmlns='" ++ NAMESPACE ++ "'><cv id=\"MS\"/></mzML>                        ");
-        var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+        var cursor = try Cursor.init(std.testing.allocator, &input);
         defer cursor.deinit();
         try cursor.advance(false);
         switch (state) {
@@ -3017,7 +3402,7 @@ test "[property] - [mzML XML cursor]: closing names survive consumed opening-buf
     const second = "<other value='two'/>";
     var bytes = (root ++ first ++ close ++ second ++ "</mzML>").*;
     var input = std.Io.Reader.fixed(&bytes);
-    var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+    var cursor = try Cursor.init(std.testing.allocator, &input);
     defer cursor.deinit();
     try cursor.advance(false);
     try cursor.advance(false);
@@ -3038,30 +3423,24 @@ test "[property] - [mzML XML cursor]: closing names survive consumed opening-buf
     try std.testing.expectEqual(null, cursor.current);
 }
 
-test "[property] - [mzML XML cursor]: leaves QName delimiters unread at exact token limits" {
+test "[property] - [mzML XML cursor]: leaves the byte after a name unread, whatever it is" {
     var source: [64]u8 = undefined;
     var buffer: [64]u8 = undefined;
     for ([_][]const u8{ "a", "scan_123", "p:array", "long_prefix:data-array.name" }) |name| {
         for (" \t\r\n/>=?") |delimiter| {
             const bytes = try std.fmt.bufPrint(&source, "{s}{c}x", .{ name, delimiter });
             for ([_]usize{ 4, 7, 31, buffer.len }) |size| {
-                for (name.len..name.len + 3) |limit| {
-                    var input: std.testing.Reader = .init(buffer[0..size], &.{.{ .buffer = bytes }});
-                    var cursor = try Cursor.init(std.testing.allocator, &input.interface, 64, limit);
-                    defer cursor.deinit();
-                    try cursor.appendEventByte('z');
-                    if (limit == name.len) {
-                        try std.testing.expectError(error.LimitExceeded, cursor.parseQName());
-                        continue;
-                    }
-                    const parsed = try cursor.parseQName();
-                    try std.testing.expectEqualStrings(name, cursor.event_bytes.items[parsed.start..][0..parsed.len]);
-                    try std.testing.expectEqual(@as(usize, 1), parsed.start);
-                    try std.testing.expectEqual(std.mem.indexOfScalar(u8, name, ':') orelse 0, parsed.prefix_len);
-                    const next = try cursor.requiredCodepoint();
-                    try std.testing.expectEqual(@as(u21, delimiter), next.value);
-                    try std.testing.expectEqual(@as(u64, name.len), next.start);
-                }
+                var input: std.testing.Reader = .init(buffer[0..size], &.{.{ .buffer = bytes }});
+                var cursor = try Cursor.init(std.testing.allocator, &input.interface);
+                defer cursor.deinit();
+                try cursor.event_bytes.append(std.testing.allocator, 'z');
+                const parsed = try cursor.parseQName();
+                try std.testing.expectEqualStrings(name, cursor.event_bytes.items[parsed.start..][0..parsed.len]);
+                try std.testing.expectEqual(@as(usize, 1), parsed.start);
+                try std.testing.expectEqual(std.mem.indexOfScalar(u8, name, ':') orelse 0, parsed.prefix_len);
+                const next = try cursor.requiredCodepoint();
+                try std.testing.expectEqual(@as(u21, delimiter), next.value);
+                try std.testing.expectEqual(@as(u64, name.len), next.start);
             }
         }
     }
@@ -3077,7 +3456,7 @@ test "[failure] - [mzML XML cursor]: enforces expanded names, document CDATA, te
     };
     inline for (cases) |case| {
         var input = std.Io.Reader.fixed(case[0]);
-        var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+        var cursor = try Cursor.init(std.testing.allocator, &input);
         defer cursor.deinit();
         for (0..case[1]) |_| try cursor.advance(false);
         try std.testing.expectError(error.InvalidXml, cursor.advance(false));
@@ -3085,7 +3464,7 @@ test "[failure] - [mzML XML cursor]: enforces expanded names, document CDATA, te
 
     const xml_attribute = "<mzML xmlns='" ++ NAMESPACE ++ "' xml:lang='en'/>";
     var input = std.Io.Reader.fixed(xml_attribute);
-    var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+    var cursor = try Cursor.init(std.testing.allocator, &input);
     defer cursor.deinit();
     try cursor.advance(false);
     try std.testing.expectEqualStrings(
@@ -3117,7 +3496,7 @@ test "[property] - [mzML XML cursor]: ignores only XML whitespace when text is n
             const bytes = inEncoding(&utf16, source, encoding);
             for ([_]usize{ 4, 7, 31, buffer.len }) |size| {
                 var input: std.testing.Reader = .init(buffer[0..size], &.{.{ .buffer = bytes }});
-                var cursor = try Cursor.init(std.testing.allocator, &input.interface, 64, 1024);
+                var cursor = try Cursor.init(std.testing.allocator, &input.interface);
                 defer cursor.deinit();
                 try cursor.advance(false);
                 if (case.whitespace) {
@@ -3147,7 +3526,7 @@ test "[property] - [mzML XML cursor]: discards complete buffered indentation wit
         for ([_]usize{ 0, 4, 31, buffer.len }) |size| {
             var fixed = std.Io.Reader.fixed(bytes);
             var chunks: std.testing.Reader = .init(buffer[0..size], &.{.{ .buffer = bytes }});
-            var cursor = try Cursor.init(allocator, if (size == 0) &fixed else &chunks.interface, 64, 1024);
+            var cursor = try Cursor.init(allocator, if (size == 0) &fixed else &chunks.interface);
             defer cursor.deinit();
             try cursor.advance(false);
             try cursor.advance(false);
@@ -3185,7 +3564,7 @@ test "[unit] - [mzML XML cursor]: gathers text across refills in a buffer no lar
     try source.appendSlice(allocator, "]]></mzML>");
     var buffer: [700]u8 = undefined;
     var input: std.testing.Reader = .init(&buffer, &.{.{ .buffer = source.items }});
-    var cursor = try Cursor.init(allocator, &input.interface, 64, 1024);
+    var cursor = try Cursor.init(allocator, &input.interface);
     defer cursor.deinit();
     try cursor.advance(false);
     try cursor.advance(true);
@@ -3199,7 +3578,7 @@ test "[unit] - [mzML XML cursor]: gathers text across refills in a buffer no lar
 
 test "[unit] - [mzML XML cursor]: bounds borrowed ordinary text events" {
     var input = std.Io.Reader.fixed("<mzML xmlns='" ++ NAMESPACE ++ "'>" ++ "A" ** (TEXT_CHUNK_BYTES + 7) ++ "</mzML>");
-    var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+    var cursor = try Cursor.init(std.testing.allocator, &input);
     defer cursor.deinit();
     try cursor.advance(false);
     try cursor.advance(true);
@@ -3213,7 +3592,7 @@ test "[unit] - [mzML XML cursor]: bounds borrowed ordinary text events" {
 test "[regression] - [mzML XML cursor]: preserves text and attribute boundaries" {
     const text_length = TEXT_CHUNK_BYTES - 1;
     var input = std.Io.Reader.fixed("<mzML xmlns='" ++ NAMESPACE ++ "' id='a\r\nb' ref='a&#xD;&#xA;b'>" ++ "A" ** text_length ++ "\xC2\xB5</mzML>");
-    var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+    var cursor = try Cursor.init(std.testing.allocator, &input);
     defer cursor.deinit();
     try cursor.advance(false);
     const root = cursor.current.?.data.start_element;
@@ -3228,7 +3607,7 @@ test "[regression] - [mzML XML cursor]: preserves text and attribute boundaries"
 test "[regression] - [mzML XML cursor]: keeps CDATA codepoints within text chunks" {
     const text_length = TEXT_CHUNK_BYTES - 1;
     var input = std.Io.Reader.fixed("<mzML xmlns='" ++ NAMESPACE ++ "'><![CDATA[" ++ "A" ** text_length ++ "\xC2\xB5]]></mzML>");
-    var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+    var cursor = try Cursor.init(std.testing.allocator, &input);
     defer cursor.deinit();
     try cursor.advance(false);
     try cursor.advance(true);
@@ -3632,7 +4011,7 @@ test "[failure] - [mzML XML cursor]: rejects a lone UTF-16 surrogate after the r
         _ = inEncoding(&bytes, document, endian);
         std.mem.writeInt(u16, bytes[bytes.len - 2 ..][0..2], 0xd800, endian);
         var input = std.Io.Reader.fixed(&bytes);
-        var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+        var cursor = try Cursor.init(std.testing.allocator, &input);
         defer cursor.deinit();
         const result: Error!void = while (true) {
             cursor.advance(false) catch |err| break err;
@@ -3642,14 +4021,12 @@ test "[failure] - [mzML XML cursor]: rejects a lone UTF-16 surrogate after the r
     }
 }
 
-fn describeEvents(input: *std.Io.Reader, out: *std.Io.Writer, max_attribute_bytes: usize) !void {
-    var cursor = try Cursor.init(std.testing.allocator, input, 64, max_attribute_bytes);
+fn describeEvents(input: *std.Io.Reader, out: *std.Io.Writer) !void {
+    var cursor = try Cursor.init(std.testing.allocator, input);
     defer cursor.deinit();
     while (true) {
         cursor.advance(true) catch |err| {
-            try out.print("error {s} at {d} rule {any} limit {any} needed {any}\n", .{
-                @errorName(err), cursor.offset, cursor.xml_rule, cursor.limit_failure, cursor.limit_needed,
-            });
+            try out.print("error {s} at {d} rule {any}\n", .{ @errorName(err), cursor.offset, cursor.xml_rule });
             return;
         };
         const event = cursor.current orelse return;
@@ -3666,20 +4043,19 @@ fn describeEvents(input: *std.Io.Reader, out: *std.Io.Writer, max_attribute_byte
     }
 }
 
-fn expectSameEventsAtSplits(attributes: []const u8, max_attribute_bytes: usize, every: bool) !void {
+fn expectSameEventsAtSplits(attributes: []const u8) !void {
     var document_bytes: [1024]u8 = undefined;
     const document = try std.fmt.bufPrint(&document_bytes, "<mzML xmlns='" ++ NAMESPACE ++ "'><run {s}/><run {s}>x</run></mzML>", .{ attributes, attributes });
     var whole_bytes: [4096]u8 = undefined;
     var whole_out = std.Io.Writer.fixed(&whole_bytes);
     var whole = std.Io.Reader.fixed(document);
-    try describeEvents(&whole, &whole_out, max_attribute_bytes);
+    try describeEvents(&whole, &whole_out);
     var buffer: [1024]u8 = undefined;
     for (0..document.len + 1) |cut| {
-        if (!every and !(cut > 0 and std.mem.startsWith(u8, document[cut - 1 ..], "<run "))) continue;
         var split_bytes: [4096]u8 = undefined;
         var split_out = std.Io.Writer.fixed(&split_bytes);
         var split: std.testing.Reader = .init(&buffer, &.{ .{ .buffer = document[0..cut] }, .{ .buffer = document[cut..] } });
-        try describeEvents(&split.interface, &split_out, max_attribute_bytes);
+        try describeEvents(&split.interface, &split_out);
         try std.testing.expectEqualStrings(whole_out.buffered(), split_out.buffered());
     }
 }
@@ -3689,7 +4065,10 @@ test "[property] - [mzML XML cursor]: returns the same events and spans for enti
         "a='x&quot;y' b=\"&#x1F600;\" c='&#38;&amp;&lt;&gt;&apos;'",
         "a='&#65;&#x42;&#0067;' b='plain'",
         "a='&quot;' b='&quot;&quot;'",
-    }) |attributes| try expectSameEventsAtSplits(attributes, 1024, true);
+        "a='" ++ "&amp;" ** 40 ++ "'",
+        "a='" ++ "&#x1F600;" ** 10 ++ "' b='&quot;'",
+        "a='" ++ "x&lt;y" ** 14 ++ "'",
+    }) |attributes| try expectSameEventsAtSplits(attributes);
 }
 
 test "[edge] - [mzML XML cursor]: declines or refuses numeric references that overflow, that are zero, or that name surrogates, as the per-codepoint path does" {
@@ -3698,35 +4077,7 @@ test "[edge] - [mzML XML cursor]: declines or refuses numeric references that ov
         "a='&#x110000;'", "a='&#99999999999;'", "a='&#;'",       "a='&#x;'",
         "a='&#xFFFE;'",   "a='&#12a;'",         "a='&unknown;'", "a='&amp'",
         "a='&#x10FFFF;'", "a='&#xD7FF;'",       "a='&#xE000;'",  "a='&'",
-    }) |attributes| try expectSameEventsAtSplits(attributes, 1024, true);
-}
-
-test "[failure] - [mzML XML cursor]: reports the same error kind and needed for entity attribute values over the limit" {
-    for ([_][]const u8{
-        "a='" ++ "&amp;" ** 40 ++ "'",
-        "a='" ++ "&#x1F600;" ** 10 ++ "' b='&quot;'",
-        "a='" ++ "x&lt;y" ** 14 ++ "'",
-    }) |attributes| {
-        for (36..210) |limit| try expectSameEventsAtSplits(attributes, limit, false);
-    }
-}
-
-test "[failure] - [mzML XML cursor]: reports the attribute limit when an entity overflows it" {
-    for ([_][]const u8{ "<mzML a='&amp;&amp;&amp;'/>", "<mzML a='&#65;&#x42;&#67;'/>" }) |source| {
-        for (1..12) |limit| {
-            var input = std.Io.Reader.fixed(source);
-            var cursor = try Cursor.init(std.testing.allocator, &input, 64, limit);
-            defer cursor.deinit();
-            cursor.advance(false) catch |err| switch (err) {
-                error.LimitExceeded => try std.testing.expectEqual(
-                    @as(@TypeOf(cursor.limit_failure), .attribute_bytes),
-                    cursor.limit_failure,
-                ),
-                error.WrongNamespace => {},
-                else => return err,
-            };
-        }
-    }
+    }) |attributes| try expectSameEventsAtSplits(attributes);
 }
 
 test "[edge] - [mzML XML cursor]: decodes character references with many leading zeros" {
@@ -3734,12 +4085,37 @@ test "[edge] - [mzML XML cursor]: decodes character references with many leading
     var input = std.Io.Reader.fixed(
         "<mzML a='&#" ++ zeros ++ "65;&#x" ++ zeros ++ "42;' xmlns='" ++ NAMESPACE ++ "'>&#" ++ zeros ++ "67;</mzML>",
     );
-    var cursor = try Cursor.init(std.testing.allocator, &input, 64, 1024);
+    var cursor = try Cursor.init(std.testing.allocator, &input);
     defer cursor.deinit();
     try cursor.advance(true);
     try std.testing.expectEqualStrings("AB", cursor.current.?.data.start_element.attributes[0].value);
     try cursor.advance(true);
     try std.testing.expectEqualStrings("C", cursor.current.?.data.text.bytes);
+}
+
+test "[property] - [mzML XML writer]: refuses a repeated attribute among any number of them by the end of the tag" {
+    var names: [300][8]u8 = undefined;
+    for ([_]usize{ 2, FEW_ATTRIBUTES, FEW_ATTRIBUTES + 1, FEW_ATTRIBUTES + 2, names.len }) |count| {
+        for ([_]?[]const u8{ null, "n0", "b:q" }) |repeated| {
+            var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer output.deinit();
+            var writer = Writer.init(std.testing.allocator, &output.writer, .{});
+            defer writer.deinit();
+            try writer.startDocument();
+            try writer.startElement("root");
+            try writer.namespace("a", "urn:t");
+            try writer.namespace("b", "urn:t");
+            const result: WriterError!void = blk: {
+                writer.attribute("a:q", "0") catch |err| break :blk err;
+                for (names[0 .. count - 2], 0..) |*name, i|
+                    writer.attribute(std.fmt.bufPrint(name, "n{d}", .{i}) catch unreachable, "1") catch |err| break :blk err;
+                writer.attribute(repeated orelse "last", "2") catch |err| break :blk err;
+                break :blk writer.endElement();
+            };
+            const fails = repeated != null and (count > 2 or repeated.?[0] == 'b');
+            try std.testing.expectEqual(if (fails) error.DuplicateAttribute else {}, result);
+        }
+    }
 }
 
 test "[property] - [mzML XML writer]: Base64 in pieces equals Base64 of the whole, and needs its end" {

@@ -29,10 +29,6 @@ pub const Policy = enum { rebuild, open_embedded };
 
 pub const Options = struct {
     policy: Policy = .open_embedded,
-    records: usize = 4_000_000,
-    index_bytes: usize = 256 * 1024 * 1024,
-    record_span_bytes: usize = 256 * 1024 * 1024,
-    tail_bytes: usize = 64 * 1024,
     reader: StreamReader.Options = .{},
 };
 
@@ -54,7 +50,6 @@ source: Source,
 options: Options,
 size: u64,
 stamp: ?std.Io.File.Stat = null,
-remaining: usize,
 entry_list: std.ArrayList(Stored) = .empty,
 ids: [2]IdIndex = .{ .{}, .{} },
 pending_id: std.ArrayList(u8) = .empty,
@@ -81,10 +76,6 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
         if (failure.* == null) failure.* = Diagnostic.init(err, .open_index, .index, .none);
         failure.*.?.operation = if (options.policy == .rebuild) .rebuild_index else .open_index;
     }
-    if (options.policy == .open_embedded and options.tail_bytes == 0)
-        return error.InvalidOptions;
-    if (options.records > std.math.maxInt(u32) or options.index_bytes > std.math.maxInt(u32))
-        return error.InvalidOptions;
     const stamp = try seekable.documentStamp(source);
     var self: IndexedReader = .{
         .allocator = allocator,
@@ -93,7 +84,6 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
         .options = options,
         .size = seekable.size(source, stamp),
         .stamp = stamp,
-        .remaining = options.index_bytes,
     };
     errdefer self.deinit();
     errdefer failure.* = self.failure;
@@ -140,11 +130,8 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
     }
     self.entry_list.shrinkAndFree(allocator, self.entry_list.items.len);
     for (&self.ids) |*ids| ids.trim(allocator);
-    const header_bytes = options.reader.limits.header_bytes;
-    self.metadata = owned.Header.init(allocator, source_header.*, .{ .bytes = header_bytes }) catch |err| {
-        self.capture(err, .metadata, if (err != error.LimitExceeded) .none else .{
-            .limit = .{ .name = .header_bytes, .maximum = header_bytes },
-        });
+    self.metadata = owned.Header.init(allocator, source_header.*) catch |err| {
+        self.capture(err, .metadata, .none);
         return @as(Error!IndexedReader, err);
     };
     try self.checkSource();
@@ -234,12 +221,9 @@ fn spanAt(self: *const IndexedReader, position: usize) Entry {
 }
 
 fn entryId(self: *IndexedReader, kind: model.Kind, id: []const u8) Error!void {
-    if (self.entry_list.items.len == self.options.records) return try self.limitError(.records, self.options.records, null);
-    const prepared = self.ids[kindIndex(kind)].prepare(id);
-    try self.charge(@sizeOf(Stored) + 16 + prepared.length);
     self.pending_id.clearRetainingCapacity();
     try self.pending_id.appendSlice(self.allocator, id);
-    self.pending = prepared;
+    self.pending = self.ids[kindIndex(kind)].prepare(id);
 }
 
 fn addEntry(self: *IndexedReader, kind: model.Kind, start: u64, end: u64) Error!void {
@@ -256,8 +240,7 @@ fn addEntry(self: *IndexedReader, kind: model.Kind, start: u64, end: u64) Error!
 const SAMPLE = 16;
 
 fn expectEntries(self: *IndexedReader, k: usize, more: u64) Error!void {
-    const room = self.options.records - self.entry_list.items.len;
-    const expected = @min(more, room, self.remaining / (@sizeOf(Stored) + 16));
+    const expected: usize = @min(more, std.math.maxInt(u32));
     try self.entry_list.ensureTotalCapacityPrecise(self.allocator, self.entry_list.items.len + expected);
     try self.ids[k].expect(self.allocator, expected);
 }
@@ -271,7 +254,7 @@ fn captureAncestors(self: *IndexedReader, reader: *Engine, k: usize) Error!Fragm
     const count = current_scopes.len + 1;
     var length: usize = 0;
     for (scopes[0..count]) |scope| length += scope.end - scope.start;
-    const prefix = try self.alloc(length);
+    const prefix = try self.arena.allocator().alloc(u8, length);
     var position: usize = 0;
     for (scopes[0..count]) |scope| {
         const size = scope.end - scope.start;
@@ -287,11 +270,11 @@ fn captureAncestors(self: *IndexedReader, reader: *Engine, k: usize) Error!Fragm
             error.InvalidUtf8 => return error.InvalidXml,
         };
         defer self.allocator.free(units);
-        const encoded = try self.alloc(units.len * 2);
+        const encoded = try self.arena.allocator().alloc(u8, units.len * 2);
         for (units, 0..) |unit, i| std.mem.writeInt(u16, encoded[i * 2 ..][0..2], unit, order);
         return .{ .prefix = prefix, .suffix = encoded, .ancestors = count };
     }
-    const kept = try self.alloc(suffix.written().len);
+    const kept = try self.arena.allocator().alloc(u8, suffix.written().len);
     @memcpy(kept, suffix.written());
     return .{ .prefix = prefix, .suffix = kept, .ancestors = count };
 }
@@ -317,8 +300,6 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
     defer self.releaseFragmentBuffer();
     const scopes = reader.scopes[0..reader.scope_count];
     const prefix_len = scopes[0].end;
-    if (prefix_len > self.options.reader.limits.header_bytes)
-        return try self.limitError(.header_bytes, self.options.reader.limits.header_bytes, prefix_len);
     const prefix = try self.allocator.alloc(u8, prefix_len);
     defer self.allocator.free(prefix);
     try self.readAt(prefix, 0);
@@ -328,7 +309,6 @@ fn openEmbedded(self: *IndexedReader, reader: *Engine) Error!void {
     if (start < final_scope.end or start >= self.size or start > std.math.maxInt(i64) or
         (endian != null and start % 2 != 0)) return error.InvalidIndex;
     const trailer_len = self.size - start;
-    if (trailer_len > self.options.index_bytes) return try self.limitError(.index_bytes, self.options.index_bytes, trailer_len);
     var input = FragmentInput.init(self, prefix, start, trailer_len, &.{}, try self.fragmentBuffer(prefix_len + trailer_len));
     self.readEmbeddedEntries(
         &input.interface,
@@ -374,7 +354,6 @@ fn findChromatogramList(self: *IndexedReader, reader: *Engine) Error!void {
     const last = self.entry_list.items[self.counts[0] - 1].span();
     const context = self.contexts[0] orelse return error.InvalidIndex;
     const span = last.end - last.start;
-    if (span > self.options.record_span_bytes) return try self.limitError(.record_span_bytes, self.options.record_span_bytes, span);
     const buffer = try self.fragmentBuffer(context.prefix.len + span);
     var fragment = FragmentInput.init(self, context.prefix, last.start, span, &.{}, buffer);
     reader.resumeFollowingList(&fragment.interface, context.ancestors, last.start, context.prefix.len) catch |err| {
@@ -384,44 +363,41 @@ fn findChromatogramList(self: *IndexedReader, reader: *Engine) Error!void {
     };
 }
 
+const TAIL_BYTES = 64 * 1024;
+
 fn findIndex(self: *IndexedReader, prefix: []const u8, endian: ?std.builtin.Endian) Error!?u64 {
-    const prefix_len = prefix.len;
-    const tail = try self.allocator.alloc(u8, @min(self.size, self.options.tail_bytes));
-    defer self.allocator.free(tail);
-    const tail_start = self.size - tail.len;
-    try self.readAt(tail, tail_start);
+    var length: u64 = TAIL_BYTES;
+    while (true) : (length *|= 2) {
+        const tail = try self.allocator.alloc(u8, @min(self.size, length));
+        defer self.allocator.free(tail);
+        try self.readAt(tail, self.size - tail.len);
+        if (try self.indexOffsetIn(tail, prefix, endian)) |offset| return offset;
+        if (tail.len == self.size or !isInsideFooter(tail, endian)) return null;
+    }
+}
+
+fn indexOffsetIn(self: *IndexedReader, tail: []const u8, prefix: []const u8, endian: ?std.builtin.Endian) Error!?u64 {
     var search_end = tail.len;
-    var trailer_options = self.options.reader;
-    trailer_options.limits = self.trailerLimits();
     var work: usize = tail.len *| TAIL_WORK;
     while (work != 0) {
         const start = offsetTag(tail[0..search_end], endian, &work) orelse break;
         search_end = start;
-        const physical_start = tail_start + start;
-        if (physical_start < prefix_len) continue;
+        const physical_start = self.size - tail.len + start;
+        if (physical_start < prefix.len) continue;
         if (!footerShape(tail, start, endian, &work)) continue;
-        const length = prefix_len + tail.len - start;
-        work -|= length;
-        const bytes = try self.allocator.alloc(u8, length);
+        work -|= prefix.len + tail.len - start;
+        const bytes = try std.mem.concat(self.allocator, u8, &.{ prefix, tail[start..] });
         defer self.allocator.free(bytes);
-        @memcpy(bytes[0..prefix_len], prefix);
-        @memcpy(bytes[prefix_len..], tail[start..]);
         var footer_failure: ?Diagnostic = null;
         var parsed = Engine.parseFooter(
             self.allocator,
             bytes,
-            trailer_options,
+            self.options.reader,
             physical_start,
-            prefix_len,
+            prefix.len,
             &footer_failure,
         ) catch |err| switch (err) {
-            error.OutOfMemory, error.LimitExceeded => {
-                self.failure = footer_failure;
-                if (self.failure) |*report| if (report.detail == .limit and report.detail.limit.name == .header_bytes) {
-                    report.detail.limit.name = .index_bytes;
-                };
-                return err;
-            },
+            error.OutOfMemory => return err,
             else => continue,
         };
         defer parsed.arena.deinit();
@@ -430,12 +406,25 @@ fn findIndex(self: *IndexedReader, prefix: []const u8, endian: ?std.builtin.Endi
     return null;
 }
 
-fn trailerLimits(self: *const IndexedReader) StreamReader.Limits {
-    var limits = self.options.reader.limits;
-    limits.header_bytes = self.options.index_bytes;
-    limits.list_entries = @max(2, self.options.records);
-    limits.nodes = self.options.records +| 5;
-    return limits;
+fn isInsideFooter(tail: []const u8, endian: ?std.builtin.Endian) bool {
+    var work: usize = std.math.maxInt(usize);
+    var shape: FooterShape = .{ .bytes = tail, .endian = endian, .position = 0, .work = &work };
+    var end = tail.len;
+    while (end >= shape.width()) : (end -= shape.width()) switch (codeUnit(tail, end - shape.width(), endian)) {
+        ' ', '\t', '\r', '\n' => {},
+        '>' => break,
+        else => return false,
+    };
+    while (shape.peek(1)) |unit| : (shape.skip(1)) {
+        if (unit != '/' or shape.peek(0) != '<') continue;
+        const start = shape.position;
+        for ([_][]const u8{ "indexListOffset", "fileChecksum", "indexedmzML" }) |name| {
+            shape.position = start;
+            if (shape.tag(true, name) != .none) break;
+        } else return false;
+        shape.position = start;
+    }
+    return true;
 }
 
 fn readEmbeddedEntries(
@@ -446,8 +435,7 @@ fn readEmbeddedEntries(
     minimum: u64,
     endian: ?std.builtin.Endian,
 ) Error!void {
-    const limits = self.options.reader.limits;
-    var cursor = try xml.Cursor.init(self.allocator, input, limits.attributes, limits.attribute_bytes);
+    var cursor = try xml.Cursor.init(self.allocator, input);
     defer cursor.deinit();
     errdefer |err| {
         self.capture(err, if (cursor.failure != null and err != error.InvalidIndex) .xml else .index, Diagnostic.xmlDetail(&cursor));
@@ -535,11 +523,7 @@ fn indexText(self: *IndexedReader, cursor: *xml.Cursor, text: *std.ArrayList(u8)
     try cursor.advance(true);
     while (cursor.current) |event| {
         if (event.data != .text) break;
-        const fragment = event.data.text.bytes;
-        const maximum = self.options.reader.limits.binary_text_bytes;
-        if (fragment.len > maximum -| text.items.len)
-            return try self.limitError(.binary_text_bytes, maximum, text.items.len +| fragment.len);
-        try text.appendSlice(self.allocator, fragment);
+        try text.appendSlice(self.allocator, event.data.text.bytes);
         try cursor.advance(true);
     }
     try indexEnd(cursor, kind);
@@ -739,22 +723,17 @@ fn readEntry(self: *IndexedReader, allocator: std.mem.Allocator, position: usize
     }
     const context = self.contexts[kindIndex(entry.kind)].?;
     const span = entry.end - entry.start;
-    const maximum = self.options.record_span_bytes;
-    const open_end = self.options.policy == .open_embedded and position + 1 == self.entry_list.items.len;
-    if (span > maximum and !open_end) return try self.limitError(.record_span_bytes, maximum, span);
-    const length = @min(span, maximum);
-    const buffer = try self.fragmentBuffer(context.prefix.len + length + context.suffix.len);
+    const buffer = try self.fragmentBuffer(context.prefix.len + span + context.suffix.len);
     const reuse_ancestors = self.lookup_kind == entry.kind;
     self.lookup_kind = null;
     var input = FragmentInput.init(
         self,
         if (reuse_ancestors) &.{} else context.prefix,
         entry.start,
-        length,
+        span,
         context.suffix,
         buffer,
     );
-    input.cut = length < span;
     if (self.lookup_reader == null) {
         var empty_input = std.Io.Reader.fixed(&.{});
         self.lookup_reader = try Engine.init(self.allocator, &empty_input, self.options.reader);
@@ -781,7 +760,7 @@ fn readEntry(self: *IndexedReader, allocator: std.mem.Allocator, position: usize
         .{ .kind = entry.kind, .id = entry.id },
     ) catch |err| {
         self.failure = fragment_reader.diagnostic();
-        if (self.failure) |*report| report.translate(entry.start, length, context.prefix.len);
+        if (self.failure) |*report| report.translate(entry.start, span, context.prefix.len);
         return try self.inputError(&input, err);
     };
     errdefer record.deinit();
@@ -799,7 +778,6 @@ const FragmentInput = struct {
     offset: u64,
     remaining: usize,
     suffix: []const u8,
-    cut: bool = false,
     failure: ?Error = null,
     interface: std.Io.Reader,
 
@@ -834,10 +812,6 @@ const FragmentInput = struct {
             writer.advance(output.len);
             return output.len;
         }
-        if (self.cut) {
-            self.failure = error.LimitExceeded;
-            return error.ReadFailed;
-        }
         if (self.suffix.len != 0) {
             const n = try writer.write(limit.sliceConst(self.suffix));
             self.suffix = self.suffix[n..];
@@ -851,13 +825,8 @@ fn capture(self: *IndexedReader, err: Error, stage: Diagnostic.Stage, detail: Di
     if (self.failure == null) self.failure = Diagnostic.init(err, .lookup_record, stage, detail);
 }
 
-fn limitError(self: *IndexedReader, name: Diagnostic.Limit, maximum: usize, needed: ?usize) Error!noreturn {
-    self.capture(error.LimitExceeded, .index, .{ .limit = .{ .name = name, .maximum = maximum, .needed = needed } });
-    return error.LimitExceeded;
-}
-
 noinline fn idError(self: *IndexedReader, err: IdIndex.AddError) Error!noreturn {
-    if (err == error.LimitExceeded) return self.limitError(.records, std.math.maxInt(u32), null);
+    if (err == error.LimitExceeded) self.capture(err, .index, .{ .limit = .{ .name = .records, .maximum = std.math.maxInt(u32) } });
     return err;
 }
 
@@ -869,9 +838,7 @@ fn attributeError(self: *IndexedReader, attribute: Diagnostic.Attribute) Error!n
 fn inputError(self: *IndexedReader, input: *const FragmentInput, err: Error) Error!noreturn {
     if (err != error.ReadFailed) return err;
     const cause = input.failure orelse return err;
-    self.failure = Diagnostic.init(cause, .lookup_record, .index, if (cause != error.LimitExceeded) .none else .{
-        .limit = .{ .name = .record_span_bytes, .maximum = self.options.record_span_bytes },
-    });
+    self.failure = Diagnostic.init(cause, .lookup_record, .index, .none);
     return cause;
 }
 
@@ -881,17 +848,6 @@ fn checkSource(self: *const IndexedReader) Error!void {
 
 fn readAt(self: *const IndexedReader, output: []u8, offset: u64) Error!void {
     try seekable.readAt(self.source, self.size, output, offset);
-}
-
-fn charge(self: *IndexedReader, bytes: usize) Error!void {
-    if (bytes > self.remaining)
-        return try self.limitError(.index_bytes, self.options.index_bytes, self.options.index_bytes - self.remaining +| bytes);
-    self.remaining -= bytes;
-}
-
-fn alloc(self: *IndexedReader, bytes: usize) Error![]u8 {
-    try self.charge(bytes);
-    return self.arena.allocator().alloc(u8, bytes);
 }
 
 fn kindIndex(kind: model.Kind) usize {
@@ -919,7 +875,6 @@ test "[regression] - [mzML index]: leaves the build reader's cursor on no input 
         .source = .{ .bytes = document },
         .options = .{},
         .size = document.len,
-        .remaining = (Options{}).index_bytes,
     };
     defer self.deinit();
     var input = std.Io.Reader.fixed(document);

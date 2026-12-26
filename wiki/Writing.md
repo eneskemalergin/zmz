@@ -63,10 +63,10 @@ pub fn main(init: std.process.Init) !void {
     var buffer: [64 * 1024]u8 = undefined;
     var output = file.writer(init.io, &buffer);
 
-    var writer = try mzml.Writer.initFile(init.gpa, &output, .{}, .{});
+    var writer = try mzml.Writer.initFile(init.gpa, &output, .{});
     defer writer.deinit();
     errdefer if (writer.diagnostic()) |report| std.debug.print("{f}\n", .{report});
-    var builder = mzml.Builder.init(init.gpa, .{});
+    var builder = mzml.Builder.init(init.gpa);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(init.gpa, .fast);
     defer encoder.deinit();

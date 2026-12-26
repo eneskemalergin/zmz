@@ -61,7 +61,7 @@ Most of these come from the metadata helpers, and are about one value and not th
 - **`AmbiguousId`** (ZMZ0023): the ID names both a spectrum and a chromatogram, or an MGF title names several blocks. Look the record up by position with `at`.
 - **`DuplicateId`** (ZMZ0022): two spectra, or two chromatograms, have the same ID, so no index can tell them apart. The file breaks the standard. Read it forward.
 - **`InvalidIndex`** (ZMZ0008): an offset in the file's index does not lead to the record it names. Most often somebody edited the file after it was indexed. Open it with `.policy = .rebuild`, or [write it a new index](Recipes#give-a-file-an-index). From a writer it means that a record's `index` attribute is not the next number.
-- **`MissingIndex`** (ZMZ0021): plain mzML, or an index not found in the last `tail_bytes` of the file. The remedy is the same.
+- **`MissingIndex`** (ZMZ0021): plain mzML, or a file whose end is missing or damaged. The remedy is the same.
 - **`PairMismatch`** (ZMZ0032): the two files of an [imzML](imzML#what-the-reader-refuses) data set carry different UUIDs, or the document has none.
 - **`StaleSource`** (ZMZ0024): the file's size or modification time changed since the index was built. Build it again.
 - **`UnsupportedSource`** (ZMZ0025): a pipe, a directory, or a gzip file, none of which can be read at an offset. [Unpack a gzip file first](Gzipped-files#look-records-up).
@@ -69,8 +69,8 @@ Most of these come from the metadata helpers, and are about one value and not th
 ## A limit was reached
 
 - **`LengthOverflow`** (ZMZ0016): a length that does not fit this machine's integers.
-- **`LimitExceeded`** (ZMZ0002): the file needs more than a limit allows. The report names the limit, its maximum, and often what was needed. Raise that one in the options if you trust the file ([Limits and safety](Limits-and-safety)). When the ID is ZMZ0016, there is no limit to raise: an offset or a size is too large to represent.
-- **`OutOfMemory`** (ZMZ0001): the allocator you passed gave no more.
+- **`LimitExceeded`** (ZMZ0002): the report names the bound and its maximum: elements that nest too deep, more records than an index can number, an MGF block of 4 GiB, or the limit you set for a gzip file. [Limits and safety](Limits-and-safety#the-fixed-bounds) has them all. When the ID is ZMZ0016, an offset or a size is too large to represent.
+- **`OutOfMemory`** (ZMZ0001): the allocator you passed gave no more. With an allocator that has a limit, this is where a file that holds too much stops.
 
 ## The call was wrong
 
@@ -116,7 +116,6 @@ From `cv.Resolver`, about the declarations of a file and the vocabularies you ga
 - **`ConflictingVersion`**: two `known_versions` entries for one version, or one that calls a recorded release a future one.
 - **`DuplicateDeclaration`**: the file's `cvList` has two entries with one ID.
 - **`InvalidBinding`**: two bindings for one declaration, or one to a vocabulary that is not there.
-- **`LimitExceeded`**: more than `max_work` comparisons.
 
 From `Vocabulary.parseObo`, about the OBO file:
 
@@ -124,7 +123,7 @@ From `Vocabulary.parseObo`, about the OBO file:
 - **`InvalidObo`**, **`InvalidEscape`**: text that does not follow the format.
 - **`MissingTerms`**: a file without terms.
 - **`SourceVersionMismatch`**: the file is not the version you said it is.
-- **`TooLarge`**: more than 32 MiB, or term hierarchies past the bound.
+- **`TooLarge`**: 4 GiB or more, or more ancestors, subsets, or kinds of relation than its tables can number: 2^32 - 1 of the first and 65,536 of the others.
 - **`UnsupportedOboVersion`**, **`UnsupportedStanza`**: a format version other than 1.2 and 1.4, or a section other than `[Term]` and `[Typedef]`.
 
 From both and from questions to a vocabulary:

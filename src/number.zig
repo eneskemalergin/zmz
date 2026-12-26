@@ -1,11 +1,13 @@
 //! The decimal spellings that every format shares: XML Schema's boolean, integer, and float,
 //! without the XML white space around them. A comma, a hexadecimal number, or a digit separator is
-//! refused, and a number past its type's range is `Overflow`. Internal; `cv` re-exports the
-//! parsers.
+//! refused, and a number past its type's range is `Overflow`, as is one of more characters than
+//! `std.fmt.parseFloat` can count. Internal; `cv` re-exports the parsers.
 
 const std = @import("std");
 
 pub const WHITESPACE = " \t\r\n";
+
+pub const MAX_FLOAT_BYTES = std.math.maxInt(i32);
 
 pub const ValueError = error{ MissingValue, EmptyValue, InvalidValue, Overflow };
 
@@ -29,6 +31,7 @@ pub fn parseInteger(comptime T: type, value: ?[]const u8) ValueError!T {
 
 pub fn parseFloat(comptime T: type, value: ?[]const u8) ValueError!T {
     if (T != f32 and T != f64) @compileError("parseFloat requires f32 or f64");
+    if (value != null and value.?.len > MAX_FLOAT_BYTES) return error.Overflow;
     const bytes = try lexical(value);
     if (std.mem.eql(u8, bytes, "INF")) return std.math.inf(T);
     if (std.mem.eql(u8, bytes, "-INF")) return -std.math.inf(T);

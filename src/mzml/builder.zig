@@ -1,4 +1,4 @@
-//! Makes mzML nodes, records, headers, and encoded arrays, within a byte limit.
+//! Makes mzML nodes, records, headers, and encoded arrays.
 //!
 //! What it returns is copied from its inputs and lasts until `reset` or `deinit`; a prepared
 //! payload borrows its values and its encoder until the record is written. Arrays and reencodings
@@ -67,12 +67,10 @@ pub const Reencoding = struct {
 };
 
 arena: Arena,
-limits: owned.Limits,
-remaining: usize,
 generation: usize = 0,
 
-pub fn init(allocator: std.mem.Allocator, limits: owned.Limits) Builder {
-    return .{ .arena = .init(allocator), .limits = limits, .remaining = limits.bytes };
+pub fn init(allocator: std.mem.Allocator) Builder {
+    return .{ .arena = .init(allocator) };
 }
 
 pub fn deinit(self: *Builder) void {
@@ -82,13 +80,11 @@ pub fn deinit(self: *Builder) void {
 
 pub fn reset(self: *Builder) void {
     self.arena.reset(0);
-    self.remaining = self.limits.bytes;
     self.generation +%= 1;
 }
 
 pub fn node(self: *Builder, source: model.Node) copy.Error!model.Node {
-    var copier = self.makeCopier();
-    defer self.remaining = copier.remaining;
+    var copier: copy.Copier = .{ .arena = &self.arena };
     return copier.node(source, schema.MAX_DEPTH);
 }
 
@@ -130,8 +126,7 @@ pub fn record(
         if (array.is_default and array.length != default_length) return error.InvalidOptions;
     }
     const child_count = std.math.add(usize, children.len, @intFromBool(binary_arrays.len != 0)) catch return error.LimitExceeded;
-    var copier = self.makeCopier();
-    defer self.remaining = copier.remaining;
+    var copier: copy.Copier = .{ .arena = &self.arena };
     const record_children = try copier.alloc(model.Node, child_count);
     for (children, record_children[0..children.len]) |child, *destination|
         destination.* = try copier.node(child, schema.MAX_DEPTH - 1);
@@ -159,8 +154,7 @@ pub fn record(
 
 pub fn header(self: *Builder, source: model.Header) (owned.Error || schema.Error)!model.Header {
     try schema.checkHeader(source);
-    var copier = self.makeCopier();
-    defer self.remaining = copier.remaining;
+    var copier: copy.Copier = .{ .arena = &self.arena };
     return copier.header(.{ .document = source.document, .run = source.run, .namespace_uri = source.namespace_uri });
 }
 
@@ -244,8 +238,7 @@ pub fn reencoding(self: *Builder, source: model.Header, targets: []const model.E
         .owner = self,
         .generation = self.generation,
     };
-    var copier = self.makeCopier();
-    defer self.remaining = copier.remaining;
+    var copier: copy.Copier = .{ .arena = &self.arena };
     const replacements = try copier.alloc(GroupReplacement, count);
     const total = std.math.add(usize, source_groups.len, count) catch return error.LimitExceeded;
     const groups = try copier.alloc(cv.Group, total);
@@ -340,11 +333,10 @@ fn prepareArrayFromInner(
     _ = try model.arrayEncoding(source, groups);
     if (source.children.len != 1 or source.children[0].kind != .binary) return error.InvalidStructure;
     const target: model.Encoding = .{ .primitive = encoding.Primitive.of(T), .pipeline = options.pipeline };
-    const counted = try reencodedParams(null, source.params, groups, target, replacements, self.remaining / @sizeOf(cv.Entry));
+    const counted = try reencodedParams(null, source.params, groups, target, replacements, std.math.maxInt(usize));
     const prepared = arrays.Source.of(T, values, options, encoder);
     try prepared.check();
-    var copier = self.makeCopier();
-    defer self.remaining = copier.remaining;
+    var copier: copy.Copier = .{ .arena = &self.arena };
     const params = try copier.alloc(cv.Entry, counted.count);
     _ = try reencodedParams(params, source.params, groups, target, replacements, params.len);
     for (params) |*entry| entry.* = try copier.entry(entry.*);
@@ -451,7 +443,7 @@ fn addExtraGroupIds(
     for (content.items) |item| {
         if (item != .xml) continue;
         var input = std.Io.Reader.fixed(item.xml);
-        var cursor = try xml.Cursor.init(allocator, &input, @max(1, item.xml.len / 4), item.xml.len);
+        var cursor = try xml.Cursor.init(allocator, &input);
         defer cursor.deinit();
         try cursor.advanceFragment(false);
         const root = cursor.current orelse return error.InvalidXml;
@@ -577,8 +569,4 @@ fn reencodedParams(
         }
     }
     return result;
-}
-
-fn makeCopier(self: *Builder) copy.Copier {
-    return .{ .arena = &self.arena, .remaining = self.remaining };
 }

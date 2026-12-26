@@ -139,7 +139,6 @@ fn run(init: std.process.Init) !void {
 // --- Manifest and sources ---
 
 const Manifest = struct { format_version: u32, resources: [2]Vocabulary.Identity };
-const MAX_SOURCE_BYTES = 32 * 1024 * 1024;
 
 fn readManifest(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Manifest {
     const bytes = try readFile(allocator, io, path);
@@ -153,7 +152,7 @@ fn readFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     defer file.close(io);
     var buffer: [8192]u8 = undefined;
     var reader = file.reader(io, &buffer);
-    return reader.interface.allocRemaining(allocator, .limited(MAX_SOURCE_BYTES));
+    return reader.interface.allocRemaining(allocator, .unlimited);
 }
 
 fn publish(io: std.Io, dir: std.Io.Dir, path: []const u8, bytes: []const u8) !void {

@@ -39,7 +39,7 @@ pub const Id = enum(u16) {
     pub fn description(self: Id) []const u8 {
         return switch (self) {
             .out_of_memory => "allocation failed",
-            .limit_exceeded => "configured limit exceeded",
+            .limit_exceeded => "limit exceeded",
             .xml_encoding_unavailable => "character encoding is not supported",
             .array_encoding_unavailable => "array encoding is not supported",
             .missing_attribute => "a required attribute is absent",

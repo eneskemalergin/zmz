@@ -6,6 +6,27 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+Two changes need action:
+
+- **Take the limits out of your calls.** The options that set them are gone, and so are the arguments that carried them, as in this call. `mzml.Writer.init` takes no `try` any more. The compiler names every place.
+
+  ```zig
+  var writer = try mzml.Writer.initFile(allocator, &output, .{}, .{}); // 0.5.0
+  var writer = try mzml.Writer.initFile(allocator, &output, .{});
+  ```
+
+- **Give files from strangers an allocator with a limit.** The defaults used to stop a small file that unpacks to gigabytes, and now only the allocator does. [Limits and safety](https://github.com/eneskemalergin/zmz/wiki/Limits-and-safety#a-ceiling-for-files-from-strangers) has a program.
+
+### Added
+
+- **Files of any size** (`mzml`, `mgf`, `imzml`, `cv.Vocabulary.parseObo`): zmz refuses no file for how much it holds. Before, it stopped at 4,000,000 records in an index, 100,000 elements in a list, 192 MiB in an array, 1,000 parameters in a group, 32 MiB of OBO text, and IDs that share too many hash slots, among others.
+  - Memory goes by the data that is there. A length or a count that a file only claims reserves at most 16 MiB.
+  - Elements nest at most 64 deep, as before, and the bounds of integers remain. [Limits and safety](https://github.com/eneskemalergin/zmz/wiki/Limits-and-safety#the-fixed-bounds) lists them.
+
+### Removed
+
+- **Size limits**: `StreamReader.Limits`, `mgf.Reader.Limits`, `mzml.Writer.Limits`, `owned.Limits`, the sizes in the options of the indexes, of `Events`, and of `DecodedArrays`, `cv.Resolver.max_work`, `cv.EXPANSION_WORK`, the error `ExpansionLimit`, and `needed` in a diagnostic. The `output_bytes` of a gzip file stays.
+
 ### Fixed
 
 - **A header that ends after a parameter** (`mzml.StreamReader`, `mzml.IndexedReader`, and the imzML readers): an `mzML` element without a `run` is refused with `InvalidStructure` when a parameter stands last in it too. Before, such a file aborted a build with safety checks and left any other in an undefined state.
@@ -13,8 +34,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
   - A spectrum, chromatogram, or parameter group without an `id` is `MissingAttribute`. Before, only indexed output refused such a record.
   - A `defaultArrayLength` that is not a number is refused, as an `index` is.
   - XML that a program adds itself is `InvalidStructure` where a reader would take it for the run, a list, or the text of an array.
-- **Large parameter groups** (`mzml`, `imzml`): a group of any size is read, and looking up a term in it takes about the same time whatever it holds. Before, a group of more than 1,000 parameters was refused. `StreamReader.Limits.group_params`, `cv.EXPANSION_WORK`, and the error `ExpansionLimit` are gone.
-- **IDs that share hash slots** (`mzml.IndexedReader`, `mzml.Writer`, `mgf.IndexedReader`, `cv.Vocabulary.parseObo`): a file whose IDs were chosen to collide is indexed and written like any other. Before, it was refused with `LimitExceeded` or `TooLarge`.
+- **An MGF input without a buffer** (`mgf.Reader`): `init` refuses it with `InvalidOptions`, as the mzML readers do. Before, the first read aborted a build with safety checks and left any other in an undefined state.
 - **Spectra inside extensions** (`mzml.Writer`): a record that holds a `spectrum` element somewhere inside an extension can be copied. Before, the copy stopped with `InvalidStructure`.
 - **Comparison with other libraries**: the figures in the README and on the [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) page are measured again, each library in its newest release. The earlier ones were unfair to mzdata, which was built without its default zlib library. With it, mzdata takes 18% to 38% less time.
 

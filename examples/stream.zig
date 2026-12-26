@@ -40,8 +40,8 @@ pub fn main(init: std.process.Init) !void {
         while (if (metadata_only) try reader.nextRecord() else try reader.nextDecodedRecord(&decoded)) |record| {
             records += 1;
             if (retained_record == null) {
-                retained_header = try mzml.owned.Header.init(init.gpa, header.*, .{});
-                retained_record = try mzml.owned.Record.init(init.gpa, record, .{});
+                retained_header = try mzml.owned.Header.init(init.gpa, header.*);
+                retained_record = try mzml.owned.Record.init(init.gpa, record);
             }
             try output.interface.print("{s} {s} arrays={d}", .{ @tagName(record.node.kind), record.id, record.binaryArrays().len });
             if (record.node.kind == .spectrum)

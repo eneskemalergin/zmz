@@ -8,7 +8,7 @@ fn rewriteFixture(allocator: std.mem.Allocator, sink: *std.Io.Writer) !void {
     var input = std.Io.Reader.fixed(support.DOCUMENT);
     var reader = try mzml.StreamReader.init(allocator, &input, .{});
     defer reader.deinit();
-    var writer = try mzml.Writer.init(allocator, sink, .{});
+    var writer = mzml.Writer.init(allocator, sink);
     defer writer.deinit();
     const header = try reader.readHeader();
     try writer.writeHeader(header.*);
@@ -27,7 +27,7 @@ test "[failure] - [mzML diagnostics]: reports writer counts, indexes, and alloca
     for (0..4) |case| {
         var bytes: [4096]u8 = undefined;
         var sink = std.Io.Writer.fixed(&bytes);
-        var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+        var writer = mzml.Writer.init(std.testing.allocator, &sink);
         defer writer.deinit();
         try writer.writeHeader(header);
         try writer.beginListWithAttributes(.spectrum_list, 1, &.{});
@@ -73,7 +73,7 @@ test "[failure] - [mzML diagnostics]: reports writer counts, indexes, and alloca
         fn run(allocator: std.mem.Allocator) !void {
             var bytes: [4096]u8 = undefined;
             var sink = std.Io.Writer.fixed(&bytes);
-            var writer = try mzml.Writer.initIndexed(allocator, &sink, .{}, .{});
+            var writer = try mzml.Writer.initIndexed(allocator, &sink, .{});
             defer writer.deinit();
             emit(&writer) catch |err| {
                 const report = writer.diagnostic().?;
@@ -155,13 +155,13 @@ test "[integration] - [mzML items]: preserves XML positions through owned plain 
         var input = std.Io.Reader.fixed(source);
         var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
         defer reader.deinit();
-        const retained = try mzml.owned.Header.init(std.testing.allocator, (try reader.readHeader()).*, .{});
+        const retained = try mzml.owned.Header.init(std.testing.allocator, (try reader.readHeader()).*);
         errdefer {
             var failed = retained;
             failed.deinit();
         }
         while (try reader.nextItem()) |item| {
-            var retained_item = try mzml.owned.Item.init(std.testing.allocator, item, .{});
+            var retained_item = try mzml.owned.Item.init(std.testing.allocator, item);
             errdefer retained_item.deinit();
             try items.append(std.testing.allocator, retained_item);
         }
@@ -176,7 +176,7 @@ test "[integration] - [mzML items]: preserves XML positions through owned plain 
     for (items.items, tags) |item, tag| try std.testing.expectEqual(tag, std.meta.activeTag(item.value));
     const Check = struct {
         fn copy(allocator: std.mem.Allocator, source_item: mzml.model.Item) !void {
-            var result = try mzml.owned.Item.init(allocator, source_item, .{});
+            var result = try mzml.owned.Item.init(allocator, source_item);
             defer result.deinit();
             try support.expectItem(source_item, result.value);
         }
@@ -219,7 +219,7 @@ test "[failure] - [mzML items]: rejects misplaced items and propagates failed ou
     for (0..3) |phase| {
         var bytes: [1024]u8 = undefined;
         var sink: std.Io.Writer = .fixed(&bytes);
-        var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+        var writer = mzml.Writer.init(std.testing.allocator, &sink);
         defer writer.deinit();
         if (phase != 0) try writer.writeHeader(.{ .document = .{ .kind = .mzml }, .run = .{ .kind = .run } });
         if (phase == 1) try writer.finish();
@@ -239,7 +239,7 @@ test "[integration] - [mzML children]: copies retained XML without indexing nest
         var input = std.Io.Reader.fixed(case.source);
         var reader = try mzml.StreamReader.init(allocator, &input, .{});
         defer reader.deinit();
-        var builder = mzml.Builder.init(allocator, .{});
+        var builder = mzml.Builder.init(allocator);
         defer builder.deinit();
         const header = try builder.header((try reader.readHeader()).*);
         var sink: std.Io.Writer.Allocating = .init(allocator);
@@ -249,7 +249,7 @@ test "[integration] - [mzML children]: copies retained XML without indexing nest
         try writer.writeHeader(header);
         var item = try reader.nextItem();
         while (item) |current| {
-            var copy = try mzml.owned.Item.init(allocator, current, .{});
+            var copy = try mzml.owned.Item.init(allocator, current);
             defer copy.deinit();
             item = try reader.nextItem();
             try writer.writeItem(copy.value);
@@ -298,9 +298,9 @@ test "[integration] - [mzML extensions]: retains attributes and mixed XML throug
     var input = std.Io.Reader.fixed(support.EXTENSIONS);
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
     defer reader.deinit();
-    var header = try mzml.owned.Header.init(std.testing.allocator, (try reader.readHeader()).*, .{});
+    var header = try mzml.owned.Header.init(std.testing.allocator, (try reader.readHeader()).*);
     defer header.deinit();
-    var retained = try mzml.owned.Record.init(std.testing.allocator, (try reader.nextRecord()).?, .{});
+    var retained = try mzml.owned.Record.init(std.testing.allocator, (try reader.nextRecord()).?);
     defer retained.deinit();
     try std.testing.expectEqual(null, try reader.nextRecord());
     for ([_]bool{ false, true }) |indexed| {
@@ -387,7 +387,7 @@ test "[integration] - [parameter namespaces]: a caller's parameter stays mzML's 
     defer header_reader.deinit();
     var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink.writer);
     defer writer.deinit();
     try writer.writeHeader((try header_reader.readHeader()).*);
     try writer.beginList(.spectrum_list, 1, "dp");
@@ -458,9 +458,9 @@ test "[integration] - [parameter namespaces]: retains bindings without extra att
                 var input = std.Io.Reader.fixed(source);
                 var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
                 defer reader.deinit();
-                header = try mzml.owned.Header.init(std.testing.allocator, (try reader.readHeader()).*, .{});
+                header = try mzml.owned.Header.init(std.testing.allocator, (try reader.readHeader()).*);
                 errdefer header.deinit();
-                record = try mzml.owned.Record.init(std.testing.allocator, (try reader.nextRecord()).?, .{});
+                record = try mzml.owned.Record.init(std.testing.allocator, (try reader.nextRecord()).?);
             }
             defer header.deinit();
             defer record.deinit();
@@ -536,7 +536,7 @@ test "[integration] - [mzML writer]: does not borrow the header namespace after 
     var namespace = "http://psi.hupo.org/schema_revision/mzML_1.0.0".*;
     var bytes: [1024]u8 = undefined;
     var sink = std.Io.Writer.fixed(&bytes);
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink);
     defer writer.deinit();
     try writer.writeHeader(.{ .document = .{ .kind = .mzml }, .run = .{ .kind = .run }, .namespace_uri = &namespace });
     @memset(&namespace, 'x');
@@ -550,19 +550,17 @@ test "[integration] - [mzML writer]: does not borrow the header namespace after 
     try std.testing.expectEqual(null, try reader.nextRecord());
 }
 
-test "[failure] - [mzML extensions]: rejects incomplete content and bounds fragment emission" {
-    const cases = [_]struct { items: []const mzml.model.Content.Item, limits: mzml.Writer.Limits = .{}, err: mzml.Writer.Error }{
+test "[failure] - [mzML extensions]: rejects incomplete content and fragments that nest too deep" {
+    const cases = [_]struct { items: []const mzml.model.Content.Item, err: mzml.Writer.Error }{
         .{ .items = &.{.{ .params = 1 }}, .err = error.InvalidStructure },
         .{ .items = &.{.{ .children = 1 }}, .err = error.InvalidStructure },
         .{ .items = &.{.{ .xml = "<extra>" }}, .err = error.InvalidXml },
         .{ .items = &.{.{ .xml = "<extra>" ** mzml.MAX_DEPTH ++ "</extra>" ** mzml.MAX_DEPTH }}, .err = error.LimitExceeded },
-        .{ .items = &.{.{ .xml = "<extra/>" }}, .limits = .{ .nodes = 1 }, .err = error.LimitExceeded },
-        .{ .items = &.{.{ .xml = "<extra/>" }}, .limits = .{ .text_bytes = 7 }, .err = error.LimitExceeded },
     };
     for (cases) |case| {
         var bytes: [1024]u8 = undefined;
         var sink = std.Io.Writer.fixed(&bytes);
-        var writer = try mzml.Writer.init(std.testing.allocator, &sink, case.limits);
+        var writer = mzml.Writer.init(std.testing.allocator, &sink);
         defer writer.deinit();
         try writer.writeHeader(.{ .document = .{ .kind = .mzml }, .run = .{ .kind = .run } });
         try writer.beginListWithAttributes(.spectrum_list, 1, &.{});
@@ -670,7 +668,7 @@ test "[failure] - [mzML lists]: attribute errors leave the writer failed" {
     for (cases) |case| {
         var bytes: [4096]u8 = undefined;
         var sink = std.Io.Writer.fixed(&bytes);
-        var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+        var writer = mzml.Writer.init(std.testing.allocator, &sink);
         defer writer.deinit();
         try writer.writeHeader(.{ .document = .{ .kind = .mzml }, .run = .{ .kind = .run } });
         try std.testing.expectError(case.err, writer.beginListWithAttributes(.spectrum_list, 0, case.attributes));
@@ -700,7 +698,7 @@ test "[integration] - [mzML writer]: matches frozen XML and preserves attribute 
 
     var bytes: [2048]u8 = undefined;
     var sink = std.Io.Writer.fixed(&bytes);
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink);
     defer writer.deinit();
     try writer.writeHeader(header.*);
     try writer.finish();
@@ -712,7 +710,7 @@ test "[failure] - [mzML writer]: a parameter attribute repeating a fixed field i
     const extra = mzml.cv.ParameterXml{ .attributes = &.{.{ .name = "accession", .value = "MS:2" }} };
     var bytes: [4096]u8 = undefined;
     var sink = std.Io.Writer.fixed(&bytes);
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink);
     defer writer.deinit();
     try writer.writeHeader(.{ .document = .{ .kind = .mzml }, .run = .{ .kind = .run } });
     try writer.beginList(.spectrum_list, 1, "dp");
@@ -735,7 +733,7 @@ test "[failure] - [mzML writer]: refuses a schemaLocation that would rebind xsi 
     {
         var bytes: [4096]u8 = undefined;
         var sink = std.Io.Writer.fixed(&bytes);
-        var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+        var writer = mzml.Writer.init(std.testing.allocator, &sink);
         defer writer.deinit();
         try writer.writeHeader(header);
         try writer.beginList(.spectrum_list, 1, "dp");
@@ -753,7 +751,7 @@ test "[failure] - [mzML writer]: refuses a schemaLocation that would rebind xsi 
     {
         var bytes: [4096]u8 = undefined;
         var sink = std.Io.Writer.fixed(&bytes);
-        var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+        var writer = mzml.Writer.init(std.testing.allocator, &sink);
         defer writer.deinit();
         try writer.writeHeader(header);
         try writer.beginList(.spectrum_list, 1, "dp");
@@ -791,7 +789,7 @@ test "[failure] - [mzML writer]: rejects counts and keeps output failures sticky
     const header = try reader.readHeader();
     var bytes: [8192]u8 = undefined;
     var sink = std.Io.Writer.fixed(&bytes);
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink);
     defer writer.deinit();
     try writer.writeHeader(header.*);
     try writer.beginList(.spectrum_list, 1, "dp");
@@ -802,7 +800,7 @@ test "[failure] - [mzML writer]: rejects counts and keeps output failures sticky
         try std.testing.expectError(error.WriteFailed, rewriteFixture(std.testing.allocator, &short_sink));
     }
     var short_sink = std.Io.Writer.fixed(bytes[0..0]);
-    var failing = try mzml.Writer.init(std.testing.allocator, &short_sink, .{});
+    var failing = mzml.Writer.init(std.testing.allocator, &short_sink);
     defer failing.deinit();
     try std.testing.expectError(error.WriteFailed, failing.writeHeader(header.*));
     try std.testing.expectError(error.FailedState, failing.finish());
@@ -815,7 +813,7 @@ test "[failure] - [mzML writer]: rejects counts and keeps output failures sticky
     var malformed = record.node;
     malformed.children = &.{list};
     var invalid_sink = std.Io.Writer.fixed(&bytes);
-    var invalid = try mzml.Writer.init(std.testing.allocator, &invalid_sink, .{});
+    var invalid = mzml.Writer.init(std.testing.allocator, &invalid_sink);
     defer invalid.deinit();
     try invalid.writeHeader(header.*);
     try invalid.beginList(.spectrum_list, 1, "dp");
@@ -906,7 +904,7 @@ test "[integration] - [mzML prepared writing]: preserves primitive bytes across 
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
     defer reader.deinit();
     const header = try reader.readHeader();
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var compressor = try mzml.zlib.Compressor.init(std.testing.allocator, .fast);
     defer compressor.deinit();
@@ -1082,9 +1080,8 @@ test "[failure] - [mzML mixed writing]: checks supplied bytes and keeps failures
     const record = (try reader.nextRecord()).?;
     const wire = [_]u8{0} ** 8;
     const errors = [_]mzml.Writer.Error{
-        error.CountMismatch,      error.LimitExceeded,      error.OverlappingBuffers,
-        error.LimitExceeded,      error.PayloadNotRetained, error.InvalidStructure,
-        error.OverlappingBuffers, error.WriteFailed,
+        error.CountMismatch,    error.OverlappingBuffers, error.PayloadNotRetained,
+        error.InvalidStructure, error.OverlappingBuffers, error.WriteFailed,
     };
     for ([_]bool{ false, true }) |indexed| {
         for (errors, 0..) |expected_error, case| {
@@ -1104,36 +1101,26 @@ test "[failure] - [mzML mixed writing]: checks supplied bytes and keeps failures
             node.children = &.{list};
             switch (case) {
                 0 => supplied = choices[0..1],
-                1 => {
-                    choices[1] = .{ .wire = wire[0..1] };
-                    writer.limits.text_bytes = 3;
-                },
-                2 => choices[1] = .{ .wire = output[0..8] },
-                3 => writer.limits.text_bytes = 11,
-                4 => arrays[0].children = &.{.{ .kind = .binary }},
-                5 => arrays[1].children = &.{},
-                6 => {
+                1 => choices[1] = .{ .wire = output[0..8] },
+                2 => arrays[0].children = &.{.{ .kind = .binary }},
+                3 => arrays[1].children = &.{},
+                4 => {
                     const aliased: *[2]?mzml.Writer.ArrayPayload = @ptrCast(@alignCast(&output[4096]));
                     aliased.* = choices;
                     supplied = aliased;
                 },
-                7 => if (indexed) continue else {
+                5 => if (indexed) continue else {
                     sink.buffer = sink.buffer[0 .. sink.end + 1];
                 },
                 else => unreachable,
             }
             try std.testing.expectError(expected_error, writer.writeRecordWithSelectedArrays(node, supplied));
-            if (case != 4 and case != 7) try std.testing.expectEqual(before, writer.outputPosition());
+            if (case != 2 and case != 5) try std.testing.expectEqual(before, writer.outputPosition());
             const report = writer.diagnostic().?;
             try std.testing.expectEqual(.write_record, report.operation);
-            if (case >= 1 and case <= 5)
-                try std.testing.expectEqual(@as(usize, if (case == 4) 0 else 1), report.array_position.?);
-            if (case == 1 or case == 3) {
-                try std.testing.expectEqual(.array, report.stage);
-                try std.testing.expectEqual(.text_bytes, report.detail.limit.name);
-                try std.testing.expectEqual(@as(u64, if (case == 1) 3 else 11), report.detail.limit.maximum);
-            }
-            if (case == 7) try std.testing.expectEqual(null, report.location);
+            if (case >= 1 and case <= 3)
+                try std.testing.expectEqual(@as(usize, if (case == 2) 0 else 1), report.array_position.?);
+            if (case == 5) try std.testing.expectEqual(null, report.location);
             try std.testing.expectError(error.FailedState, writer.writeRecordWithSelectedArrays(node, &choices));
             try std.testing.expectError(error.FailedState, writer.finish());
             try std.testing.expectEqualDeep(report, writer.diagnostic().?);
@@ -1216,7 +1203,7 @@ test "[integration] - [mzML writer]: preserves partial metadata and uninterprete
     }
 }
 
-test "[failure] - [mzML writer]: checks node bounds and missing payloads during emission" {
+test "[failure] - [mzML writer]: writes a record of plain nodes, and refuses it without its payload" {
     const node: mzml.model.Node = .{ .kind = .spectrum, .attributes = &.{
         .{ .name = "id", .value = "one" },
         .{ .name = "index", .value = "0" },
@@ -1225,35 +1212,24 @@ test "[failure] - [mzML writer]: checks node bounds and missing payloads during 
         .kind = .binary_data_array,
         .children = &.{.{ .kind = .binary, .text = "AA==" }},
     }} }} };
-    const cases = [_]struct { mzml.Writer.Limits, ?mzml.Writer.Error }{
-        .{ .{ .nodes = 4, .text_bytes = 4 }, null },
-        .{ .{ .nodes = 3 }, error.LimitExceeded },
-        .{ .{ .text_bytes = 3 }, error.LimitExceeded },
-    };
-    for (cases) |case| {
+    {
         var bytes: [2048]u8 = undefined;
         var sink = std.Io.Writer.fixed(&bytes);
-        var writer = try mzml.Writer.init(std.testing.allocator, &sink, case[0]);
+        var writer = mzml.Writer.init(std.testing.allocator, &sink);
         defer writer.deinit();
         try writer.writeHeader(support.BARE_HEADER);
         try writer.beginList(.spectrum_list, 1, "dp");
-        if (case[1]) |failure| {
-            try std.testing.expectError(failure, writer.writeRecord(node));
-            if (case[0].text_bytes == 3) try std.testing.expectEqual(.array, writer.diagnostic().?.stage);
-            try std.testing.expectError(error.FailedState, writer.finish());
-        } else {
-            try writer.writeRecord(node);
-            try writer.endList();
-            try writer.finish();
-            var input = std.Io.Reader.fixed(sink.buffered());
-            var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
-            defer reader.deinit();
-            try support.expectNode(node, (try reader.nextRecord()).?.node);
-        }
+        try writer.writeRecord(node);
+        try writer.endList();
+        try writer.finish();
+        var input = std.Io.Reader.fixed(sink.buffered());
+        var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+        defer reader.deinit();
+        try support.expectNode(node, (try reader.nextRecord()).?.node);
     }
     var bytes: [2048]u8 = undefined;
     var sink = std.Io.Writer.fixed(&bytes);
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink);
     defer writer.deinit();
     try writer.writeHeader(support.BARE_HEADER);
     try writer.beginList(.spectrum_list, 1, "dp");
@@ -1298,11 +1274,11 @@ test "[integration] - [mzML file writer]: patches counts without changing record
             defer file.close(std.testing.io);
             var buffer: [8192]u8 = undefined;
             var sink = file.writer(std.testing.io, buffer[0..case.buffer_size]);
-            var writer = try mzml.Writer.initFile(std.testing.allocator, &sink, .{}, if (indexed) .{} else null);
+            var writer = try mzml.Writer.initFile(std.testing.allocator, &sink, if (indexed) .{} else null);
             defer writer.deinit();
             var expected = std.Io.Writer.Allocating.init(std.testing.allocator);
             defer expected.deinit();
-            var known = try mzml.Writer.init(std.testing.allocator, &expected.writer, .{});
+            var known = mzml.Writer.init(std.testing.allocator, &expected.writer);
             defer known.deinit();
             var input = std.Io.Reader.fixed(support.DOCUMENT);
             var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
@@ -1413,7 +1389,7 @@ test "[integration] - [mzML writer]: separates absent source numbers from output
         defer file.close(std.testing.io);
         var buffer: [4096]u8 = undefined;
         var file_sink = file.writer(std.testing.io, &buffer);
-        var writer = try mzml.Writer.initFile(std.testing.allocator, &file_sink, .{}, if (indexed) .{} else null);
+        var writer = try mzml.Writer.initFile(std.testing.allocator, &file_sink, if (indexed) .{} else null);
         defer writer.deinit();
         try writer.writeHeader(header.*);
         try writer.writeItem(opening);
@@ -1467,7 +1443,7 @@ test "[failure] - [mzML file writer]: unknown counts need a file and do not bypa
     defer file.deinit();
     var buffer: [4096]u8 = undefined;
     var sink = file.handle.writer(std.testing.io, &buffer);
-    var writer = try mzml.Writer.initFile(std.testing.allocator, &sink, .{}, null);
+    var writer = try mzml.Writer.initFile(std.testing.allocator, &sink, null);
     defer writer.deinit();
     try writer.writeHeader(header.*);
     try writer.beginList(.spectrum_list, null, "dp");
@@ -1475,9 +1451,9 @@ test "[failure] - [mzML file writer]: unknown counts need a file and do not bypa
     try writer.writeRecord(record.node);
     try std.testing.expectError(error.InvalidIndex, writer.writeRecord(record.node));
     try std.testing.expectError(error.FailedState, writer.endList());
-    try std.testing.expectError(error.InvalidOptions, mzml.Writer.initFile(std.testing.allocator, &sink, .{}, null));
+    try std.testing.expectError(error.InvalidOptions, mzml.Writer.initFile(std.testing.allocator, &sink, null));
     var streaming = file.handle.writerStreaming(std.testing.io, &buffer);
-    try std.testing.expectError(error.InvalidOptions, mzml.Writer.initFile(std.testing.allocator, &streaming, .{}, null));
+    try std.testing.expectError(error.InvalidOptions, mzml.Writer.initFile(std.testing.allocator, &streaming, null));
 }
 
 test "[failure] - [mzML writer]: refuses a file that already holds bytes and leaves them alone" {
@@ -1488,7 +1464,7 @@ test "[failure] - [mzML writer]: refuses a file that already holds bytes and lea
     defer file.deinit();
     var buffer: [4096]u8 = undefined;
     var sink = file.handle.writer(std.testing.io, &buffer);
-    var writer = try mzml.Writer.initFile(std.testing.allocator, &sink, .{}, null);
+    var writer = try mzml.Writer.initFile(std.testing.allocator, &sink, null);
     defer writer.deinit();
     try std.testing.expectError(error.InvalidOptions, writer.writeHeader((try reader.readHeader()).*));
     try std.testing.expectEqual(.output, writer.diagnostic().?.stage);
@@ -1496,16 +1472,6 @@ test "[failure] - [mzML writer]: refuses a file that already holds bytes and lea
     var kept: [16]u8 = undefined;
     const length = try file.handle.readPositionalAll(std.testing.io, &kept, 0);
     try std.testing.expectEqualStrings("earlier", kept[0..length]);
-}
-
-test "[failure] - [mzML writer]: refuses a node limit of zero and index limits past 32 bits" {
-    const allocator = std.testing.allocator;
-    var discard: std.Io.Writer.Discarding = .init(&.{});
-    const sink = &discard.writer;
-    try std.testing.expectError(error.InvalidOptions, mzml.Writer.init(allocator, sink, .{ .nodes = 0 }));
-    try std.testing.expectError(error.InvalidOptions, mzml.Writer.initIndexed(allocator, sink, .{ .nodes = 0 }, .{}));
-    try std.testing.expectError(error.InvalidOptions, mzml.Writer.initIndexed(allocator, sink, .{}, .{ .records = 1 << 32 }));
-    try std.testing.expectError(error.InvalidOptions, mzml.Writer.initIndexed(allocator, sink, .{}, .{ .id_bytes = 1 << 32 }));
 }
 
 test "[failure] - [mzML file writer]: flush, count patch, and checksum read failures remain sticky" {
@@ -1565,7 +1531,7 @@ test "[failure] - [mzML file writer]: flush, count patch, and checksum read fail
         const io: std.Io = .{ .userdata = &injected, .vtable = &vtable };
         var buffer: [64]u8 = undefined;
         var sink = file.writer(io, &buffer);
-        var writer = try mzml.Writer.initFile(std.testing.allocator, &sink, .{}, .{});
+        var writer = try mzml.Writer.initFile(std.testing.allocator, &sink, .{});
         defer writer.deinit();
         var input = std.Io.Reader.fixed(support.DOCUMENT);
         var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
@@ -1607,7 +1573,7 @@ test "[failure] - [mzML file writer]: releases partial allocations with unknown 
             try file.setLength(std.testing.io, 0);
             var buffer: [4096]u8 = undefined;
             var sink = file.writer(std.testing.io, &buffer);
-            var writer = try mzml.Writer.initFile(allocator, &sink, .{}, if (indexed) .{} else null);
+            var writer = try mzml.Writer.initFile(allocator, &sink, if (indexed) .{} else null);
             defer writer.deinit();
             var input = std.Io.Reader.fixed(support.DOCUMENT);
             var reader = try mzml.StreamReader.init(allocator, &input, .{});
@@ -1637,7 +1603,7 @@ test "[integration] - [mzML declarations]: preserves version metadata across rea
         defer reader.deinit();
         const header = try reader.readHeader();
         try std.testing.expectEqualDeep(version, header.document.attribute("version"));
-        var builder = mzml.Builder.init(std.testing.allocator, .{});
+        var builder = mzml.Builder.init(std.testing.allocator);
         defer builder.deinit();
         try support.expectNode(header.document, (try builder.header(header.*)).document);
         for ([_]bool{ false, true }) |indexed| {
@@ -1716,9 +1682,9 @@ fn writeStreamRecord(
     defer reader.deinit();
     const header = try reader.readHeader();
     var writer = if (file) |output|
-        try mzml.Writer.initFile(allocator, output, .{}, null)
+        try mzml.Writer.initFile(allocator, output, null)
     else
-        try mzml.Writer.init(allocator, sink.?, .{});
+        mzml.Writer.init(allocator, sink.?);
     defer writer.deinit();
     try writeStreamedRecord(&writer, header.*, record, &.{payload});
 }
@@ -1726,7 +1692,7 @@ fn writeStreamRecord(
 test "[unit] - [mzML value streams]: writes pieces of any size as the bytes of one array" {
     var values: [40]f64 = undefined;
     streamValues(&values);
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
@@ -1750,7 +1716,7 @@ test "[property] - [mzML value streams]: reads back the values for every piece s
     streamValues(&values);
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
@@ -1789,7 +1755,7 @@ test "[property] - [mzML value streams]: reads back the values for every piece s
 test "[edge] - [mzML value streams]: accepts a zero count and empty pieces" {
     var values: [5]f64 = undefined;
     streamValues(&values);
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     for ([_]usize{ 0, values.len }) |count| {
         var pieces: Pieces = .{ .values = values[0..count], .step = 2, .fault = 1, .kind = .empty_between };
@@ -1825,7 +1791,7 @@ fn failStreamRecord(
 test "[failure] - [mzML value streams]: refuses compression on stream output, Numpress, and the shuffle before the first byte" {
     var values: [8]f64 = undefined;
     streamValues(&values);
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
@@ -1838,7 +1804,7 @@ test "[failure] - [mzML value streams]: refuses compression on stream output, Nu
         const record = try builder.record(.spectrum, "scan=1", 0, values.len, &.{}, &.{}, &.{array.array});
         var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sink.deinit();
-        var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+        var writer = mzml.Writer.init(std.testing.allocator, &sink.writer);
         defer writer.deinit();
         const outcome = try failStreamRecord(&writer, &sink, record.node, &.{payload});
         try std.testing.expectEqual(error.InvalidOptions, outcome.err);
@@ -1848,13 +1814,13 @@ test "[failure] - [mzML value streams]: refuses compression on stream output, Nu
 }
 
 fn streamOutcome(pieces: *Pieces, count: usize) !struct { err: anyerror, detail: mzml.Diagnostic.Detail, position: ?usize } {
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     const array = try builder.prepareStreamArray(f64, count, support.MZ_OPTIONS, null, pieces, Pieces.next);
     const record = try builder.record(.spectrum, "scan=1", 0, count, &.{}, &.{}, &.{array.array});
     var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink.writer);
     defer writer.deinit();
     pieces.writer = &writer;
     const outcome = try failStreamRecord(&writer, &sink, record.node, &.{array.payload});
@@ -1894,7 +1860,7 @@ test "[failure] - [mzML value streams]: keeps a callback failure sticky and name
 test "[failure] - [mzML value streams]: returns InvalidState for a writer call from the callback" {
     var values: [8]f64 = undefined;
     streamValues(&values);
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var pieces: Pieces = .{ .values = &values, .step = 4, .fault = 1, .kind = .reenter };
     const array = try builder.prepareStreamArray(f64, values.len, support.MZ_OPTIONS, null, &pieces, Pieces.next);
@@ -1904,7 +1870,7 @@ test "[failure] - [mzML value streams]: returns InvalidState for a writer call f
     var input = std.Io.Reader.fixed(support.DOCUMENT);
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
     defer reader.deinit();
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink.writer);
     defer writer.deinit();
     pieces.writer = &writer;
     try writeStreamedRecord(&writer, (try reader.readHeader()).*, record.node, &.{array.payload});
@@ -1918,7 +1884,7 @@ test "[failure] - [mzML value streams]: refuses a piece of another primitive or 
     try std.testing.expectEqual(error.TypeMismatch, (try streamOutcome(&wrong, values.len)).err);
     var output: [65536]u8 align(8) = undefined;
     var sink = std.Io.Writer.fixed(&output);
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var inside: Pieces = .{
         .values = &values,
@@ -1932,7 +1898,7 @@ test "[failure] - [mzML value streams]: refuses a piece of another primitive or 
     var input = std.Io.Reader.fixed(support.DOCUMENT);
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
     defer reader.deinit();
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink);
     defer writer.deinit();
     try writer.writeHeader((try reader.readHeader()).*);
     try writer.beginList(.spectrum_list, 1, "dp");
@@ -1944,7 +1910,7 @@ test "[integration] - [mzML value streams]: patches the encodedLength of a zlib 
     streamValues(&values);
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
@@ -1968,7 +1934,7 @@ fn streamWritingPeak(values: []const f64) !usize {
     var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
     const allocator = tracker.allocator();
     {
-        var builder = mzml.Builder.init(std.testing.allocator, .{});
+        var builder = mzml.Builder.init(std.testing.allocator);
         defer builder.deinit();
         var pieces: Pieces = .{ .values = values, .step = 256 };
         const stream = try builder.prepareStreamArray(f64, values.len, support.MZ_OPTIONS, null, &pieces, Pieces.next);
@@ -1988,7 +1954,7 @@ test "[property] - [mzML value streams]: allocates the same for twenty times the
 }
 
 test "[failure] - [mzML value streams]: Builder refuses Numpress, the shuffle, and compression without a compressor" {
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var pieces: Pieces = .{ .values = &.{}, .step = 1 };
     var numpress = support.MZ_OPTIONS;
@@ -2046,7 +2012,7 @@ test "[property] - [mzML streamed writing]: every pipeline round trips through s
     defer encoder.deinit();
     var reference_encoder = mzml.arrays.Encoder.init(allocator, .fast);
     defer reference_encoder.deinit();
-    var builder = mzml.Builder.init(allocator, .{});
+    var builder = mzml.Builder.init(allocator);
     defer builder.deinit();
     var decoded = mzml.DecodedArrays.init(allocator, .{});
     defer decoded.deinit();
@@ -2094,7 +2060,7 @@ test "[property] - [mzML streamed writing]: every pipeline round trips through s
                     var large: [64 * 1024]u8 = undefined;
                     var small: [64]u8 = undefined;
                     var sink = file.writer(std.testing.io, if (output_kind < 4) &large else &small);
-                    var writer = try mzml.Writer.initFile(allocator, &sink, .{}, if (indexed) .{} else null);
+                    var writer = try mzml.Writer.initFile(allocator, &sink, if (indexed) .{} else null);
                     defer writer.deinit();
                     try writeStreamedRecord(&writer, header.*, record.node, &payloads);
                     try sink.interface.flush();
@@ -2127,7 +2093,7 @@ fn writingPeak(header: *const mzml.model.Header, values: []const f64, pipeline: 
     {
         var encoder = mzml.arrays.Encoder.init(allocator, .fast);
         defer encoder.deinit();
-        var builder = mzml.Builder.init(allocator, .{});
+        var builder = mzml.Builder.init(allocator);
         defer builder.deinit();
         const options: mzml.arrays.EncodeOptions = .{
             .pipeline = pipeline,
@@ -2144,13 +2110,13 @@ fn writingPeak(header: *const mzml.model.Header, values: []const f64, pipeline: 
             defer file.close(std.testing.io);
             var buffer: [16 * 1024]u8 = undefined;
             var sink = file.writer(std.testing.io, &buffer);
-            var writer = try mzml.Writer.initFile(allocator, &sink, .{}, .{});
+            var writer = try mzml.Writer.initFile(allocator, &sink, .{});
             defer writer.deinit();
             try writeStreamedRecord(&writer, header.*, record.node, &.{array.payload});
             try sink.interface.flush();
         } else {
             var sink: std.Io.Writer.Discarding = .init(&.{});
-            var writer = try mzml.Writer.initIndexed(allocator, &sink.writer, .{}, .{});
+            var writer = try mzml.Writer.initIndexed(allocator, &sink.writer, .{});
             defer writer.deinit();
             try writeStreamedRecord(&writer, header.*, record.node, &.{array.payload});
         }
@@ -2198,7 +2164,7 @@ fn writtenArraysReadBack(header: *const mzml.model.Header, draws: support.Draws)
     } else null;
     var encoder = mzml.arrays.Encoder.init(allocator, .fast);
     defer encoder.deinit();
-    var builder = mzml.Builder.init(allocator, .{});
+    var builder = mzml.Builder.init(allocator);
     defer builder.deinit();
     const options: mzml.arrays.EncodeOptions = .{ .pipeline = pipeline, .fixed_point = fixed_point };
     const first = builder.prepareArray(f64, doubles[0..count], .{
@@ -2219,7 +2185,7 @@ fn writtenArraysReadBack(header: *const mzml.model.Header, draws: support.Draws)
     var stream: std.Io.Writer.Allocating = .init(allocator);
     defer stream.deinit();
     {
-        var writer = try mzml.Writer.initIndexed(allocator, &stream.writer, .{}, .{});
+        var writer = try mzml.Writer.initIndexed(allocator, &stream.writer, .{});
         defer writer.deinit();
         writeStreamedRecord(&writer, header.*, record.node, &.{ first.payload, second.payload }) catch |err| switch (err) {
             error.ValueOutOfRange, error.InvalidValue => return,
@@ -2256,7 +2222,7 @@ test "[failure] - [mzML streamed writing]: Numpress value errors write nothing t
     const header = try source_reader.readHeader();
     var encoder = mzml.arrays.Encoder.init(allocator, .fast);
     defer encoder.deinit();
-    var builder = mzml.Builder.init(allocator, .{});
+    var builder = mzml.Builder.init(allocator);
     defer builder.deinit();
     const values = [_]f64{ 1, 2, -3, 4 };
     for ([_]mzml.arrays.Pipeline{ .pic, .pic_zlib }) |pipeline| {
@@ -2268,7 +2234,7 @@ test "[failure] - [mzML streamed writing]: Numpress value errors write nothing t
         const record = try builder.record(.spectrum, "scan=1", 0, values.len, &.{}, &.{}, &.{prepared.array});
         var stream: std.Io.Writer.Allocating = .init(allocator);
         defer stream.deinit();
-        var writer = try mzml.Writer.init(allocator, &stream.writer, .{});
+        var writer = mzml.Writer.init(allocator, &stream.writer);
         defer writer.deinit();
         try writer.writeHeader(header.*);
         try writer.beginList(.spectrum_list, 1, "dp");
@@ -2285,7 +2251,7 @@ test "[failure] - [mzML streamed writing]: Numpress value errors write nothing t
         defer file.deinit();
         var buffer: [4096]u8 = undefined;
         var sink = file.handle.writer(std.testing.io, &buffer);
-        var file_writer = try mzml.Writer.initFile(allocator, &sink, .{}, null);
+        var file_writer = try mzml.Writer.initFile(allocator, &sink, null);
         defer file_writer.deinit();
         try file_writer.writeHeader(header.*);
         try file_writer.beginList(.spectrum_list, 1, "dp");
@@ -2318,7 +2284,7 @@ test "[failure] - [mzML streamed writing]: an output failure while a source stre
     node.attributes = attributes;
     var bytes: [8192]u8 = undefined;
     var sink = std.Io.Writer.fixed(&bytes);
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink);
     defer writer.deinit();
     try writer.writeHeader(header.*);
     try writer.beginList(.spectrum_list, 1, "dp");
@@ -2331,52 +2297,6 @@ test "[failure] - [mzML streamed writing]: an output failure while a source stre
     try std.testing.expectError(error.FailedState, writer.endList());
 }
 
-test "[failure] - [mzML streamed writing]: the text limit stops streams first and files after the text" {
-    const allocator = std.testing.allocator;
-    var input = std.Io.Reader.fixed(support.DOCUMENT);
-    var source_reader = try mzml.StreamReader.init(allocator, &input, .{});
-    defer source_reader.deinit();
-    const header = try source_reader.readHeader();
-    var encoder = mzml.arrays.Encoder.init(allocator, .fast);
-    defer encoder.deinit();
-    var builder = mzml.Builder.init(allocator, .{});
-    defer builder.deinit();
-    const values = [_]f64{ 1, 2, 3, 4 };
-    const prepared = try builder.prepareArray(f64, &values, .{
-        .cv_ref = "MS",
-        .encoding = .{ .pipeline = .pic },
-        .role = .{ .cv_ref = "MS", .accession = mzml.model.Terms.INTENSITY_ARRAY, .name = "intensity array" },
-    }, &encoder);
-    const record = try builder.record(.spectrum, "scan=1", 0, values.len, &.{}, &.{}, &.{prepared.array});
-    const limits: mzml.Writer.Limits = .{ .text_bytes = 3 };
-
-    var stream: std.Io.Writer.Allocating = .init(allocator);
-    defer stream.deinit();
-    var writer = try mzml.Writer.init(allocator, &stream.writer, limits);
-    defer writer.deinit();
-    try writer.writeHeader(header.*);
-    try writer.beginList(.spectrum_list, 1, "dp");
-    const before = writer.outputPosition();
-    try std.testing.expectError(error.LimitExceeded, writer.writeRecordWithArrays(record.node, &.{prepared.payload}));
-    try std.testing.expectEqual(before, writer.outputPosition());
-    try std.testing.expectEqual(.text_bytes, writer.diagnostic().?.detail.limit.name);
-    try std.testing.expectEqual(.array, writer.diagnostic().?.stage);
-
-    var file = try support.TempFile.init("");
-    defer file.deinit();
-    var buffer: [4096]u8 = undefined;
-    var sink = file.handle.writer(std.testing.io, &buffer);
-    var file_writer = try mzml.Writer.initFile(allocator, &sink, limits, null);
-    defer file_writer.deinit();
-    try file_writer.writeHeader(header.*);
-    try file_writer.beginList(.spectrum_list, 1, "dp");
-    const file_before = file_writer.outputPosition().?;
-    try std.testing.expectError(error.LimitExceeded, file_writer.writeRecordWithArrays(record.node, &.{prepared.payload}));
-    try std.testing.expect(file_writer.outputPosition().? > file_before);
-    try std.testing.expectEqual(.text_bytes, file_writer.diagnostic().?.detail.limit.name);
-    try std.testing.expectError(error.FailedState, file_writer.finish());
-}
-
 test "[failure] - [mzML file writer]: refuses to patch after others wrote to the file writer" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
@@ -2385,7 +2305,7 @@ test "[failure] - [mzML file writer]: refuses to patch after others wrote to the
         defer file.close(std.testing.io);
         var buffer: [8192]u8 = undefined;
         var sink = file.writer(std.testing.io, buffer[0..buffer_size]);
-        var writer = try mzml.Writer.initFile(std.testing.allocator, &sink, .{}, null);
+        var writer = try mzml.Writer.initFile(std.testing.allocator, &sink, null);
         defer writer.deinit();
         var input = std.Io.Reader.fixed(support.DOCUMENT);
         var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
@@ -2424,7 +2344,7 @@ test "[failure] - [mzML writer]: rejects metadata that shares memory with its ou
     }
     var grown: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer grown.deinit();
-    var writer = try mzml.Writer.initIndexed(std.testing.allocator, &grown.writer, .{}, .{});
+    var writer = try mzml.Writer.initIndexed(std.testing.allocator, &grown.writer, .{});
     defer writer.deinit();
     try writer.writeHeader(header.*);
     try writer.beginList(.spectrum_list, 1, "dp");
@@ -2459,7 +2379,7 @@ test "[failure] - [mzML writer]: a sink cannot reenter the writer that drains in
     var input = std.Io.Reader.fixed(support.DOCUMENT);
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
     defer reader.deinit();
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink.interface, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink.interface);
     defer writer.deinit();
     var hook: Hook = .{ .target = &writer };
     sink.context = &hook;
@@ -2485,7 +2405,7 @@ test "[failure] - [mzML writer]: refuses a wire whose encoder slot a reset freed
     encoder.reset();
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    var writer = try mzml.Writer.init(std.testing.allocator, &output.writer, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &output.writer);
     defer writer.deinit();
     try writer.writeHeader(header.*);
     try writer.beginList(.spectrum_list, 1, "dp");
@@ -2505,7 +2425,7 @@ test "[failure] - [mzML writer]: rejects node arrays that live in its output buf
     const record = (try reader.nextRecord()).?;
     var output: [8192]u8 align(@alignOf(mzml.model.Attribute)) = undefined;
     var sink = std.Io.Writer.fixed(&output);
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink);
     defer writer.deinit();
     try writer.writeHeader(header.*);
     try writer.beginList(.spectrum_list, 1, "dp");
@@ -2533,14 +2453,13 @@ test "[integration] - [mzML writer]: writes empty generated values and indexedmz
         var input = std.Io.Reader.fixed(support.DOCUMENT);
         var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
         defer reader.deinit();
-        var builder = mzml.Builder.init(std.testing.allocator, .{});
+        var builder = mzml.Builder.init(std.testing.allocator);
         defer builder.deinit();
         var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
         defer encoder.deinit();
         var writer = try mzml.Writer.initIndexed(
             std.testing.allocator,
             &sink.writer,
-            .{},
             .{ .wrapper_attributes = if (requested) &wrapper else &.{} },
         );
         defer writer.deinit();
@@ -2577,12 +2496,11 @@ test "[integration] - [mzML writer]: writes empty generated values and indexedmz
     var sink: std.Io.Writer.Discarding = .init(&.{});
     try std.testing.expectError(
         error.InvalidOptions,
-        mzml.Writer.initIndexed(std.testing.allocator, &sink.writer, .{}, .{ .wrapper_attributes = &.{.{ .name = "version", .value = "1" }} }),
+        mzml.Writer.initIndexed(std.testing.allocator, &sink.writer, .{ .wrapper_attributes = &.{.{ .name = "version", .value = "1" }} }),
     );
     var writer = try mzml.Writer.initIndexed(
         std.testing.allocator,
         &sink.writer,
-        .{},
         .{ .wrapper_attributes = &.{.{ .name = "q:x", .value = "1", .namespace_uri = "urn:q" }} },
     );
     defer writer.deinit();
@@ -2600,7 +2518,7 @@ test "[failure] - [mzML writing]: refuses a payload whose value count differs fr
     for ([_][2][]const f64{ .{ &three, &one }, .{ &one, &three } }, 0..) |values, position| {
         var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sink.deinit();
-        var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+        var writer = mzml.Writer.init(std.testing.allocator, &sink.writer);
         defer writer.deinit();
         try writer.writeHeader(header.*);
         try writer.beginList(.spectrum_list, 1, "dp");
@@ -2620,25 +2538,9 @@ test "[failure] - [mzML writing]: refuses a payload whose value count differs fr
     }
 }
 
-test "[failure] - [mzML writing]: counts parameters against the nodes limit, and checks a directly built stream's options" {
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+test "[failure] - [mzML writing]: checks a directly built stream's options" {
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
-    var params: [50]mzml.cv.Entry = undefined;
-    for (&params) |*entry| entry.* = .{ .user = .{ .name = "note", .value = "x" } };
-    const record = try builder.record(.spectrum, "scan=1", 0, 0, &params, &.{}, &.{});
-    var input = std.Io.Reader.fixed(support.DOCUMENT);
-    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
-    defer reader.deinit();
-    const header = try reader.readHeader();
-    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer sink.deinit();
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{ .nodes = 40 });
-    defer writer.deinit();
-    try writer.writeHeader(header.*);
-    try writer.beginList(.spectrum_list, 1, "dp");
-    try std.testing.expectError(error.LimitExceeded, writer.writeRecord(record.node));
-    try std.testing.expectEqual(mzml.Diagnostic.Limit.nodes, writer.diagnostic().?.detail.limit.name);
-
     var values: [4]f64 = .{ 1, 2, 3, 4 };
     streamValues(&values);
     var pieces: Pieces = .{ .values = &values, .step = 2 };
@@ -2648,7 +2550,7 @@ test "[failure] - [mzML writing]: counts parameters against the nodes limit, and
     const streamed = try builder.record(.spectrum, "scan=2", 0, values.len, &.{}, &.{}, &.{array.array});
     var stream_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer stream_sink.deinit();
-    var stream_writer = try mzml.Writer.init(std.testing.allocator, &stream_sink.writer, .{});
+    var stream_writer = mzml.Writer.init(std.testing.allocator, &stream_sink.writer);
     defer stream_writer.deinit();
     const outcome = try failStreamRecord(&stream_writer, &stream_sink, streamed.node, &.{payload});
     try std.testing.expectEqual(error.UnexpectedFixedPoint, outcome.err);
@@ -2678,7 +2580,7 @@ test "[failure] - [mzML writing]: refuses XML that a reader would take for the r
         if (place == .run) header.run.content = &content;
         var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sink.deinit();
-        var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+        var writer = mzml.Writer.init(std.testing.allocator, &sink.writer);
         defer writer.deinit();
         const result = written: {
             writer.writeHeader(header) catch |err| break :written err;
@@ -2705,7 +2607,7 @@ test "[failure] - [mzML writing]: refuses a parameter group without an ID, writi
     header.document.children = &.{.{ .kind = .referenceable_param_group_list, .children = &.{.{ .kind = .referenceable_param_group }} }};
     var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink.writer);
     defer writer.deinit();
     try std.testing.expectError(error.MissingAttribute, writer.writeHeader(header));
     const report = writer.diagnostic().?;

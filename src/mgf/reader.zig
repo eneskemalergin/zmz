@@ -1,6 +1,6 @@
 //! Reads MGF forward: the header, which is every line before the first `BEGIN IONS`, then each
 //! block with the lines before it, then the trailer. Every byte is kept, and memory is the largest
-//! block and the header, within `Limits`.
+//! block and the header. A block holds less than 4 GiB, since its positions are 32-bit numbers.
 //!
 //! A marker out of place is `InvalidStructure`, an input that ends inside a block
 //! `TruncatedSource`, and one in UTF-16, UTF-32, or gzip `UnsupportedEncoding`. The first error is
@@ -14,15 +14,7 @@ const Diagnostic = @import("diagnostic.zig");
 
 const Reader = @This();
 
-pub const Limits = struct {
-    line_bytes: usize = 1024 * 1024,
-    block_bytes: usize = 256 * 1024 * 1024,
-    lines: usize = 16_000_000,
-    header_bytes: usize = 64 * 1024 * 1024,
-};
-
 pub const Options = struct {
-    limits: Limits = .{},
     gzip: ?*zlib.gzip.Decompressor = null,
 };
 
@@ -80,16 +72,11 @@ pending: ?usize = null,
 pending_cr: bool = false,
 failure: ?Diagnostic = null,
 active: bool = false,
-
-const MAX_LINE_BYTES = 1 << 30;
+longest_block: usize = std.math.maxInt(u32),
 
 pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader, options: Options) error{InvalidOptions}!Reader {
-    const limits = options.limits;
-    if (limits.block_bytes > std.math.maxInt(u32) or limits.header_bytes > std.math.maxInt(u32) or
-        limits.line_bytes > MAX_LINE_BYTES or limits.lines > std.math.maxInt(u32) or limits.line_bytes == 0 or
-        limits.lines == 0) return error.InvalidOptions;
-    const gzip = zlib.gzip.Decompressor.behind(input, options.gzip);
-    return .{ .allocator = allocator, .input = input, .options = .{ .limits = limits, .gzip = gzip } };
+    if (input.buffer.len == 0 and input.vtable != std.Io.Reader.ending.vtable) return error.InvalidOptions;
+    return .{ .allocator = allocator, .input = input, .options = .{ .gzip = zlib.gzip.Decompressor.behind(input, options.gzip) } };
 }
 
 pub fn deinit(self: *Reader) void {
@@ -181,7 +168,6 @@ fn run(self: *Reader, start_which: Which) Error!bool {
             const at = found orelse break;
             if (available[at] == '\r' and at + 1 == available.len) break;
             const end: usize = if (available[at] == '\r' and available[at + 1] == '\n') at + 2 else at + 1;
-            if (end - position > self.options.limits.line_bytes) return self.lineLimit(end - position);
             const part = self.partOf(which);
             const line = self.rawLine(available[position..at], part.bytes.items.len + position, end - position);
             if (which == .head and Block.classify(stripBom(line).text, false) == .begin) {
@@ -191,7 +177,7 @@ fn run(self: *Reader, start_which: Which) Error!bool {
                 self.input.toss(end);
                 return true;
             }
-            try self.checkBudget(which, part.bytes.items.len + end, line.number, line.input_offset);
+            try self.checkLength(part.bytes.items.len + end, line.number, line.input_offset);
             self.advance(end - position);
             const stop = try self.handle(&which, line);
             position = end;
@@ -201,12 +187,10 @@ fn run(self: *Reader, start_which: Which) Error!bool {
                 return true;
             }
         }
-        try self.checkBudget(which, self.partOf(which).bytes.items.len + position, self.line_number, self.offset);
+        try self.checkLength(self.partOf(which).bytes.items.len + position, self.line_number, self.offset);
         try self.copy(which, available[0..position]);
         if (position < available.len) {
-            const part = self.partOf(which);
-            if (available.len - position > self.options.limits.line_bytes) return self.lineLimit(available.len - position);
-            self.pending = part.bytes.items.len;
+            self.pending = self.partOf(which).bytes.items.len;
             try self.copy(which, available[position..]);
             self.pending_cr = available[available.len - 1] == '\r';
         }
@@ -215,11 +199,10 @@ fn run(self: *Reader, start_which: Which) Error!bool {
 }
 
 fn addPeaks(self: *Reader, available: []const u8, position: usize) usize {
-    const limits = self.options.limits;
     const part = &self.current;
-    const room = limits.block_bytes -| part.bytes.items.len;
+    const room = self.longest_block - part.bytes.items.len;
     if (position >= room) return position;
-    const peaks = Block.peakRun(available[0..@min(available.len, room)], position, limits.line_bytes, limits.lines - part.builder.lines);
+    const peaks = Block.peakRun(available[0..@min(available.len, room)], position);
     const start = part.bytes.items.len + position;
     part.builder.addPeaks(@intCast(peaks.lines), @intCast(start), @intCast(start + (peaks.end - position)));
     self.line_number += peaks.lines;
@@ -271,13 +254,14 @@ fn continuePending(self: *Reader, which: Which) Error!Continued {
 
 fn checkPending(self: *Reader, which: Which, line: RawLine) Error!void {
     if (which == .head and Block.classify(stripBom(line).text, false) == .begin) return;
-    try self.checkBudget(which, self.partOf(which).bytes.items.len, line.number, line.input_offset);
+    try self.checkLength(self.partOf(which).bytes.items.len, line.number, line.input_offset);
 }
 
+const MARKER_ROOM = 64;
+
 fn extendPending(self: *Reader, which: Which, available: []const u8, take: usize) Error!void {
-    const part = self.partOf(which);
-    const line_len = part.bytes.items.len - self.pending.? + take;
-    if (line_len > self.options.limits.line_bytes) return self.lineLimit(line_len);
+    const held = self.partOf(which).bytes.items.len;
+    if (held - self.pending.? > MARKER_ROOM) try self.checkLength(held, self.line_number, self.offset);
     try self.copy(which, available[0..take]);
     self.input.toss(take);
 }
@@ -358,8 +342,6 @@ fn addLine(self: *Reader, part: *Part, raw: RawLine) Error!Block.Kind {
         std.mem.startsWith(u8, raw.text, "\x00\x00\xFE\xFF") or std.mem.startsWith(u8, raw.text, "\x1f\x8b")))
         return self.fail(error.UnsupportedEncoding, 1, 0, .none);
     const line = stripBom(raw);
-    const limit = self.options.limits.lines;
-    if (part.builder.lines == limit) return self.limitError(.lines, limit, limit + 1, raw.number, raw.input_offset);
     const text_start = raw.part_start + (raw.text.len - line.text.len);
     return part.builder.add(self.allocator, &part.params, line.text, @intCast(text_start), @intCast(raw.line_end));
 }
@@ -368,18 +350,9 @@ fn copy(self: *Reader, which: Which, bytes: []const u8) Error!void {
     try self.partOf(which).bytes.appendSlice(self.allocator, bytes);
 }
 
-fn checkBudget(self: *Reader, which: Which, needed: usize, line: u64, offset: u64) Error!void {
-    const name: Diagnostic.Limit = if (which == .head) .header_bytes else .block_bytes;
-    const maximum = if (which == .head) self.options.limits.header_bytes else self.options.limits.block_bytes;
-    if (needed > maximum) return self.limitError(name, maximum, needed, line, offset);
-}
-
-fn lineLimit(self: *Reader, needed: usize) Error {
-    return self.limitError(.line_bytes, self.options.limits.line_bytes, needed, self.line_number, self.offset);
-}
-
-fn limitError(self: *Reader, name: Diagnostic.Limit, maximum: usize, needed: usize, line: u64, offset: u64) Error {
-    return self.fail(error.LimitExceeded, line, offset, .{ .limit = .{ .name = name, .maximum = maximum, .needed = needed } });
+fn checkLength(self: *Reader, needed: usize, line: u64, offset: u64) Error!void {
+    if (needed > self.longest_block)
+        return self.fail(error.LimitExceeded, line, offset, .{ .limit = .{ .name = .block_bytes, .maximum = self.longest_block } });
 }
 
 fn advance(self: *Reader, bytes: usize) void {

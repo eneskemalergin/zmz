@@ -36,7 +36,7 @@ pub const Options = struct {
 - **`readHeader`** also opens the binary file and compares the UUIDs (`PairMismatch`). The other calls do it when you have not.
 - **`next`** returns the next record, valid until the next call, with its arrays in `output`. With null for `output` no array is read.
 - **`ibd`** is the opened binary file, null before the header is read.
-- **`options.reader`** has the limits and the `array_selector` of the document. `payload` is not used.
+- **`options.reader`** has the `array_selector` of the document. `payload` is not used.
 
 ## IndexedReader
 
@@ -84,8 +84,6 @@ pub fn diagnostic(self: *const IndexedReader) ?Diagnostic
 
 pub const Options = struct {
     uuid: enum { check, ignore } = .check,
-    records: usize = 4_000_000,
-    index_bytes: usize = 256 * 1024 * 1024,
     reader: StreamReader.Options = .{},
 };
 pub const Role = enum { mz, intensity };
@@ -132,7 +130,6 @@ pub const Options = struct {
     mode: parameters.Mode = .processed,
     checksum: Ibd.ChecksumKind = .sha1,
     uuid: ?Uuid = null,
-    limits: MzmlWriter.Limits = .{},
 };
 ```
 
@@ -284,7 +281,7 @@ pub const Detail = union(enum) {
     none,
     document: MzmlDiagnostic,
     place: struct { offset: u64, needed: u64, size: u64 },
-    limit: struct { name: Limit, maximum: u64, needed: ?u64 = null },
+    limit: struct { name: Limit, maximum: u64 },
     size: struct { expected: u64, actual: u64 },
     pair: struct { declared: ?Uuid, found: Uuid, guid_order: bool = false },
 };

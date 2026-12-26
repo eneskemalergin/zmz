@@ -25,14 +25,7 @@ pub fn trailer(self: *Reader) *Block
 pub fn diagnostic(self: *const Reader) ?Diagnostic
 
 pub const Options = struct {
-    limits: Limits = .{},
     gzip: ?*zlib.gzip.Decompressor = null,
-};
-pub const Limits = struct {
-    line_bytes: usize = 1024 * 1024,
-    block_bytes: usize = 256 * 1024 * 1024,
-    lines: usize = 16_000_000,
-    header_bytes: usize = 64 * 1024 * 1024,
 };
 ```
 
@@ -128,15 +121,10 @@ pub const Error = error{ WriteFailed, InvalidValue, InvalidState, FailedState };
 
 <!-- zig: skip interface -->
 ```zig
-pub fn build(
-    allocator: std.mem.Allocator,
-    source: Source,
-    options: Options,
-) Error!IndexedReader
+pub fn build(allocator: std.mem.Allocator, source: Source) Error!IndexedReader
 pub fn buildWithDiagnostic(
     allocator: std.mem.Allocator,
     source: Source,
-    options: Options,
     failure: *?Diagnostic,
 ) Error!IndexedReader
 pub fn deinit(self: *IndexedReader) void
@@ -154,11 +142,6 @@ pub fn byTitle(
 ) Error!?OwnedBlock
 pub fn diagnostic(self: *const IndexedReader) ?Diagnostic
 
-pub const Options = struct {
-    records: usize = 16_000_000,
-    index_bytes: usize = 1024 * 1024 * 1024,
-    limits: Reader.Limits = .{},
-};
 pub const OwnedBlock = struct {
     block: Block,
     pub fn deinit(self: *OwnedBlock) void
@@ -185,7 +168,7 @@ pub const Operation = enum { read, interpret, write, index };
 pub const Field = enum { pepmass, charge, rtinseconds, scans, peak };
 pub const Detail = union(enum) {
     none,
-    limit: struct { name: Limit, maximum: u64, needed: ?u64 = null },
+    limit: struct { name: Limit, maximum: u64 },
     field: Field,
 };
 ```

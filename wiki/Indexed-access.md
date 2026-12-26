@@ -92,7 +92,7 @@ flowchart LR
 
 <p align="center"><sub><b>Figure 2.</b> The two policies. There is no arrow from the red box to the rebuild: zmz never rescans a file on its own.</sub></p>
 
-- **`.open_embedded`** costs what the number of records costs, not the size of the file. The pointer to the index must stand in the last 64 KiB of the file (`tail_bytes`); the index itself may be longer.
+- **`.open_embedded`** costs what the number of records costs, not the size of the file. It looks for the pointer to the index at the end of the file, where the standard puts it.
 - **`.rebuild`** works for plain mzML and does not trust anything the file says about offsets: `.{ .policy = .rebuild }`.
 
 > [!IMPORTANT]

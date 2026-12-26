@@ -86,13 +86,23 @@ pub const PositionTable = struct {
     }
 
     pub noinline fn rehash(self: *PositionTable, texts: anytype) void {
-        while (true) {
-            self.takeKey();
+        self.takeKey();
+        self.refill(texts);
+    }
+
+    pub fn refill(self: *PositionTable, texts: anytype) void {
+        const positions = texts.len();
+        while (true) : (self.takeKey()) {
             @memset(self.slots[0..self.len], EMPTY);
-            for (0..texts.len()) |position| {
+            var placed: usize = 0;
+            for (0..positions) |position| {
                 const text = texts.at(position) orelse continue;
                 if (!self.place(@as(u64, self.hashOf(text)) << 32 | position)) break;
-            } else return;
+                placed += 1;
+            } else {
+                self.count = placed;
+                return;
+            }
         }
     }
 
@@ -118,6 +128,49 @@ pub const PositionTable = struct {
         std.debug.assert(self.slots[room] == EMPTY and position != std.math.maxInt(u32));
         self.slots[room] = @as(u64, hash) << 32 | position;
         self.count += 1;
+    }
+
+    pub fn insert(self: *PositionTable, text: []const u8, position: u32, context: anytype) ?u32 {
+        while (true) {
+            const hash = self.hashOf(text);
+            switch (self.search(hash, context)) {
+                .position => |held| return held,
+                .crowded => self.rehash(context),
+                .room => |room| {
+                    self.take(room, hash, position);
+                    return null;
+                },
+            }
+        }
+    }
+
+    pub fn replace(self: *PositionTable, hash: u32, position: u32, by: u32) void {
+        self.slots[self.slotOf(hash, position)] = @as(u64, hash) << 32 | by;
+    }
+
+    pub fn remove(self: *PositionTable, hash: u32, position: u32) void {
+        var hole = self.slotOf(hash, position);
+        var at = hole;
+        while (true) {
+            at = self.after(at);
+            const slot = self.slots[at];
+            if (slot == EMPTY) break;
+            if (self.distance(self.home(@intCast(slot >> 32)), at) < self.distance(hole, at)) continue;
+            self.slots[hole] = slot;
+            hole = at;
+        }
+        self.slots[hole] = EMPTY;
+        self.count -= 1;
+    }
+
+    fn slotOf(self: *const PositionTable, hash: u32, position: u32) usize {
+        var at = self.home(hash);
+        while (self.slots[at] != @as(u64, hash) << 32 | position) at = self.after(at);
+        return at;
+    }
+
+    fn distance(self: *const PositionTable, from: usize, to: usize) usize {
+        return if (to >= from) to - from else to + self.len - from;
     }
 
     fn reach(self: *const PositionTable) usize {
@@ -229,20 +282,11 @@ pub const TextTable = struct {
         try self.texts.ensureUnusedCapacity(allocator, 1);
         const context: Context = .{ .texts = self.texts.items, .text = text };
         try self.table.reserve(allocator, context);
-        while (true) {
-            const hash = self.table.hashOf(text);
-            switch (self.table.search(hash, context)) {
-                .position => |position| return .{ .position = position, .added = false },
-                .crowded => self.table.rehash(context),
-                .room => |room| {
-                    const position = std.math.cast(u32, self.texts.items.len) orelse return error.LimitExceeded;
-                    if (position == std.math.maxInt(u32)) return error.LimitExceeded;
-                    self.table.take(room, hash, position);
-                    self.texts.appendAssumeCapacity(text);
-                    return .{ .position = position, .added = true };
-                },
-            }
-        }
+        if (self.texts.items.len == std.math.maxInt(u32)) return error.LimitExceeded;
+        const position: u32 = @intCast(self.texts.items.len);
+        if (self.table.insert(text, position, context)) |held| return .{ .position = held, .added = false };
+        self.texts.appendAssumeCapacity(text);
+        return .{ .position = position, .added = true };
     }
 };
 
@@ -264,7 +308,7 @@ test "[property] - [text table]: finds what was added and nothing else, also tex
         var number: usize = 0;
         while (table.texts.items.len < 3 * REACH) : (number += 1) {
             const text = try std.fmt.allocPrint(arena.allocator(), "scan={d}", .{number});
-            if (case.chosen and first.hashOf(text) >> 22 != 0) continue;
+            if (case.chosen and first.hashOf(text) >> 26 != 0) continue;
             try std.testing.expect((try table.add(allocator, text)).added);
         }
         try std.testing.expectEqual(if (case.chosen and case.keys < MAX_KEYS) case.keys + 1 else case.keys, table.table.keys);
@@ -386,6 +430,40 @@ test "[property] - [text table]: a table whose keys would crowd once it is short
     for (texts.items, 0..) |text, position| {
         const found = table.search(table.hashOf(text), TextTable.Context{ .texts = texts.items, .text = text });
         try std.testing.expectEqual(PositionTable.Found{ .position = @intCast(position) }, found);
+    }
+}
+
+test "[property] - [text table]: keys can be removed and replaced wherever the hashes crowd" {
+    const allocator = std.testing.allocator;
+    var random = std.Random.DefaultPrng.init(23);
+    for ([_][2]u32{ .{ 0, std.math.maxInt(u32) }, .{ 0xff00_0000, 0xffff_ffff }, .{ 0, 0x00ff_ffff } }) |range| {
+        var table: PositionTable = .{};
+        defer table.deinit(allocator);
+        var held: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty;
+        defer held.deinit(allocator);
+        for (0..6000) |step| {
+            const position: u32 = @intCast(step);
+            if (held.count() > 300 or (held.count() != 0 and random.random().uintLessThan(u8, 5) < 2)) {
+                const at = random.random().uintLessThan(usize, held.count());
+                const key = held.keys()[at];
+                if (random.random().boolean()) {
+                    table.replace(held.values()[at], key, position);
+                    try held.put(allocator, position, held.values()[at]);
+                } else table.remove(held.values()[at], key);
+                _ = held.swapRemove(key);
+            } else {
+                const hash = random.random().intRangeAtMost(u32, range[0], range[1]);
+                try table.reserve(allocator, Numbered{});
+                table.take(table.search(hash, Numbered{ .wanted = position }).room, hash, position);
+                try held.put(allocator, position, hash);
+            }
+            try std.testing.expectEqual(held.count(), table.count);
+        }
+        var full: usize = 0;
+        for (table.slots[0..table.len]) |slot| full += @intFromBool(slot != PositionTable.EMPTY);
+        try std.testing.expectEqual(held.count(), full);
+        for (held.keys(), held.values()) |position, hash|
+            try std.testing.expectEqual(PositionTable.Found{ .position = position }, table.search(hash, Numbered{ .wanted = position }));
     }
 }
 

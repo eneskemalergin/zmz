@@ -19,10 +19,10 @@ pub fn main(init: std.process.Init) !void {
     defer file.close(init.io);
     var output_buffer: [64 * 1024]u8 = undefined;
     var output = file.writer(init.io, &output_buffer);
-    var writer = try mzml.Writer.initFile(init.gpa, &output, .{}, if (indexed) .{} else null);
+    var writer = try mzml.Writer.initFile(init.gpa, &output, if (indexed) .{} else null);
     defer writer.deinit();
     errdefer if (writer.diagnostic()) |report| std.debug.print("{s}: {f}\n", .{ args[1], report });
-    var builder = mzml.Builder.init(init.gpa, .{});
+    var builder = mzml.Builder.init(init.gpa);
     defer builder.deinit();
     try writer.writeHeader(try makeHeader(&builder));
     builder.reset();

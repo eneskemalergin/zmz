@@ -221,7 +221,7 @@ fn readGeneratedPair(context: Context, draws: Draws) anyerror!void {
     var input = std.Io.Reader.fixed(pair.document.items);
     var reader = try imzml.Reader.init(std.testing.allocator, &input, .{ .bytes = ibd }, options);
     defer reader.deinit();
-    var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{ .array_bytes = 1 << 20 });
+    var decoded = mzml.DecodedArrays.init(std.testing.allocator, .{});
     defer decoded.deinit();
 
     const header_failure: ?anyerror = if (size < 16)

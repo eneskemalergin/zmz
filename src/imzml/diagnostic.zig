@@ -21,7 +21,7 @@ pub const Detail = union(enum) {
     none,
     document: MzmlDiagnostic,
     place: struct { offset: u64, needed: u64, size: u64 },
-    limit: struct { name: Limit, maximum: u64, needed: ?u64 = null },
+    limit: struct { name: Limit, maximum: u64 },
     size: struct { expected: u64, actual: u64 },
     pair: struct { declared: ?Uuid, found: Uuid, guid_order: bool = false },
 };
@@ -53,7 +53,7 @@ pub fn ofDocument(report: MzmlDiagnostic, operation: Operation) Diagnostic {
 
 pub fn ofDetail(detail: MzmlDiagnostic.Detail) Detail {
     return switch (detail) {
-        .limit => |limit| .{ .limit = .{ .name = limit.name, .maximum = limit.maximum, .needed = limit.needed } },
+        .limit => |limit| .{ .limit = .{ .name = limit.name, .maximum = limit.maximum } },
         .size => |size| .{ .size = .{ .expected = size.expected, .actual = size.actual } },
         else => .none,
     };
@@ -75,10 +75,7 @@ pub fn format(self: Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void
         .none => {},
         .document => |report| try writer.print("; document: {f}", .{report}),
         .place => |place| try writer.print("; offset={d}; needed={d}; file_size={d}", .{ place.offset, place.needed, place.size }),
-        .limit => |limit| {
-            try writer.print("; limit={s}; maximum={d}", .{ @tagName(limit.name), limit.maximum });
-            if (limit.needed) |needed| try writer.print("; needed={d}", .{needed});
-        },
+        .limit => |limit| try writer.print("; limit={s}; maximum={d}", .{ @tagName(limit.name), limit.maximum }),
         .size => |size| try writer.print("; expected={d}; actual={d}; unit=bytes", .{ size.expected, size.actual }),
         .pair => |pair| {
             if (pair.declared) |declared| try writer.print("; declared={f}", .{declared}) else try writer.writeAll("; declared=none");

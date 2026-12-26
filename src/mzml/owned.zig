@@ -10,10 +10,6 @@ const schema = @import("schema.zig");
 const Arena = @import("internal/arena.zig");
 const copy = @import("internal/owned_copy.zig");
 
-pub const Limits = struct {
-    bytes: usize = 256 * 1024 * 1024,
-};
-
 pub const Error = copy.HeaderError;
 pub const RecordError = copy.Error;
 
@@ -28,10 +24,10 @@ fn Owned(comptime T: type, comptime Failure: type, comptime copyValue: fn (*copy
         arena: Arena,
         value: T,
 
-        pub fn init(allocator: std.mem.Allocator, source: T, limits: Limits) Failure!@This() {
+        pub fn init(allocator: std.mem.Allocator, source: T) Failure!@This() {
             var arena: Arena = .init(allocator);
             errdefer arena.deinit();
-            var copier: copy.Copier = .{ .arena = &arena, .remaining = limits.bytes };
+            var copier: copy.Copier = .{ .arena = &arena };
             const value = try copyValue(&copier, source);
             return .{ .arena = arena, .value = value };
         }

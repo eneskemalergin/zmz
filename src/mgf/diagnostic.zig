@@ -11,21 +11,13 @@ pub const Id = diagnostic_id.Id;
 
 pub const Operation = enum { read, interpret, write, index };
 
-pub const Limit = enum {
-    line_bytes,
-    block_bytes,
-    lines,
-    header_bytes,
-    records,
-    index_bytes,
-    decompressed_bytes,
-};
+pub const Limit = enum { block_bytes, records, decompressed_bytes };
 
 pub const Field = enum { pepmass, charge, rtinseconds, scans, peak };
 
 pub const Detail = union(enum) {
     none,
-    limit: struct { name: Limit, maximum: u64, needed: ?u64 = null },
+    limit: struct { name: Limit, maximum: u64 },
     field: Field,
 };
 
@@ -79,10 +71,7 @@ pub fn format(self: Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void
     if (self.offset) |offset| try writer.print("; input_byte={d}", .{offset});
     switch (self.detail) {
         .none => {},
-        .limit => |limit| {
-            try writer.print("; limit={s}; maximum={d}", .{ @tagName(limit.name), limit.maximum });
-            if (limit.needed) |needed| try writer.print("; needed={d}", .{needed});
-        },
+        .limit => |limit| try writer.print("; limit={s}; maximum={d}", .{ @tagName(limit.name), limit.maximum }),
         .field => |field| try writer.print("; field={s}", .{@tagName(field)}),
     }
 }

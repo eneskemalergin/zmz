@@ -29,11 +29,6 @@ test "[integration] - [mzML indexed lookup]: crosses file refills with UTF-16 an
                 for ([_]mzml.IndexedReader.Source{ .{ .bytes = encoded }, file.source() }) |indexed_source| {
                     var index = try mzml.IndexedReader.build(allocator, indexed_source, .{ .policy = .rebuild, .reader = .{ .payload = payload } });
                     defer index.deinit();
-                    const span: usize = @intCast(index.entryAt(0).?.end - index.entryAt(0).?.start);
-                    index.options.record_span_bytes = span - 1;
-                    try std.testing.expectError(error.LimitExceeded, index.at(allocator, .spectrum, 0));
-                    try std.testing.expectEqual(.record_span_bytes, index.diagnostic().?.detail.limit.name);
-                    index.options.record_span_bytes = span;
                     var record = (try index.byId(allocator, expected.id)).?;
                     defer record.deinit();
                     try std.testing.expectEqualDeep(expected, record.value);
@@ -65,9 +60,6 @@ test "[integration] - [mzML index]: opens indented encoded targets and restores 
                 const document = try support.indentedDocument(allocator, endian, padded, spectra);
                 defer allocator.free(document.bytes);
                 const bytes = document.bytes;
-                const spectrum_start = document.spectrum_start;
-                const chromatogram_start = document.chromatogram_start;
-                const index_start = document.index_start;
                 var file = try support.TempFile.init(bytes);
                 defer file.deinit();
                 for ([_]mzml.IndexedReader.Source{ .{ .bytes = bytes }, file.source() }) |indexed_source| {
@@ -91,14 +83,6 @@ test "[integration] - [mzML index]: opens indented encoded targets and restores 
                         defer decoded.deinit();
                         try support.expectDecodedRecord(actual.value, opened.header().groups, decoded.value, &output);
                     }
-                    if (spectra != 0) try support.expectBuildLimit(indexed_source, .{
-                        .policy = .open_embedded,
-                        .record_span_bytes = chromatogram_start - spectrum_start - 1,
-                    }, .record_span_bytes);
-                    try support.expectBuildLimit(indexed_source, .{
-                        .policy = .open_embedded,
-                        .index_bytes = bytes.len - index_start - 1,
-                    }, .index_bytes);
                 }
             }
         }
