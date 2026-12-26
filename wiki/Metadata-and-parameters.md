@@ -188,7 +188,7 @@ fn printParameters(node: mzml.model.Node, groups: []const mzml.cv.Group) !void {
 A unit does not promise a number. The term that names an array, such as "m/z array", carries the unit of the array's numbers and has no value of its own, so a program that parses every parameter with a unit will stop at a perfectly good file.
 
 > [!TIP]
-> Expanding groups has a fixed budget of 1,000,000 steps, so a file with a huge group and many references to it cannot stall a program. Passing it is `ExpansionLimit`.
+> A group can hold any number of parameters. The helpers find a term in a large one without walking through it, however many elements refer to it. `EffectiveIterator` visits every parameter each time.
 
 ## The tree underneath
 

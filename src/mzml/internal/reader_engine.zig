@@ -32,7 +32,6 @@ pub const Limits = struct {
     record_bytes: usize = 256 * 1024 * 1024,
     nodes: usize = 100_000,
     list_entries: usize = 100_000,
-    group_params: usize = 1_000,
     binary_text_bytes: usize = 256 * 1024 * 1024,
 };
 
@@ -296,9 +295,8 @@ fn readHeaderInner(self: *Engine) Error!void {
     const group_nodes = if (document.child(.referenceable_param_group_list)) |list| list.children else &.{};
     const groups = try self.header_store.alloc(cv.Group, group_nodes.len);
     for (group_nodes, groups) |node, *group| {
-        if (node.params.len > self.options.limits.group_params)
-            return try self.limitError(.metadata, .group_params, self.options.limits.group_params, null);
-        group.* = .{ .id = node.attribute("id") orelse return error.MissingAttribute, .entries = node.params };
+        const id = node.attribute("id") orelse return error.MissingAttribute;
+        group.* = try .init(self.header_store.arena.allocator(), id, node.params);
     }
     self.header = .{ .document = document, .run = run, .namespace_uri = self.cursor.mzml_namespace, .groups = groups, .indexed = indexed };
     self.header_ready = true;
@@ -954,8 +952,10 @@ noinline fn checkLateParams(self: *Engine, array: *const model.Node, run_start: 
         _ = first.add(array.params[0..run_start], groups) catch {};
         break :before first;
     };
-    _ = terms.add(array.params[run_start..], groups) catch |err| return try self.arrayError(err);
-    self.decoded_arrays.?.setRole(model.arrayRole(array.*, groups) catch |err| return try self.arrayError(err));
+    var run = array.*;
+    run.params = array.params[run_start..];
+    _ = terms.add(run.params, groups) catch |err| return try self.arrayError(err);
+    self.decoded_arrays.?.addRole(model.arrayRole(run, groups) catch |err| return try self.arrayError(err));
     return terms;
 }
 

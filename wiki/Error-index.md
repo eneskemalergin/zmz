@@ -68,7 +68,6 @@ Most of these come from the metadata helpers, and are about one value and not th
 
 ## A limit was reached
 
-- **`ExpansionLimit`** (ZMZ0002): expanding one node's parameter groups took more than 1,000,000 steps. No instrument writes such a file.
 - **`LengthOverflow`** (ZMZ0016): a length that does not fit this machine's integers.
 - **`LimitExceeded`** (ZMZ0002): the file needs more than a limit allows. The report names the limit, its maximum, and often what was needed. Raise that one in the options if you trust the file ([Limits and safety](Limits-and-safety)). When the ID is ZMZ0016, there is no limit to raise: an offset or a size is too large to represent.
 - **`OutOfMemory`** (ZMZ0001): the allocator you passed gave no more.

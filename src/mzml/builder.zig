@@ -288,7 +288,7 @@ pub fn reencoding(self: *Builder, source: model.Header, targets: []const model.E
             node_copy.attributes = attributes;
             node_copy.params = params;
             nodes[next] = node_copy;
-            groups[next] = .{ .id = id, .entries = params };
+            groups[next] = try .init(self.arena.allocator(), id, params);
             replacements[next - source_groups.len] = .{ .source_id = group.id, .encoding = key, .id = id };
             next += 1;
         };
@@ -468,22 +468,34 @@ fn addExtraGroupIds(
     }
 }
 
-fn changedGroupEncoding(entries: []const cv.Entry, target: model.Encoding) ?GroupEncoding {
-    var result: GroupEncoding = .{};
-    var changed = false;
-    for (entries) |entry| {
-        if (entry != .cv) continue;
-        const accession = entry.cv.accession orelse continue;
+const GroupChange = struct {
+    encoding: GroupEncoding = .{},
+    changed: bool = false,
+
+    fn add(self: *GroupChange, accession: cv.Accession, target: model.Encoding) void {
         if (encoding.primitiveFromAccession(accession.raw)) |primitive| {
-            result.primitive = target.primitive;
-            changed = changed or primitive != target.primitive;
+            self.encoding.primitive = target.primitive;
+            self.changed = self.changed or primitive != target.primitive;
         }
         if (encoding.codecFromAccession(accession.raw)) |pipeline| {
-            result.pipeline = target.pipeline;
-            changed = changed or pipeline != target.pipeline;
+            self.encoding.pipeline = target.pipeline;
+            self.changed = self.changed or pipeline != target.pipeline;
         }
     }
-    return if (changed) result else null;
+
+    fn key(self: *const GroupChange) ?GroupEncoding {
+        return if (self.changed) self.encoding else null;
+    }
+};
+
+const ARRAY_TERMS = encoding.KNOWN ++ [_][]const u8{
+    model.Terms.MZ_ARRAY.raw, model.Terms.INTENSITY_ARRAY.raw, model.Terms.TIME_ARRAY.raw,
+};
+
+fn changedGroupEncoding(entries: []const cv.Entry, target: model.Encoding) ?GroupEncoding {
+    var change: GroupChange = .{};
+    for (entries) |*entry| if (entry.* == .cv) if (entry.cv.accession) |accession| change.add(accession, target);
+    return change.key();
 }
 
 fn groupReplacement(entries: []const cv.Entry, targets: []const model.Encoding, position: usize) ?GroupEncoding {
@@ -531,13 +543,18 @@ fn reencodedParams(
     limit: usize,
 ) ReencodedArrayError!ParamCount {
     var result: ParamCount = .{};
-    var work: usize = cv.EXPANSION_WORK;
     for (params, 0..) |entry, position| {
         if (entry == .group_ref and (entry.group_ref.xml != null or replacements != null)) {
             const id = entry.group_ref.ref orelse return error.MissingGroup;
-            const entries = try cv.referencedGroup(entry.group_ref, groups, &work);
+            var change: GroupChange = .{};
+            var members: cv.ParamIterator(ARRAY_TERMS) = .{ .entries = params[position..][0..1], .groups = groups };
+            while (try members.next()) |member| {
+                const accession = member.accession orelse continue;
+                change.add(accession, target);
+                result.is_default = result.is_default or isDefaultRole(accession);
+            }
             var retained = entry;
-            if (changedGroupEncoding(entries, target)) |key| {
+            if (change.key()) |key| {
                 retained.group_ref.ref = replacement: {
                     for (replacements orelse return error.GroupRewriteRequired) |replacement| {
                         if (cv.sameId(id, replacement.source_id) and std.meta.eql(key, replacement.encoding))
@@ -546,7 +563,6 @@ fn reencodedParams(
                     return error.GroupRewriteRequired;
                 };
             }
-            for (entries) |member| result.is_default = result.is_default or isDefaultParam(member);
             if (result.count == limit) return error.LimitExceeded;
             if (output) |destination| destination[result.count] = retained;
             result.count += 1;

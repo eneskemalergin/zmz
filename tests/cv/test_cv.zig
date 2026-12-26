@@ -669,7 +669,7 @@ test "[unit] - [CV expansion]: expands at the reference position without overrid
     }, accession));
 }
 
-test "[failure] - [CV expansion]: bounds missing, duplicate, and nested references" {
+test "[failure] - [CV expansion]: refuses missing, duplicate, and nested references" {
     const entries = [_]cv.Entry{.{ .group_ref = .{ .ref = "g" } }};
     const group: cv.Group = .{ .id = "g", .entries = &.{} };
     try std.testing.expectError(error.MissingGroup, cv.findOne(&entries, &.{}, .{ .raw = "MS:1" }));
@@ -682,13 +682,9 @@ test "[failure] - [CV expansion]: bounds missing, duplicate, and nested referenc
         error.NestedGroup,
         cv.findOne(&entries, &.{nested}, .{ .raw = "MS:1" }),
     );
-    var iterator: cv.EffectiveIterator = .{
-        .entries = &entries,
-        .groups = &.{group},
-        .remaining_work = 1,
-    };
-    try std.testing.expectError(error.ExpansionLimit, iterator.next());
-    try std.testing.expectError(error.ExpansionLimit, iterator.next());
+    var iterator: cv.EffectiveIterator = .{ .entries = &entries, .groups = &.{nested} };
+    try std.testing.expectError(error.NestedGroup, iterator.next());
+    try std.testing.expectError(error.NestedGroup, iterator.next());
 }
 
 test "[edge] - [CV lexical values]: distinguishes absence, empty, invalid, and overflow" {

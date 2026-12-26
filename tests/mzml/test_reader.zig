@@ -507,7 +507,6 @@ test "[failure] - [mzML diagnostics]: identifies configured storage and XML limi
         .{ .limits = .{ .attribute_bytes = 1 }, .name = .attribute_bytes, .maximum = 1, .needed = true, .stage = .xml },
         .{ .limits = .{ .nodes = 1 }, .name = .nodes, .maximum = 1, .needed = false },
         .{ .limits = .{ .list_entries = 1 }, .name = .list_entries, .maximum = 1, .needed = false },
-        .{ .limits = .{ .group_params = 1 }, .name = .group_params, .maximum = 1, .needed = false },
         .{ .limits = .{ .binary_text_bytes = 1 }, .name = .binary_text_bytes, .maximum = 1, .needed = true, .stage = .array },
     }) |case| {
         var input = std.Io.Reader.fixed(support.DOCUMENT);
@@ -712,7 +711,6 @@ test "[regression] - [mzML parameters]: group references resolve without searchi
     try source.writer.writeAll(support.HEADER[list_start..]);
     try source.writer.writeAll("<spectrumList count='1' defaultDataProcessingRef='dp'><spectrum id='s' index='0' defaultArrayLength='1'>" ++
         "<binaryDataArrayList count='1'><binaryDataArray encodedLength='12'><referenceableParamGroupRef ref='encoding'/>");
-    comptime std.debug.assert(500 * (groups + 3) > mzml.cv.EXPANSION_WORK);
     for (0..500) |_| try source.writer.writeAll("<referenceableParamGroupRef ref=' g1999 '/>");
     try source.writer.writeAll("<binary>AAAAAAAA8D8=</binary></binaryDataArray></binaryDataArrayList></spectrum></spectrumList></run></mzML>");
     const document = try support.replaced(source.written(), "referenceableParamGroupList count='1'", "referenceableParamGroupList count='2001'");
@@ -734,6 +732,53 @@ test "[regression] - [mzML parameters]: group references resolve without searchi
     var repeated_reader = try mzml.StreamReader.init(allocator, &repeated_input, .{});
     defer repeated_reader.deinit();
     try std.testing.expectError(error.DuplicateGroup, repeated_reader.nextDecodedRecord(&output));
+}
+
+test "[integration] - [mzML parameters]: a group of any size answers every lookup and re-encodes like a small one" {
+    const allocator = std.testing.allocator;
+    const group_start = "<referenceableParamGroup id='encoding'>";
+    const at = std.mem.indexOf(u8, support.HEADER, group_start).? + group_start.len;
+    const records = "<spectrumList count='1' defaultDataProcessingRef='dp'><spectrum id='s' index='0' defaultArrayLength='1'>" ++
+        "<referenceableParamGroupRef ref='encoding'/><binaryDataArrayList count='1'><binaryDataArray encodedLength='12'>" ++
+        "<referenceableParamGroupRef ref='encoding'/><binary>AAAAAAAA8D8=</binary></binaryDataArray></binaryDataArrayList></spectrum></spectrumList></run></mzML>";
+    for ([_]usize{ 0, 3_000 }) |padding| {
+        var source: std.Io.Writer.Allocating = .init(allocator);
+        defer source.deinit();
+        try source.writer.writeAll(support.HEADER[0..at]);
+        for (0..padding) |n| try source.writer.print("<cvParam cvRef='X' accession='X:{d}' name='x'/><userParam name='{d}'/>", .{ n * 7919 % padding, n });
+        try source.writer.writeAll("<cvParam cvRef='MS' accession='MS:1000511' name='ms level' value='3'/>" ++
+            "<cvParam cvRef='MS' accession='MS:1000515' name='intensity array'/>");
+        for (0..padding) |n| try source.writer.print("<cvParam cvRef='X' accession='Y:{d}' name='y'/>", .{n});
+        try source.writer.writeAll(support.HEADER[at..]);
+        try source.writer.writeAll(records);
+
+        var input = std.Io.Reader.fixed(source.written());
+        var reader = try mzml.StreamReader.init(allocator, &input, .{});
+        defer reader.deinit();
+        const header = try reader.readHeader();
+        var output = mzml.DecodedArrays.init(allocator, .{});
+        defer output.deinit();
+        const record = (try reader.nextDecodedRecord(&output)).?;
+        try std.testing.expectEqualSlices(f64, &.{1}, output.get(0).?.values.float64);
+        try std.testing.expectEqual(.intensity, output.get(0).?.role.?);
+        try std.testing.expectEqual(3, (try record.msLevel(header.groups)).?);
+        try std.testing.expectEqual(null, try record.node.parameter(header.groups, .{ .raw = "X:absent" }));
+        if (padding != 0) try std.testing.expectEqualStrings("y", (try record.node.parameter(header.groups, .{ .raw = "Y:2999" })).?.name.?);
+
+        var copy = try mzml.owned.Header.init(allocator, header.*, .{});
+        defer copy.deinit();
+        try std.testing.expectEqual(3, (try record.msLevel(copy.value.groups)).?);
+        var builder = mzml.Builder.init(allocator, .{});
+        defer builder.deinit();
+        const target: mzml.model.Encoding = .{ .primitive = .float32, .pipeline = .none };
+        const changed = try builder.reencoding(header.*, &.{target});
+        try std.testing.expectEqual(header.groups.len + 1, changed.header.groups.len);
+        var encoder = mzml.arrays.Encoder.init(allocator, .fast);
+        defer encoder.deinit();
+        const prepared = try changed.prepareArray(&builder, f32, &.{ 1, 2 }, record.binaryArrays()[0], .{ .pipeline = .none }, &encoder);
+        try std.testing.expectEqual(target, try mzml.model.arrayEncoding(prepared.array.node, changed.header.groups));
+        try std.testing.expectEqual(3, (try prepared.array.node.integer(i32, changed.header.groups, mzml.model.Terms.MS_LEVEL)).?);
+    }
 }
 
 test "[integration] - [mzML decoded arrays]: decodes retained records exactly like streamed decoding" {
@@ -3759,7 +3804,7 @@ test "[failure] - [mzML diagnostics]: a valid zlib stream that ends short report
     }
 }
 
-test "[unit] - [mzML diagnostics]: names option, encoding, and work-cap errors for what they are" {
+test "[unit] - [mzML diagnostics]: names option and encoding errors for what they are" {
     try std.testing.expectEqual(.invalid_options, mzml.Diagnostic.init(error.InvalidFixedPoint, .write_record, .array, .none).id);
     try std.testing.expectEqual(.array_decode_failed, mzml.Diagnostic.init(error.InvalidFixedPoint, .read_record, .array, .none).id);
     try std.testing.expectEqual(.invalid_options, mzml.Diagnostic.init(error.TypeMismatch, .write_record, .array, .none).id);
@@ -3770,10 +3815,6 @@ test "[unit] - [mzML diagnostics]: names option, encoding, and work-cap errors f
     }
     const encode = mzml.Diagnostic.init(error.ValueOutOfRange, .write_record, .array, .none);
     try std.testing.expectEqualStrings("array bytes cannot be encoded or decoded", encode.id.description());
-    const expansion = mzml.Diagnostic.init(error.ExpansionLimit, .read_record, .metadata, .none);
-    try std.testing.expectEqual(.limit_exceeded, expansion.id);
-    try std.testing.expectEqual(.expansion_work, expansion.detail.limit.name);
-    try std.testing.expectEqual(@as(u64, mzml.cv.EXPANSION_WORK), expansion.detail.limit.maximum);
 }
 
 test "[unit] - [mzML diagnostics]: formats limit and size details in full" {

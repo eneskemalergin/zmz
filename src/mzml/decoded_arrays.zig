@@ -7,7 +7,7 @@
 //! not be copied. Every pipeline but Zstandard decodes as the text arrives, and an error in the
 //! text comes before one in the bytes it holds.
 //!
-//! Internal, for the readers: `beginArray`, `decodeText`, `setRole`, `complete`, `busy`, and
+//! Internal, for the readers: `beginArray`, `decodeText`, `addRole`, `complete`, `busy`, and
 //! `failure`; for `zmz.imzml`: `beginValues`, `payloadScratch`, `releaseScratch`, `decodeRetained`,
 //! and `snapshotRanges`.
 
@@ -174,8 +174,9 @@ pub fn complete(self: *DecodedArrays) void {
     self.ready = true;
 }
 
-pub fn setRole(self: *DecodedArrays, role: model.ArrayRole) void {
-    self.outputs.items[self.count - 1].role = role;
+pub fn addRole(self: *DecodedArrays, role: model.ArrayRole) void {
+    const held = &self.outputs.items[self.count - 1].role.?;
+    if (@intFromEnum(role) < @intFromEnum(held.*)) held.* = role;
 }
 
 pub fn beginValues(

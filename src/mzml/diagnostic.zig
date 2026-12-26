@@ -8,7 +8,6 @@
 
 const std = @import("std");
 const diagnostic_id = @import("../diagnostic_id.zig");
-const cv = @import("../cv/source.zig");
 const Gzip = @import("../binary/zlib.zig").gzip.Decompressor;
 const xml = @import("../xml/mzml_adapter.zig");
 const model = @import("model.zig");
@@ -72,7 +71,6 @@ pub const Limit = enum {
     record_bytes,
     nodes,
     list_entries,
-    group_params,
     binary_text_bytes,
     array_bytes,
     record_array_bytes,
@@ -82,7 +80,6 @@ pub const Limit = enum {
     id_bytes,
     text_bytes,
     xml_declaration_bytes,
-    expansion_work,
     decompressed_bytes,
 };
 pub const XmlRule = xml.Rule;
@@ -152,13 +149,6 @@ pub fn init(code: Errors, operation: Operation, stage: Stage, detail: Detail) Di
         error.OutputTooSmall, error.OverlappingBuffers => .buffer_error,
         error.PayloadNotRetained => .missing_payload,
         error.MissingGroup, error.DuplicateGroup, error.NestedGroup => .group_error,
-        error.ExpansionLimit => return .{
-            .id = .limit_exceeded,
-            .code = code,
-            .operation = operation,
-            .stage = stage,
-            .detail = .{ .limit = .{ .name = .expansion_work, .maximum = cv.EXPANSION_WORK } },
-        },
         error.MissingPrimitive,
         error.MissingCompression,
         error.ConflictingPrimitive,

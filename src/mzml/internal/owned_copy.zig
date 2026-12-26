@@ -100,10 +100,8 @@ pub const Copier = struct {
         result.run = try self.node(source.run, schema.MAX_DEPTH);
         const group_nodes = if (result.document.child(.referenceable_param_group_list)) |groups| groups.children else &.{};
         const groups = try self.alloc(cv.Group, group_nodes.len);
-        for (group_nodes, groups) |group, *destination| destination.* = .{
-            .id = group.attribute("id") orelse return error.MissingAttribute,
-            .entries = group.params,
-        };
+        for (group_nodes, groups) |group, *destination|
+            destination.* = try .init(self.arena.allocator(), group.attribute("id") orelse return error.MissingAttribute, group.params);
         result.groups = groups;
         result.spectrum_list = try self.list(source.spectrum_list);
         result.chromatogram_list = try self.list(source.chromatogram_list);

@@ -6,7 +6,7 @@ mzML files come from instruments, converters, collaborators, and the internet. S
 
 - **No undefined behavior,** from a broken file or a wrong call, in any build mode, ReleaseFast included. Lengths, offsets, and counts are checked before use. A call out of order, a call from inside a callback, or overlapping buffers returns an error. Two mistakes no check of the library can see: a slice that you keep past its [lifetime](Ownership-and-lifetimes), and a reader or writer that you copy.
 - **Bounded memory.** One record's memory does not depend on the size of the file, and each part of it has a limit.
-- **Bounded work.** Parameter groups, nested XML, and vocabulary lookups have budgets, and IDs that a file chose to collide are hashed again with a key it cannot know, so a small file cannot keep zmz busy for minutes.
+- **Bounded work.** Nested XML and vocabulary lookups have budgets, a term in a large parameter group is found without walking through the group, and IDs that a file chose to collide are hashed again with a key it cannot know. So a small file cannot keep zmz busy for minutes.
 - **Nothing outside the file is opened.** A `DOCTYPE` is refused, and no external entity, schema, or vocabulary address in a file is ever followed.
 
 The tests hold the library to this. Fuzz targets feed it damaged documents, arrays, compressed payloads, indexes, MGF files, and imzML pairs, and other tests fail each allocation of an operation in turn and look for leaks.
@@ -76,13 +76,11 @@ They are fields of the options of the type that enforces them.
 | `binary_text_bytes` | 256 MiB | one array's Base64         |
 | `nodes`             | 100,000 | elements of a record       |
 | `list_entries`      | 100,000 | children of one element    |
-| `group_params`      |   1,000 | parameters of one group    |
 | `attributes`        |      64 | attributes of one element  |
 | `attribute_bytes`   |   1 MiB | one element's attributes   |
 
 - `record_bytes` and `header_bytes` count the text and nodes that are kept, not the allocator's own overhead. `binary_text_bytes` counts an array's text also when it is decoded as it streams by and never stored.
 - `nodes` and `list_entries` bound a header the same way as a record. Unfamiliar elements kept as XML count as nodes.
-- `group_params` is low because every element that refers to a group reads all of it again.
 - `Events` has two of them as options of its own: `attributes` and `attribute_bytes`.
 
 The other types:
@@ -110,7 +108,6 @@ The other types:
 | Bound                 |      Value |
 | --------------------- | ---------: |
 | nested elements       |         64 |
-| group expansion steps |  1,000,000 |
 | bytes per text event  |     65,536 |
 | OBO file size         |     32 MiB |
 | OBO ancestor entries  | 16,777,216 |

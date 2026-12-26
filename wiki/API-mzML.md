@@ -57,7 +57,6 @@ pub const Limits = struct {
     record_bytes: usize = 256 * 1024 * 1024,
     nodes: usize = 100_000,
     list_entries: usize = 100_000,
-    group_params: usize = 1_000,
     binary_text_bytes: usize = 256 * 1024 * 1024,
 };
 pub const ArraySelector = struct {
@@ -749,4 +748,4 @@ Print one with `{f}`. `@intFromEnum(report.id)` is the number of the [ID](Errors
 
 - **`Operation`** is one of `read_event`, `read_header`, `read_record`, `read_item`, `decode_array`, `open_index`, `rebuild_index`, `lookup_record`, `write_header`, `open_list`, `write_record`, `write_item`, `close_list`, `finish`.
 - **`XmlRule`** is one of `unexpected_end`, `mismatched_end_tag`, `unexpected_text`, `content_after_root`, `malformed_tag`, `less_than_in_attribute`, `malformed_markup`, `malformed_declaration`, `invalid_name`, `duplicate_attribute`, `unbound_prefix`, `invalid_namespace_declaration`, `unknown_entity`, `invalid_character_reference`, `invalid_character`.
-- **`Limit`** has the names of the option fields that set the limits, and three without one: `depth`, `xml_declaration_bytes`, and `expansion_work`. The gzip limit `output_bytes` is called `decompressed_bytes` here.
+- **`Limit`** has the names of the option fields that set the limits, and two without one: `depth` and `xml_declaration_bytes`. The gzip limit `output_bytes` is called `decompressed_bytes` here.

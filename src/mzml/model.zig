@@ -394,14 +394,18 @@ pub const BinaryArrayIterator = struct {
 };
 
 pub fn arrayRole(node: Node, groups: []const cv.Group) cv.ExpansionError!ArrayRole {
-    const roles = .{
-        .{ Terms.MZ_ARRAY, ArrayRole.mz },
-        .{ Terms.INTENSITY_ARRAY, ArrayRole.intensity },
-        .{ Terms.TIME_ARRAY, ArrayRole.time },
-    };
-    inline for (roles) |role| if (try cv.findOne(node.params, groups, role[0]) != .missing) return role[1];
-    return .other;
+    var role: ArrayRole = .other;
+    var params: cv.ParamIterator(&ROLE_TERMS) = .{ .entries = node.params, .groups = groups };
+    while (try params.next()) |param| {
+        const accession = param.accession orelse continue;
+        inline for (ROLE_TERMS, 0..) |term, rank| if (rank < @intFromEnum(role) and std.mem.eql(u8, accession.raw, term)) {
+            role = @enumFromInt(rank);
+        };
+    }
+    return role;
 }
+
+const ROLE_TERMS = [_][]const u8{ Terms.MZ_ARRAY.raw, Terms.INTENSITY_ARRAY.raw, Terms.TIME_ARRAY.raw };
 
 pub fn arrayEncoding(node: Node, groups: []const cv.Group) EncodingError!Encoding {
     if (node.kind != .binary_data_array) return error.UnexpectedElement;

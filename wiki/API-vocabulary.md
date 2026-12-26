@@ -101,9 +101,7 @@ pub const ExpansionError = error{
     MissingGroup,
     DuplicateGroup,
     NestedGroup,
-    ExpansionLimit,
 };
-pub const EXPANSION_WORK = 1_000_000;
 ```
 
 - **`EffectiveIterator`** walks a node's parameters with every group reference replaced by the group's own: `var it: cv.EffectiveIterator = .{ .entries = node.params, .groups = header.groups };`. It returns `.cv` and `.user` entries only.

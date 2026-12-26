@@ -127,10 +127,9 @@ pub const Terms = struct {
     pipeline: ?Pipeline = null,
 
     pub fn add(self: *Terms, params: []const cv.Entry, groups: []const cv.Group) Error!Encoding {
-        var iterator: cv.EffectiveIterator = .{ .entries = params, .groups = groups };
-        while (try cv.nextEntry(&iterator)) |entry| {
-            if (entry.* != .cv) continue;
-            const accession = entry.cv.accession orelse continue;
+        var iterator: cv.ParamIterator(KNOWN) = .{ .entries = params, .groups = groups };
+        while (try iterator.next()) |param| {
+            const accession = param.accession orelse continue;
             switch (encodingTerm(accession.raw) orelse {
                 if (std.mem.eql(u8, accession.raw, EXTERNAL_OFFSET)) return error.UnsupportedEncoding;
                 continue;
@@ -212,12 +211,21 @@ pub inline fn encodingTerm(accession: []const u8) ?EncodingTerm {
     const number = cv.termNumber("MS", accession) orelse return null;
     if (primitiveOf(number)) |primitive| return .{ .primitive = primitive };
     if (codecOf(number)) |pipeline| return .{ .compression = pipeline };
-    return switch (number) {
-        1000520, 1001479 => .{ .unsupported = .primitive },
-        1003088, 1003089, 1003090, 1003782, 1003826 => .{ .unsupported = .compression },
-        else => null,
-    };
+    inline for (UNSUPPORTED_PRIMITIVES) |known| if (number == known) return .{ .unsupported = .primitive };
+    inline for (UNSUPPORTED_COMPRESSIONS) |known| if (number == known) return .{ .unsupported = .compression };
+    return null;
 }
+
+const UNSUPPORTED_PRIMITIVES = [_]u32{ 1000520, 1001479 };
+const UNSUPPORTED_COMPRESSIONS = [_]u32{ 1003088, 1003089, 1003090, 1003782, 1003826 };
+
+pub const KNOWN: []const []const u8 = known: {
+    @setEvalBranchQuota(10_000);
+    var list: []const []const u8 = &.{EXTERNAL_OFFSET};
+    for (PRIMITIVE_NUMBERS ++ CODEC_NUMBERS ++ UNSUPPORTED_PRIMITIVES ++ UNSUPPORTED_COMPRESSIONS) |number|
+        list = list ++ .{std.fmt.comptimePrint("MS:{d}", .{number})};
+    break :known list;
+};
 
 pub fn classify(params: []const cv.Entry, groups: []const cv.Group) Error!Encoding {
     var terms: Terms = .{};
@@ -225,3 +233,17 @@ pub fn classify(params: []const cv.Entry, groups: []const cv.Group) Error!Encodi
 }
 
 const Term = struct { accession: []const u8, name: []const u8 };
+
+test "[property] - [array encodings]: the known terms are exactly those that say something about an array's encoding" {
+    var text: [10]u8 = undefined;
+    var known: usize = 1;
+    for (1_000_000..1_010_000) |number| {
+        const accession = try std.fmt.bufPrint(&text, "MS:{d}", .{number});
+        const listed = for (KNOWN) |name| {
+            if (std.mem.eql(u8, name, accession)) break true;
+        } else false;
+        try std.testing.expectEqual(encodingTerm(accession) != null, listed);
+        known += @intFromBool(listed);
+    }
+    try std.testing.expectEqual(KNOWN.len, known);
+}
