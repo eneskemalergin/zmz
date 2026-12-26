@@ -83,7 +83,6 @@ pub const Limit = enum {
     text_bytes,
     xml_declaration_bytes,
     expansion_work,
-    id_search,
     decompressed_bytes,
 };
 pub const XmlRule = xml.Rule;

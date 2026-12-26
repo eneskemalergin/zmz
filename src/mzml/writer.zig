@@ -20,7 +20,6 @@ const model = @import("model.zig");
 const schema = @import("schema.zig");
 const Diagnostic = @import("diagnostic.zig");
 const IdIndex = @import("../id_index.zig").IdIndex;
-const text_table = @import("../text_table.zig");
 
 const Writer = @This();
 
@@ -459,7 +458,7 @@ fn indexRecord(self: *Writer, state: *Index, node: model.Node, id: []const u8) E
     }
     const ids = &state.ids[if (node.kind == .spectrum) @as(usize, 0) else 1];
     self.addId(state, ids, id) catch |err| switch (err) {
-        error.LimitExceeded => return try self.limitError(.index, .id_search, text_table.MAX_STEPS, null),
+        error.LimitExceeded => return try self.limitError(.index, .records, std.math.maxInt(u32), null),
         else => |other| return @as(Error!void, other),
     };
     state.offsets.appendAssumeCapacity(offset);

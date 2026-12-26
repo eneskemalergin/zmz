@@ -6,7 +6,7 @@ mzML files come from instruments, converters, collaborators, and the internet. S
 
 - **No undefined behavior,** from a broken file or a wrong call, in any build mode, ReleaseFast included. Lengths, offsets, and counts are checked before use. A call out of order, a call from inside a callback, or overlapping buffers returns an error. Two mistakes no check of the library can see: a slice that you keep past its [lifetime](Ownership-and-lifetimes), and a reader or writer that you copy.
 - **Bounded memory.** One record's memory does not depend on the size of the file, and each part of it has a limit.
-- **Bounded work.** Parameter groups, nested XML, ID searches, and vocabulary lookups have budgets, so a small file cannot keep zmz busy for minutes.
+- **Bounded work.** Parameter groups, nested XML, and vocabulary lookups have budgets, and IDs that a file chose to collide are hashed again with a key it cannot know, so a small file cannot keep zmz busy for minutes.
 - **Nothing outside the file is opened.** A `DOCTYPE` is refused, and no external entity, schema, or vocabulary address in a file is ever followed.
 
 The tests hold the library to this. Fuzz targets feed it damaged documents, arrays, compressed payloads, indexes, MGF files, and imzML pairs, and other tests fail each allocation of an operation in turn and look for leaks.
@@ -111,14 +111,12 @@ The other types:
 | --------------------- | ---------: |
 | nested elements       |         64 |
 | group expansion steps |  1,000,000 |
-| slots per ID search   |      2,048 |
 | bytes per text event  |     65,536 |
 | OBO file size         |     32 MiB |
 | OBO ancestor entries  | 16,777,216 |
 | OBO relation kinds    |        255 |
 | OBO subsets           |        255 |
 
-- **ID searches** pass that many slots only when a file chose its IDs to collide. Among 16 million ordinary IDs the longest search passed 418. The report names the limit `id_search`.
 - **Longer text** is not refused: `Events` delivers it in pieces.
 - **OBO files:** the full PSI-MS vocabulary has about 24,000 ancestor entries. `parseObo` keeps about 1.7 times the file's size, and needs about 4 times it while it parses.
 

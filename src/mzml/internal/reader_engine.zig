@@ -11,8 +11,7 @@
 //! callers through `StreamReader`.
 
 const std = @import("std");
-const text_table = @import("../../text_table.zig");
-const TextTable = text_table.TextTable;
+const TextTable = @import("../../text_table.zig").TextTable;
 const cv = @import("../../cv/source.zig");
 const encoding = @import("../../binary/encoding.zig");
 const zlib = @import("../../binary/zlib.zig");
@@ -1152,10 +1151,7 @@ fn groupPosition(self: *Engine, ref: ?[]const u8) Error!?usize {
         self.group_positions.clearRetainingCapacity();
         for (groups, 0..) |group, position| {
             try self.group_positions.ensureUnusedCapacity(self.allocator, 1);
-            const found = self.group_ids.add(self.allocator, cv.idKey(group.id)) catch |err| switch (err) {
-                error.LimitExceeded => return try self.limitError(.metadata, .id_search, text_table.MAX_STEPS, null),
-                error.OutOfMemory => return error.OutOfMemory,
-            };
+            const found = try self.group_ids.add(self.allocator, cv.idKey(group.id));
             if (found.added) {
                 self.group_positions.appendAssumeCapacity(position);
             } else self.group_positions.items[found.position] = REPEATED_ID;

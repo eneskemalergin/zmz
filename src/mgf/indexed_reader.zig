@@ -6,7 +6,7 @@
 const std = @import("std");
 const seekable = @import("../input.zig");
 const IdIndex = @import("../id_index.zig").IdIndex;
-const text_table = @import("../text_table.zig");
+const TextTable = @import("../text_table.zig").TextTable;
 const Block = @import("block.zig");
 const Reader = @import("reader.zig");
 const Diagnostic = @import("diagnostic.zig");
@@ -45,7 +45,7 @@ stamp: ?std.Io.File.Stat,
 entries: std.ArrayList(Entry) = .empty,
 titles: IdIndex = .{},
 title_blocks: std.ArrayList(u32) = .empty,
-repeated: text_table.TextTable = .{},
+repeated: TextTable = .{},
 repeated_bytes: std.heap.ArenaAllocator,
 remaining: usize,
 failure: ?Diagnostic = null,
@@ -91,7 +91,7 @@ fn buildReporting(allocator: std.mem.Allocator, source: Source, options: Options
     while (try reader.next()) |block| try self.add(block);
     self.entries.shrinkAndFree(allocator, self.entries.items.len);
     self.title_blocks.shrinkAndFree(allocator, self.title_blocks.items.len);
-    self.titles.trim(allocator) catch return self.crowded();
+    self.titles.trim(allocator);
     return self;
 }
 
@@ -152,15 +152,11 @@ fn add(self: *IndexedReader, block: *const Block) Error!void {
     const prepared = self.titles.prepare(title);
     try self.charge(prepared.length + 16 + @sizeOf(u32));
     self.titles.add(self.allocator, title, prepared) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.LimitExceeded => return self.crowded(),
+        error.OutOfMemory, error.LimitExceeded => |failure| return failure,
         error.DuplicateId => {
             try self.charge(title.len);
             const copy = try self.repeated_bytes.allocator().dupe(u8, title);
-            _ = self.repeated.add(self.allocator, copy) catch |failure| switch (failure) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.LimitExceeded => return self.crowded(),
-            };
+            _ = try self.repeated.add(self.allocator, copy);
             return;
         },
     };
@@ -180,14 +176,7 @@ fn makeRoom(self: *IndexedReader, block: *const Block) Error!void {
     const wanted = IdIndex.roomFor(count, seekable.recordsToCome(count + 1, null, end - first, self.size -| end));
     const more = @min(wanted, self.options.records - count, self.remaining / (@sizeOf(Entry) + 16) + 1);
     try self.entries.ensureTotalCapacityPrecise(self.allocator, count + more);
-    if (self.titles.count() == count) self.titles.expect(self.allocator, more) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.LimitExceeded => return self.crowded(),
-    };
-}
-
-fn crowded(self: *IndexedReader) Error {
-    return self.fail(error.LimitExceeded, .{ .limit = .{ .name = .id_search, .maximum = text_table.MAX_STEPS } });
+    if (self.titles.count() == count) try self.titles.expect(self.allocator, more);
 }
 
 fn load(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry) Error!OwnedBlock {

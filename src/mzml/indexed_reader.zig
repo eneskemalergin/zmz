@@ -19,7 +19,6 @@ const DecodedArrays = @import("decoded_arrays.zig");
 const Diagnostic = @import("diagnostic.zig");
 const Engine = @import("internal/reader_engine.zig");
 const IdIndex = @import("../id_index.zig").IdIndex;
-const text_table = @import("../text_table.zig");
 const seekable = @import("../input.zig");
 
 const IndexedReader = @This();
@@ -140,7 +139,7 @@ pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options
         try self.addEntry(record.node.kind, record.node.start_offset, record.node.end_offset);
     }
     self.entry_list.shrinkAndFree(allocator, self.entry_list.items.len);
-    for (&self.ids) |*ids| ids.trim(allocator) catch |err| return try self.idError(err);
+    for (&self.ids) |*ids| ids.trim(allocator);
     const header_bytes = options.reader.limits.header_bytes;
     self.metadata = owned.Header.init(allocator, source_header.*, .{ .bytes = header_bytes }) catch |err| {
         self.capture(err, .metadata, if (err != error.LimitExceeded) .none else .{
@@ -260,7 +259,7 @@ fn expectEntries(self: *IndexedReader, k: usize, more: u64) Error!void {
     const room = self.options.records - self.entry_list.items.len;
     const expected = @min(more, room, self.remaining / (@sizeOf(Stored) + 16));
     try self.entry_list.ensureTotalCapacityPrecise(self.allocator, self.entry_list.items.len + expected);
-    self.ids[k].expect(self.allocator, expected) catch |err| return try self.idError(err);
+    try self.ids[k].expect(self.allocator, expected);
 }
 
 fn captureAncestors(self: *IndexedReader, reader: *Engine, k: usize) Error!FragmentAncestors {
@@ -858,7 +857,7 @@ fn limitError(self: *IndexedReader, name: Diagnostic.Limit, maximum: usize, need
 }
 
 noinline fn idError(self: *IndexedReader, err: IdIndex.AddError) Error!noreturn {
-    if (err == error.LimitExceeded) return self.limitError(.id_search, text_table.MAX_STEPS, null);
+    if (err == error.LimitExceeded) return self.limitError(.records, std.math.maxInt(u32), null);
     return err;
 }
 

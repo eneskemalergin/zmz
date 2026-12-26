@@ -18,7 +18,6 @@ pub const Limit = enum {
     header_bytes,
     records,
     index_bytes,
-    id_search,
     decompressed_bytes,
 };
 

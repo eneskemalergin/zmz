@@ -535,12 +535,23 @@ test "[failure] - [CV OBO]: names each way a file is refused" {
     try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, big, GRAPH_IDENTITY));
 }
 
-test "[failure] - [CV OBO]: refuses term IDs chosen to share hash slots" {
+test "[regression] - [CV OBO]: term IDs chosen to share hash slots are parsed like any others" {
+    const ids = support.crowdedIds();
     var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer source.deinit();
     try source.writer.writeAll("format-version: 1.2\ndata-version: current\n");
-    for (support.crowdedIds()) |id| try source.writer.print("[Term]\nid: scan={d}\nname: a\n", .{id});
-    try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY));
+    for (ids) |id| try source.writer.print("[Term]\nid: scan={d}\nname: {d}\nis_a: scan={d}\n", .{ id, id, ids[0] + @intFromBool(id == ids[0]) });
+    const graph = try cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY);
+    defer graph.deinit();
+    try std.testing.expectEqual(ids.len, graph.vocabulary.count());
+    for (ids[1..]) |id| {
+        var buffer: [16]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "scan={d}", .{id});
+        const term = graph.vocabulary.lookup(text).?.term;
+        try std.testing.expectEqualStrings(text["scan=".len..], term.name());
+        var parents = term.parents();
+        try std.testing.expectEqual(ids[0], try std.fmt.parseInt(u32, parents.next().?.id()["scan=".len..], 10));
+    }
 }
 
 test "[regression] - [CV OBO]: a comment ends with its line, whatever its last byte" {

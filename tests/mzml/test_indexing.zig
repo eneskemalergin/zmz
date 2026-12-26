@@ -1523,45 +1523,50 @@ test "[failure] - [mzML index]: names the header limit where only its own copy o
     try support.expectBuildLimit(.{ .bytes = source }, .{ .policy = .rebuild, .reader = .{ .limits = limits } }, .header_bytes);
 }
 
-test "[failure] - [mzML index]: refuses record and group IDs chosen to share hash slots" {
+test "[regression] - [mzML index]: record and group IDs chosen to share hash slots are found like any others" {
     const allocator = std.testing.allocator;
+    const ids = support.crowdedIds();
     var records: std.Io.Writer.Allocating = .init(allocator);
     defer records.deinit();
-    var groups: std.Io.Writer.Allocating = .init(allocator);
-    defer groups.deinit();
-    try records.writer.writeAll(support.HEADER ++ "<spectrumList count='1' defaultDataProcessingRef='dp'>");
-    try groups.writer.writeAll("<mzML xmlns='http://psi.hupo.org/ms/mzml'><referenceableParamGroupList count='1'>");
-    for (support.crowdedIds(), 0..) |id, index| {
-        try records.writer.print("<spectrum id='scan={d}' index='{d}' defaultArrayLength='0'/>", .{ id, index });
-        try groups.writer.print("<referenceableParamGroup id='scan={d}'/>", .{id});
-    }
+    try records.writer.writeAll(
+        "<mzML xmlns='http://psi.hupo.org/ms/mzml'><referenceableParamGroupList count='1'>",
+    );
+    for (ids) |id| try records.writer.print("<referenceableParamGroup id='scan={d}'><userParam name='{d}'/></referenceableParamGroup>", .{ id, id });
+    try records.writer.writeAll("</referenceableParamGroupList><run id='r'><spectrumList count='1' defaultDataProcessingRef='dp'>");
+    for (ids, 0..) |id, index|
+        try records.writer.print("<spectrum id='scan={d}' index='{d}' defaultArrayLength='0'><referenceableParamGroupRef ref='scan={d}'/></spectrum>", .{ id, index, id });
     try records.writer.writeAll("</spectrumList></run></mzML>");
-    try groups.writer.writeAll("</referenceableParamGroupList><run id='r'><spectrumList count='1'>" ++
-        "<spectrum id='s' index='0' defaultArrayLength='0'><referenceableParamGroupRef ref='g'/></spectrum></spectrumList></run></mzML>");
-    try support.expectBuildLimit(.{ .bytes = records.written() }, .{ .policy = .rebuild }, .id_search);
 
     var input = std.Io.Reader.fixed(records.written());
     var reader = try mzml.StreamReader.init(allocator, &input, .{});
     defer reader.deinit();
-    var buffer: [256]u8 = undefined;
-    var sink: std.Io.Writer.Discarding = .init(&buffer);
-    var writer = try mzml.Writer.initIndexed(allocator, &sink.writer, .{}, .{});
+    var copy: std.Io.Writer.Allocating = .init(allocator);
+    defer copy.deinit();
+    var writer = try mzml.Writer.initIndexed(allocator, &copy.writer, .{}, .{});
     defer writer.deinit();
-    try writer.writeHeader((try reader.readHeader()).*);
-    try writer.beginList(.spectrum_list, 2100, "dp");
+    const header = try reader.readHeader();
+    try writer.writeHeader(header.*);
+    try writer.beginList(.spectrum_list, ids.len, "dp");
     while (try reader.nextRecord()) |record| {
-        writer.writeRecord(record.node) catch |err| {
-            try std.testing.expectEqual(error.LimitExceeded, err);
-            break;
-        };
+        var params: mzml.cv.EffectiveIterator = .{ .entries = record.node.params, .groups = header.groups };
+        try std.testing.expectEqualStrings(record.id["scan=".len..], (try params.next()).?.user.name.?);
+        try writer.writeRecord(record.node);
     }
-    try std.testing.expectEqual(.id_search, writer.diagnostic().?.detail.limit.name);
+    try writer.endList();
+    try writer.finish();
 
-    var group_input = std.Io.Reader.fixed(groups.written());
-    var group_reader = try mzml.StreamReader.init(allocator, &group_input, .{});
-    defer group_reader.deinit();
-    try std.testing.expectError(error.LimitExceeded, group_reader.nextRecord());
-    try std.testing.expectEqual(.id_search, group_reader.diagnostic().?.detail.limit.name);
+    for ([_][]const u8{ records.written(), copy.written() }, [_]mzml.IndexedReader.Policy{ .rebuild, .open_embedded }) |bytes, policy| {
+        var index = try mzml.IndexedReader.build(allocator, .{ .bytes = bytes }, .{ .policy = policy });
+        defer index.deinit();
+        try std.testing.expectEqual(ids.len, index.entryCount());
+        for (ids, 0..) |id, position| {
+            var buffer: [16]u8 = undefined;
+            var record = (try index.byId(allocator, try std.fmt.bufPrint(&buffer, "scan={d}", .{id}))).?;
+            defer record.deinit();
+            try std.testing.expectEqual(position, record.value.index.?);
+        }
+        try std.testing.expectEqual(null, try index.byId(allocator, "scan=x"));
+    }
 }
 
 test "[failure] - [mzML index]: an indexListOffset that leads anywhere but the index list is an index fault at that offset" {

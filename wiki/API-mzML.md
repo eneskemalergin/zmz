@@ -749,4 +749,4 @@ Print one with `{f}`. `@intFromEnum(report.id)` is the number of the [ID](Errors
 
 - **`Operation`** is one of `read_event`, `read_header`, `read_record`, `read_item`, `decode_array`, `open_index`, `rebuild_index`, `lookup_record`, `write_header`, `open_list`, `write_record`, `write_item`, `close_list`, `finish`.
 - **`XmlRule`** is one of `unexpected_end`, `mismatched_end_tag`, `unexpected_text`, `content_after_root`, `malformed_tag`, `less_than_in_attribute`, `malformed_markup`, `malformed_declaration`, `invalid_name`, `duplicate_attribute`, `unbound_prefix`, `invalid_namespace_declaration`, `unknown_entity`, `invalid_character_reference`, `invalid_character`.
-- **`Limit`** has the names of the option fields that set the limits, and four without one: `depth`, `xml_declaration_bytes`, `expansion_work`, and `id_search`. The gzip limit `output_bytes` is called `decompressed_bytes` here.
+- **`Limit`** has the names of the option fields that set the limits, and three without one: `depth`, `xml_declaration_bytes`, and `expansion_work`. The gzip limit `output_bytes` is called `decompressed_bytes` here.
