@@ -57,6 +57,8 @@ $ strict liar.mzML
 error: DecodedSizeMismatch
 ```
 
+The ceiling itself costs next to nothing, because zmz allocates only about a hundred times for a whole file: reading files of 15 to 90 MB with it took at most 2% longer.
+
 Three kinds of files can take more memory than what they hold, and the ceiling catches them too:
 
 - **XML that zmz does not model** is kept as text that stands on its own, so each piece repeats the namespaces around it. When more than 64 are in scope, or their names are longer than 4 KB together, a piece repeats only those it uses.

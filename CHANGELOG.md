@@ -8,7 +8,7 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 
 Two changes need action:
 
-- **Take the limits out of your calls.** The options that set them are gone, and so are the arguments that carried them, as in this call. `mzml.Writer.init` takes no `try` any more. The compiler names every place.
+- **Take the limits out of your calls.** The options that set them are gone, and so are the arguments that carried them, as in this call. `mzml.Writer.init` takes no `try` any more. The compiler names every place. If your program relied on `array_bytes` to refuse large arrays, compare an array's length with your own bound before you decode it.
 
   ```zig
   var writer = try mzml.Writer.initFile(allocator, &output, .{}, .{}); // 0.5.0
