@@ -196,7 +196,7 @@ Contributions are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says what a change
 
 ## License
 
-zmz is licensed under the [Apache License, Version 2.0](LICENSE). [`NOTICE`](NOTICE) carries the third-party notices: zipir, the libdeflate code zipir's zlib decoder derives from, and Arm's `exp` and `log` tables (all MIT), the libzstd code zipir's Zstandard decoder and encoder derive from (BSD), and the bundled PSI-MS and Unit Ontology tables (Creative Commons Attribution 4.0). The logo and separator in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0; `NOTICE` has the details. Include `LICENSE` and `NOTICE` with source and binary distributions.
+zmz is licensed under the [Apache License, Version 2.0](LICENSE). [`NOTICE`](NOTICE) carries the third-party notices: zipir, the libdeflate code that zipir's zlib decoder and encoder derive from, and Arm's `exp` and `log` tables (all MIT), the libzstd code zipir's Zstandard decoder and encoder derive from (BSD), and the bundled PSI-MS and Unit Ontology tables (Creative Commons Attribution 4.0). The logo and separator in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0; `NOTICE` has the details. Include `LICENSE` and `NOTICE` with source and binary distributions.
 
 <p align="center">
   <picture>

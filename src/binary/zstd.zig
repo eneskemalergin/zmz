@@ -119,7 +119,7 @@ pub const Compressor = struct {
 };
 
 pub fn compressBound(source_len: usize) usize {
-    return source_len +| 3 * BLOCK_PARTS *| (source_len / BLOCK_MAX +| 1) +| 18 +| 4;
+    return zipir.zstd.compressBound(source_len);
 }
 
 pub fn contentBound(source: []const u8) usize {
@@ -149,7 +149,6 @@ pub fn contentBound(source: []const u8) usize {
 
 const SKIPPABLE = 0x184d2a50;
 const BLOCK_MAX = 128 * 1024;
-const BLOCK_PARTS = 16;
 
 fn decodeWith(state: *zipir.zstd.SliceDecoder, output: []u8, source: []const u8) DecompressError![]u8 {
     const length = state.decode(source, output) catch |err| return switch (err) {
