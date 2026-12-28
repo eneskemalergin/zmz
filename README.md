@@ -117,7 +117,7 @@ In this repository:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmark-summary-dark.svg">
-    <img src="assets/benchmark-summary-light.svg" alt="zmz and five other mzML readers on the same real files: zmz decodes 431 MB/s, peaks at 2.8 MiB on a 673 MB file, and handles 69 of 69 damaged or unusual files" width="100%">
+    <img src="assets/benchmark-summary-light.svg" alt="zmz and five other mzML readers on the same real files: zmz decodes 443 MB/s, peaks at 2.8 MiB on a 673 MB file, and handles 69 of 69 damaged or unusual files" width="100%">
   </picture>
 </p>
 
@@ -125,12 +125,12 @@ Six mzML libraries read the same real files through their own public APIs. Every
 
 | Library           | Language    | Full decode | Peak memory | Hard cases |
 | ----------------- | ----------- | ----------: | ----------: | ---------: |
-| **zmz**           | Zig         |    431 MB/s |     2.8 MiB |      69/69 |
-| mzdata            | Rust        |    193 MB/s |      29 MiB |      37/69 |
+| **zmz**           | Zig         |    443 MB/s |     2.8 MiB |      69/69 |
+| mzdata            | Rust        |    206 MB/s |      29 MiB |      37/69 |
 | OpenMS (pyopenms) | C++, Python |     61 MB/s |     599 MiB |      64/69 |
 | mzmlpy            | Python      |     36 MB/s |     117 MiB |      65/69 |
-| pymzML            | Python      |     28 MB/s |     153 MiB |      62/69 |
-| pyteomics         | Python      |     12 MB/s |     121 MiB |      67/69 |
+| pymzML            | Python      |     29 MB/s |     154 MiB |      62/69 |
+| pyteomics         | Python      |     13 MB/s |     122 MiB |      67/69 |
 
 - Full decode is the median over files from 15 MB to 4 GB (673 MB for the Python libraries); peak memory is on a 673 MB file. On a 4 GB file, zmz peaks at 3.8 MiB. Each library is in its newest release of December 2026, with its default options, and all took turns on one core of the same machine; [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) gives the versions and how each was run.
 - Hard cases are damaged files (cut, stale or missing index) and unusual but valid mzML (encodings, CDATA, comments, number spellings).
