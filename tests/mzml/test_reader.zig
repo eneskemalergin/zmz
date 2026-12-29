@@ -2124,6 +2124,33 @@ test "[regression] - [mzML reader]: reads a document whose root declares no name
     }) |source| try std.testing.expect(std.meta.isError(support.readAll(std.testing.allocator, source, .{})));
 }
 
+test "[regression] - [mzML reader]: a list whose count is no number reads in full, and keeps the text" {
+    for ([_][]const u8{ "20000.0", "", "bad", "-1", "18446744073709551616" }) |count| for ([_][]const u8{ "spectrumList", "chromatogramList" }) |list| {
+        const before = try std.fmt.allocPrint(std.testing.allocator, "<{s} count='1'", .{list});
+        defer std.testing.allocator.free(before);
+        const after = try std.fmt.allocPrint(std.testing.allocator, "<{s} count='{s}'", .{ list, count });
+        defer std.testing.allocator.free(after);
+        const source = try support.replaced(support.DOCUMENT, before, after);
+        defer std.testing.allocator.free(source);
+        var input = std.Io.Reader.fixed(source);
+        var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+        defer reader.deinit();
+        var records: usize = 0;
+        while (try reader.nextRecord()) |_| records += 1;
+        try std.testing.expectEqual(@as(usize, 2), records);
+        const header = try reader.readHeader();
+        const changed = if (std.mem.eql(u8, list, "spectrumList")) header.spectrum_list.? else header.chromatogram_list.?;
+        try std.testing.expectEqual(null, changed.declared_count);
+        try std.testing.expectEqual(@as(usize, 1), changed.observed_count);
+        for (changed.attributes) |attribute| {
+            if (std.mem.eql(u8, attribute.name, "count")) try std.testing.expectEqualStrings(count, attribute.value);
+        }
+        var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .policy = .rebuild });
+        defer index.deinit();
+        try std.testing.expectEqual(@as(usize, 2), index.entryCount());
+    };
+}
+
 test "[regression] - [mzML reader]: an oversized count hint takes no memory" {
     const source = support.HEADER ++ "<spectrumList count='1' defaultDataProcessingRef='dp'>" ++
         "<spectrum id='x' index='0' defaultArrayLength='0'><scanList count='1'><scan/></scanList></spectrum>" ++
@@ -2888,8 +2915,6 @@ test "[integration] - [mzML reader]: rejects unreadable metadata without decodin
         .{ "index='0'", "index='bad'", error.InvalidValue },
         .{ "index='0'", "index=''", error.EmptyValue },
         .{ "defaultArrayLength='1'", "defaultArrayLength=''", error.EmptyValue },
-        .{ "count='1'", "count=''", error.EmptyValue },
-        .{ "count='1'", "count='bad'", error.InvalidValue },
         .{ "defaultArrayLength='1'", "defaultArrayLength='-1'", error.Overflow },
         .{ "index='0'", "index='0' index='1'", error.InvalidXml },
     };

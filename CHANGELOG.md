@@ -44,6 +44,7 @@ Two changes need action:
   - An empty array may have no text, which is how ProteoWizard writes an empty spectrum. Before, the first one in a file stopped the reader with `TruncatedInput`.
   - An array may leave out its number type, and decodes to 64-bit floats like every other MS-Numpress array. Before, it was `MissingPrimitive`.
 - **Files without a namespace** (`mzml`): a document whose root declares none is read as mzML 1.1. MSFragger 3.6 and ThermoRawFileParser 1.2.3 wrote such files. Before, they were refused with `WrongNamespace`.
+- **A list whose `count` is not a number** (`mzml`): a spectrum or chromatogram list with an empty count, or one such as `count="20000.0"`, reads in full. `declared_count` is null then, and the attribute keeps its text. Before, such a file was refused with `InvalidValue`.
 - **Damaged Zstandard arrays without a checksum**: one whose damage leaves bits over at the end of a literal stream is refused with `InvalidData`, as the format asks. Before, a longer array of that kind was read as wrong values, without an error.
 - **An MGF input without a buffer** (`mgf.Reader`): `init` refuses it with `InvalidOptions`, as the mzML readers do. Before, the first read aborted a build with safety checks and left any other in an undefined state.
 - **Spectra inside extensions** (`mzml.Writer`): a record that holds a `spectrum` element somewhere inside an extension can be copied. Before, the copy stopped with `InvalidStructure`.

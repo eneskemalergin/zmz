@@ -382,7 +382,7 @@ pub const RecordList = struct {
 ```
 
 - **`document`** is the `mzML` element, with the file description, instruments, software, and processing below it. **`run`** is the `run` element, without its records. It is not among the children of `document`: to see every parameter of a header, walk both.
-- **`spectrum_list`** and **`chromatogram_list`** are null until the reader reaches them. `declared_count` is the file's claim, and `observed_count` what has been read.
+- **`spectrum_list`** and **`chromatogram_list`** are null until the reader reaches them. `declared_count` is the file's claim, null when there is none or when it is not a number, and `observed_count` what has been read.
 - **`cvDeclarations`** is what `cv.Resolver.init` takes. You free the slice.
 - **`indexed`** says that an `indexedmzML` element surrounds the document. It does not say that the index is good. That element's own attributes are not kept; `Events` sees them.
 

@@ -390,7 +390,7 @@ fn openList(self: *Engine) Error!void {
     };
     var node: model.Node = .{ .kind = kind_value };
     try self.startNodeFor(&node, &self.header_store, true);
-    slot.* = .{ .attributes = node.attributes, .declared_count = try self.integerAttribute(node, .count) };
+    slot.* = .{ .attributes = node.attributes, .declared_count = node.declaredCount() catch null };
     self.active_list = kind_value;
     self.position = .list_start;
     self.list_scopes[if (kind_value == .spectrum_list) @as(usize, 0) else 1] = try self.captureScope();
