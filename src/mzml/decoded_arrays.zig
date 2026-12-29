@@ -414,7 +414,7 @@ fn finishArray(self: *DecodedArrays) Error!void {
         if (err == error.DecodedSizeMismatch and output.encoding.pipeline == .none)
             self.failure.?.detail = .{ .size = .{ .expected = output.bytes, .actual = counts.decoded_bytes, .unit = .bytes } };
     }
-    if (output.encoding.pipeline.isNumpress()) return self.finishNumpress();
+    if (output.payloadPipeline().isNumpress()) return self.finishNumpress();
     if (counts.decoded_bytes != output.bytes) return error.DecodedSizeMismatch;
 }
 
@@ -439,6 +439,7 @@ fn decompressText(self: *DecodedArrays, source: anytype) !void {
     if (input.failure) |err| return input.fail(self, err);
     input.drain() catch |err| return input.fail(self, err);
     output.text = input.decoder.counts;
+    if (output.payloadPipeline() == .none) return;
     inflated catch |err| {
         self.failure = .{ .stage = .array, .detail = output.shortDetail(short) };
         return err;
@@ -472,7 +473,7 @@ fn gatherText(self: *DecodedArrays, source: anytype) !void {
     errdefer if (self.failure == null) {
         self.failure = .{ .stage = .array };
     };
-    const pipeline = output.encoding.payloadPipeline(output.length, output.text.significant_bytes == 0);
+    const pipeline = output.payloadPipeline();
     const wire = self.gathered.items;
     if (pipeline == .none) return;
     if (self.zstd_decoder == null) self.zstd_decoder = try zstd.Decoder.init(self.allocator);
@@ -507,7 +508,7 @@ fn expand(decoder: *zstd.Decoder, output: []u8, wire: []const u8) (zstd.Decompre
 
 fn decompressWhole(self: *DecodedArrays, output: *Output, wire: []const u8, counts: base64.Counts) Error!void {
     output.text = counts;
-    const pipeline = output.encoding.payloadPipeline(output.length, counts.significant_bytes == 0);
+    const pipeline = output.payloadPipeline();
     switch (output.primitive()) {
         inline else => |kind| arrays.decodeWire(kind.Type(), output.values(kind.Type()), wire, pipeline, &.{}) catch |err| {
             const bytes = output.room(u8);
@@ -657,6 +658,10 @@ const Output = struct {
     fn shortDetail(self: *const Output, short: ?usize) Diagnostic.Detail {
         const actual = short orelse return .none;
         return .{ .size = .{ .expected = self.bytes, .actual = actual, .unit = .bytes } };
+    }
+
+    fn payloadPipeline(self: *const Output) arrays.Pipeline {
+        return self.encoding.payloadPipeline(self.length, self.text.significant_bytes == 0);
     }
 
     fn primitive(self: *const Output) model.Primitive {

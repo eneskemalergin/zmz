@@ -43,7 +43,8 @@ Two parameters on the array name the route, one for the type and one for everyth
 | `MS:1003785` | `.slof_zstd`    | Numpress SLOF   | Zstandard   | no            |
 
 - Primitive bytes are little-endian, and every bit of a float is kept: even a `NaN`'s payload survives a round trip.
-- Every Numpress array decodes to `f64`, whatever it declares. With `DecodedArrays.Options.numpress_precision = .declared`, an array declared 32-bit float comes back as `f32`.
+- Every Numpress array decodes to `f64`, whatever it declares, and also when it declares no type. With `DecodedArrays.Options.numpress_precision = .declared`, an array declared 32-bit float comes back as `f32`.
+- An array of zero values may have no text at all, whatever its pipeline. ProteoWizard writes empty spectra that way.
 - [MS-Numpress](MS-Numpress) has a page of its own: what the three transforms do, and how to choose the error.
 
 > [!WARNING]

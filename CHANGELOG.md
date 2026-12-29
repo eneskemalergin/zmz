@@ -40,6 +40,9 @@ Two changes need action:
   - A spectrum, chromatogram, or parameter group without an `id` is `MissingAttribute`. Before, only indexed output refused such a record.
   - A `defaultArrayLength` that is not a number is refused, as an `index` is.
   - XML that a program adds itself is `InvalidStructure` where a reader would take it for the run, a list, or the text of an array.
+- **MS-Numpress arrays** (`mzml`): two forms that other tools read are read here too.
+  - An empty array may have no text, which is how ProteoWizard writes an empty spectrum. Before, the first one in a file stopped the reader with `TruncatedInput`.
+  - An array may leave out its number type, and decodes to 64-bit floats like every other MS-Numpress array. Before, it was `MissingPrimitive`.
 - **Damaged Zstandard arrays without a checksum**: one whose damage leaves bits over at the end of a literal stream is refused with `InvalidData`, as the format asks. Before, a longer array of that kind was read as wrong values, without an error.
 - **An MGF input without a buffer** (`mgf.Reader`): `init` refuses it with `InvalidOptions`, as the mzML readers do. Before, the first read aborted a build with safety checks and left any other in an undefined state.
 - **Spectra inside extensions** (`mzml.Writer`): a record that holds a `spectrum` element somewhere inside an extension can be copied. Before, the copy stopped with `InvalidStructure`.

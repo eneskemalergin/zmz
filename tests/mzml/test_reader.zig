@@ -2028,6 +2028,67 @@ test "[regression] - [mzML arrays]: reads empty producer arrays with zlib declar
     try std.testing.expectEqual(null, try reader.nextRecord());
 }
 
+test "[regression] - [mzML arrays]: reads empty arrays whose text was left out, under every codec" {
+    const codecs = [_][]const u8{
+        "MS:1000576", "MS:1000574", "MS:1003780", "MS:1003781", "MS:1002312", "MS:1002313", "MS:1002314",
+        "MS:1002746", "MS:1002747", "MS:1002748", "MS:1003783", "MS:1003784", "MS:1003785",
+    };
+    for (codecs, 0..) |codec, i| for ([_][]const u8{ "", " \t\r\n" }) |text| for ([_]usize{ 0, 1 }) |length| {
+        const source = try std.fmt.allocPrint(std.testing.allocator, support.HEADER ++
+            "<spectrumList count='2' defaultDataProcessingRef='dp'><spectrum id='a' index='0' defaultArrayLength='{d}'><binaryDataArrayList count='1'>" ++
+            "<binaryDataArray encodedLength='0'><cvParam accession='MS:1000521'/><cvParam accession='{s}'/><binary>{s}</binary></binaryDataArray>" ++
+            "</binaryDataArrayList></spectrum><spectrum id='b' index='1' defaultArrayLength='0'/></spectrumList></run></mzML>", .{ length, codec, text });
+        defer std.testing.allocator.free(source);
+        var input = std.Io.Reader.fixed(source);
+        var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+        defer reader.deinit();
+        var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
+        defer output.deinit();
+        if (length != 0) {
+            try std.testing.expect(std.meta.isError(reader.nextDecodedRecord(&output)));
+            continue;
+        }
+        _ = (try reader.nextDecodedRecord(&output)).?;
+        const numpress = i >= 4;
+        switch (output.get(0).?.values) {
+            .float32 => |values| try std.testing.expect(!numpress and values.len == 0),
+            .float64 => |values| try std.testing.expect(numpress and values.len == 0),
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectEqualStrings("b", (try reader.nextDecodedRecord(&output)).?.id);
+
+        var kept_input = std.Io.Reader.fixed(source);
+        var kept = try mzml.StreamReader.init(std.testing.allocator, &kept_input, .{});
+        defer kept.deinit();
+        const node = (try kept.nextRecord()).?.binaryArrays()[0];
+        switch (try output.decodeArray(node, 0, &.{})) {
+            inline else => |values| try std.testing.expectEqual(@as(usize, 0), values.len),
+        }
+        const scratch: mzml.arrays.Scratch = .{ .wire = &.{}, .transformed = &.{} };
+        if (numpress)
+            _ = try mzml.model.decodeArray(f64, &.{}, node, 0, &.{}, scratch)
+        else
+            _ = try mzml.model.decodeArray(f32, &.{}, node, 0, &.{}, scratch);
+    };
+}
+
+test "[regression] - [mzML arrays]: decodes MS-Numpress arrays that declare no type" {
+    const array = "<binaryDataArray encodedLength='0'><cvParam accession='MS:1002313'/><cvParam accession='MS:1000515'/><binary>WrOIWrNas1N3iFqziFqziFqziFqz</binary></binaryDataArray>";
+    const source = support.HEADER ++ "<spectrumList count='1' defaultDataProcessingRef='dp'><spectrum id='a' index='0' defaultArrayLength='18'>" ++
+        "<binaryDataArrayList count='1'>" ++ array ++ "</binaryDataArrayList></spectrum></spectrumList></run></mzML>";
+    var input = std.Io.Reader.fixed(source);
+    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
+    defer reader.deinit();
+    var output = mzml.DecodedArrays.init(std.testing.allocator, .{});
+    defer output.deinit();
+    _ = (try reader.nextDecodedRecord(&output)).?;
+    try std.testing.expectEqual(@as(usize, 18), output.get(0).?.values.float64.len);
+    try std.testing.expectEqualSlices(f64, &.{ 954, 0, 0, 954, 954, 1907 }, output.get(0).?.values.float64[0..6]);
+    const plain = try support.replaced(source, "MS:1002313", "MS:1000576");
+    defer std.testing.allocator.free(plain);
+    try std.testing.expectError(error.MissingPrimitive, readDecoded(std.testing.allocator, plain, .{}));
+}
+
 test "[regression] - [mzML reader]: an oversized count hint takes no memory" {
     const source = support.HEADER ++ "<spectrumList count='1' defaultDataProcessingRef='dp'>" ++
         "<spectrum id='x' index='0' defaultArrayLength='0'><scanList count='1'><scan/></scanList></spectrum>" ++

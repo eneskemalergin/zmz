@@ -101,8 +101,7 @@ pub const Encoding = struct {
     }
 
     pub fn payloadPipeline(self: Encoding, value_count: usize, empty_text: bool) Pipeline {
-        const omitted = self.pipeline == .zlib or self.pipeline == .zstd or self.pipeline == .shuffle_zstd;
-        return if (value_count == 0 and omitted and empty_text) .none else self.pipeline;
+        return if (value_count == 0 and empty_text) .none else self.pipeline;
     }
 };
 
@@ -145,8 +144,9 @@ pub const Terms = struct {
                 .unsupported => return error.UnsupportedEncoding,
             }
         }
+        const implied: ?Primitive = if (self.pipeline != null and self.pipeline.?.isNumpress()) .float64 else null;
         return .{
-            .primitive = self.primitive orelse return error.MissingPrimitive,
+            .primitive = self.primitive orelse implied orelse return error.MissingPrimitive,
             .pipeline = self.pipeline orelse return error.MissingCompression,
         };
     }

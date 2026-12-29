@@ -37,7 +37,7 @@ The report gives the record and the array's position. These stop a reader, so to
 - **`InvalidCharacter`**, **`InvalidPadding`**, **`NonCanonicalTail`** (ZMZ0006): text that is not Base64: a foreign character, a misplaced `=`, or stray bits after the last byte.
 - **`InvalidData`** (ZMZ0010): bytes that the declared compression cannot have produced. Often the array is not compressed that way at all.
 - **`InvalidFixedPoint`** (ZMZ0010): an MS-Numpress array whose scaling factor is not usable. When writing, it is about [your options](#the-call-was-wrong).
-- **`MissingCompression`**, **`MissingPrimitive`** (ZMZ0020): the array does not say how it is compressed, or which number type it holds. mzML requires both, "no compression" included, and zmz does not guess.
+- **`MissingCompression`**, **`MissingPrimitive`** (ZMZ0020): the array does not say how it is compressed, or which number type it holds. mzML requires both, "no compression" included, and zmz does not guess. Only an MS-Numpress array reads without a type, since it always holds 64-bit floats.
 - **`TrailingInput`** (ZMZ0010): bytes after the end of the compressed data.
 - **`TruncatedInput`** (ZMZ0006 or ZMZ0010): the Base64 text or the compressed data ends too early.
 - **`UnsupportedDictionary`** (ZMZ0010): the compressed data needs a dictionary that the file does not carry.
