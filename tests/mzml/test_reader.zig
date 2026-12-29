@@ -2089,6 +2089,41 @@ test "[regression] - [mzML arrays]: decodes MS-Numpress arrays that declare no t
     try std.testing.expectError(error.MissingPrimitive, readDecoded(std.testing.allocator, plain, .{}));
 }
 
+test "[regression] - [mzML reader]: reads a document whose root declares no namespace" {
+    const declared = " xmlns='http://psi.hupo.org/ms/mzml'";
+    const schema = " xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'";
+    for ([_][2][]const u8{ .{ "", declared }, .{ schema, declared ++ schema } }) |roots| for ([_]bool{ false, true }) |indexed| {
+        const expected = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, declared, roots[1]);
+        defer std.testing.allocator.free(expected);
+        const bare = try std.mem.replaceOwned(u8, std.testing.allocator, support.DOCUMENT, declared, roots[0]);
+        defer std.testing.allocator.free(bare);
+        const source = if (indexed)
+            try std.mem.concat(std.testing.allocator, u8, &.{ "<indexedmzML>", bare, "</indexedmzML>" })
+        else
+            try std.testing.allocator.dupe(u8, bare);
+        defer std.testing.allocator.free(source);
+        try support.expectSameDocument(expected, source);
+        var written: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer written.deinit();
+        try support.rewriteDocument(std.testing.allocator, source, &written.writer, true);
+        try support.expectSameDocument(expected, written.written());
+        try std.testing.expect(std.mem.indexOf(u8, written.written(), "<mzML xmlns=\"http://psi.hupo.org/ms/mzml\"") != null or
+            std.mem.indexOf(u8, written.written(), "<indexedmzML xmlns=\"http://psi.hupo.org/ms/mzml\"") != null);
+        var index = try mzml.IndexedReader.build(std.testing.allocator, .{ .bytes = source }, .{ .policy = .rebuild });
+        defer index.deinit();
+        var record = (try index.at(std.testing.allocator, .spectrum, 0)).?;
+        defer record.deinit();
+        try std.testing.expectEqualStrings("native=a&b", record.value.id);
+    };
+    for ([_][]const u8{
+        "<other/>",
+        "<m:mzML/>",
+        "<mzML xmlns=''/>",
+        "<mzML xmlns='http://psi.hupo.org/schema_revision/mzML_0.99.10'/>",
+        "<indexedmzML><mzML xmlns='http://psi.hupo.org/schema_revision/mzML_0.99.10'/></indexedmzML>",
+    }) |source| try std.testing.expect(std.meta.isError(support.readAll(std.testing.allocator, source, .{})));
+}
+
 test "[regression] - [mzML reader]: an oversized count hint takes no memory" {
     const source = support.HEADER ++ "<spectrumList count='1' defaultDataProcessingRef='dp'>" ++
         "<spectrum id='x' index='0' defaultArrayLength='0'><scanList count='1'><scan/></scanList></spectrum>" ++

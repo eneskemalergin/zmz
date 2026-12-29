@@ -509,7 +509,8 @@ pub const Cursor = struct {
             const event = &self.current.?;
             self.offset = event.span.start;
             switch (event.data) {
-                .start_element => |start| {
+                .start_element => |*start| {
+                    if (mzml_root and self.depth == 1) try self.adoptBareRoot(&start.name);
                     if (self.depth == 1 and optionalSliceEql(start.name.expanded.namespace_uri, NAMESPACE_1_0)) {
                         self.mzml_namespace = NAMESPACE_1_0;
                         self.scopeChanged();
@@ -1102,6 +1103,14 @@ pub const Cursor = struct {
             try self.namespaces.add(self.allocator, prefix, uri);
         }
         if (self.namespace_declarations.items.len != 0) self.scopeChanged();
+    }
+
+    fn adoptBareRoot(self: *Cursor, name: *Name) AdvanceError!void {
+        if (self.namespaces.resolve("") != null) return;
+        if (!name.eql(null, "mzML") and !name.eql(null, "indexedmzML")) return;
+        try self.namespaces.add(self.allocator, "", NAMESPACE);
+        self.scopeChanged();
+        name.expanded.namespace_uri = self.default_namespace;
     }
 
     fn scopeChanged(self: *Cursor) void {

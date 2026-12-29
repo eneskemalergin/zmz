@@ -25,7 +25,7 @@ The file breaks a rule of XML or of mzML's structure. Reading stops there: open 
 - **`UnexpectedEnd`** (ZMZ0011): the document ended where an element still had to come. A file cut short is normally `InvalidXml` with `unexpected_end` instead.
 - **`UnsupportedEncoding`** (ZMZ0003): a character encoding other than UTF-8, UTF-16, ISO-8859-1, and US-ASCII, such as windows-1252. Convert the file. MGF returns it for UTF-16, UTF-32, and gzip bytes. For arrays see [below](#an-array-cannot-be-decoded).
 - **`UnsupportedVersion`** (ZMZ0011): an XML version other than 1.0. It is about the first line of the file and not about the version of mzML.
-- **`WrongNamespace`** (ZMZ0011): the root element is not mzML. The file is something else, such as mzXML, mzData, or mzIdentML.
+- **`WrongNamespace`** (ZMZ0011): the root element is not mzML. The file is something else, such as mzXML, mzData, or mzIdentML, or a draft of mzML from before 1.0.
 
 ## An array cannot be decoded
 
