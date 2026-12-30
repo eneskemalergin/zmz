@@ -48,7 +48,9 @@ Two changes need action:
 - **Damaged Zstandard arrays without a checksum**: one whose damage leaves bits over at the end of a literal stream is refused with `InvalidData`, as the format asks. Before, a longer array of that kind was read as wrong values, without an error.
 - **An MGF input without a buffer** (`mgf.Reader`): `init` refuses it with `InvalidOptions`, as the mzML readers do. Before, the first read aborted a build with safety checks and left any other in an undefined state.
 - **Spectra inside extensions** (`mzml.Writer`): a record that holds a `spectrum` element somewhere inside an extension can be copied. Before, the copy stopped with `InvalidStructure`.
-- **Comparison with other libraries**: the figures in the README and on the [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) page are measured again, each library in its newest release. The earlier ones were unfair to mzdata, which was built without its default zlib library. With it, mzdata takes 18% to 38% less time.
+- **Comparison with other libraries**: the figures in the README and on the [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) page are measured again, each library in its newest release. The earlier ones were unfair to mzdata in two ways:
+  - It was built without its default zlib library. With it, mzdata takes 18% to 38% less time.
+  - Its writer was not given the chromatograms of a file, so every copy it wrote was called lossy or wrong. With them, most of its copies are right.
 
 ## [0.5.0] - 2026-12-23
 

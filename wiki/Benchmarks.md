@@ -120,9 +120,9 @@ Three libraries can write mzML. Each rewrote the 21 files, plain and with zlib. 
 | -------- | ----: | ---------: | ------: | ------: | ----: | ----: | -----: |
 | zmz      |    21 |          0 |       0 |       0 |     0 |     0 |      0 |
 | pyopenms |     1 |         13 |       4 |       1 |     2 |     0 |      0 |
-| mzdata   |     0 |          0 |       0 |       0 |    16 |     4 |      1 |
+| mzdata   |     5 |          0 |       7 |       0 |     1 |     7 |      1 |
 
-"Failed" is a crash or a refusal. mzdata's four wrong files are the ones it reads as empty: the copies hold no spectra, and no error says so. What zmz wrote read back identical to the source on every file, valid and with a correct index.
+"Failed" is a crash or a refusal. What zmz wrote read back identical to the source on every file, valid and with a correct index. mzdata's seven wrong copies are of the seven files that it also reads wrong, so its writer is not to blame for them. By default that writer ends a file with total-ion and base-peak chromatograms of its own; here this was turned off (`wrote_summaries`), so that it writes those of the source.
 
 ## What turned up
 
