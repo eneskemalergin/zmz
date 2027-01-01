@@ -460,6 +460,23 @@ test "[failure] - [imzML writing]: refuses a second m/z or intensity array in a 
     }
 }
 
+test "[failure] - [imzML writing]: refuses a spectrum without an ID, which no reader could open again" {
+    var out: Out = undefined;
+    const header = try out.init();
+    defer out.deinit();
+    var writer = try imzml.Writer.init(std.testing.allocator, &out.sink, &out.binary.writer, .{});
+    defer writer.deinit();
+    try writer.writeHeader(header.*);
+    try writer.beginSpectra(null, "dp");
+    var nameless = spectrum("s");
+    nameless.attributes = &.{};
+    try std.testing.expectError(error.MissingAttribute, writer.writeSpectrum(nameless, header.groups, null, &FIRST_VALUES));
+    const report = writer.diagnostic().?;
+    try std.testing.expectEqual(.document, report.file);
+    try std.testing.expectEqual(@as(usize, 0), report.record.?.ordinal);
+    try std.testing.expectError(error.FailedState, writer.finish());
+}
+
 test "[failure] - [imzML writing]: stops for good when an output fails" {
     var out: Out = undefined;
     const header = try out.init();

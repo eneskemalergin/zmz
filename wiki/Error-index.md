@@ -104,7 +104,7 @@ The writer keeps to what a reader could read back.
 - **`DuplicateId`** (ZMZ0022): a second spectrum, or a second chromatogram, with an ID that the index already has. Without an index the writer does not look.
 - **`DuplicateAttribute`**, **`InvalidName`**, **`InvalidCharacter`**, **`InvalidNamespace`** (ZMZ0011): metadata that XML cannot hold: an attribute twice, a name with a space, a control character in a value, a prefix without a namespace. (`InvalidCharacter` with ZMZ0006 is about [Base64](#an-array-cannot-be-decoded) instead.)
 - **`GroupRewriteRequired`**: a new encoding for an array that takes its old one from a shared parameter group it cannot leave. Use `Builder.reencoding` ([Rewriting files](Rewriting-files#change-the-numbers-or-how-they-are-stored)).
-- **`InvalidStructure`** (ZMZ0012): an element where mzML does not allow it, a list opened twice, or a `Node.content` that no longer matches the parameters and children you changed.
+- **`InvalidStructure`** (ZMZ0012): an element where mzML does not allow it, a list opened twice, XML of your own that a reader would take for the run or a list, or a `Node.content` that no longer matches the parameters and children you changed.
 - **`SourceFailed`** (ZMZ0031): your own value stream reported a failure. Its cause is in your state.
 - **`UnknownAttribute`** (ZMZ0012): an attribute with a `namespace_uri` but no prefix in its name, so the writer cannot say which namespace it belongs to. Name it `prefix:name`, and declare the prefix. An attribute without a namespace is written as it is, whether mzML defines it or not.
 - **`WriteFailed`** (ZMZ0009): the sink failed. Ask it for the cause: a `std.Io.File.Writer` keeps it in `err`.

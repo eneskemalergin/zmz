@@ -6,6 +6,16 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- **A header that ends after a parameter** (`mzml.StreamReader`, `mzml.IndexedReader`, and the imzML readers): an `mzML` element without a `run` is refused with `InvalidStructure` when a parameter stands last in it too. Before, such a file aborted a build with safety checks and left any other in an undefined state.
+- **Files that zmz could not read again** (`mzml.Writer`, `imzml.Writer`): the writers refuse what would keep a reader from opening their output.
+  - A spectrum, chromatogram, or parameter group without an `id` is `MissingAttribute`. Before, only indexed output refused such a record.
+  - A `defaultArrayLength` that is not a number is refused, as an `index` is.
+  - XML that a program adds itself is `InvalidStructure` where a reader would take it for the run, a list, or the text of an array.
+- **Spectra inside extensions** (`mzml.Writer`): a record that holds a `spectrum` element somewhere inside an extension can be copied. Before, the copy stopped with `InvalidStructure`.
+- **Comparison with other libraries**: the figures in the README and on the [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) page are measured again, each library in its newest release. The earlier ones were unfair to mzdata, which was built without its default zlib library. With it, mzdata takes 18% to 38% less time.
+
 ## [0.5.0] - 2026-12-23
 
 zmz reads and writes gzipped mzML and MGF files, takes less time to read, copy, and write plain ones, and needs less memory for indexes. Values and written files are the same as with 0.4.0. Some files that 0.4.0 read are refused now, because their XML is broken or because they were made to use up time or memory. This version supports Linux only: macOS is out for the time being.

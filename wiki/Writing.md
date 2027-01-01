@@ -248,7 +248,7 @@ Yes, it is long. mzML requires a vocabulary declaration, a file description, sof
 
 ## What only you can get right
 
-zmz writes well-formed XML with an index that is right, and refuses an element where mzML has no place for it. The rest of the standard it does not check. Four rules are easy to break without noticing, because zmz writes such a file and reads it back:
+zmz writes well-formed XML with an index that is right. It refuses an element where mzML has no place for it, and what would keep it from reading the file again, such as a record without an `id`. The rest of the standard it does not check. Four rules are easy to break without noticing, because zmz writes such a file and reads it back:
 
 - **A spectrum's ID is made of `name=value` pairs,** such as `scan=7`, `index=0`, or `controllerType=0 controllerNumber=1 scan=7`, and no two spectra share one. (A chromatogram's may be any text, such as `tic`.) The title of an MGF block is not an ID. Number such spectra `index=0`, `index=1`, and so on, and keep the title as a parameter: `MS:1000796`, "spectrum title".
 - **Every reference leads somewhere in the same file:** the `spectrumRef` of a precursor, the `softwareRef` of a processing step, the processing named by a list. A precursor whose spectrum is not in the file simply has no `spectrumRef`.

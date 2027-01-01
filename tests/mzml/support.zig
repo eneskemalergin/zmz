@@ -13,6 +13,7 @@ pub const EXTENSIONS = @embedFile("data/extensions.mzML");
 pub const STREAM_EXTENSIONS = @embedFile("data/stream_extensions.mzML");
 pub const KNOWN_CHILDREN = @embedFile("data/known_children.mzML");
 pub const REPEATED_CONTAINERS = @embedFile("data/repeated_containers.mzML");
+pub const ORDERED_METADATA = @embedFile("data/ordered_metadata.mzML");
 
 pub const HEADER =
     "<mzML xmlns='http://psi.hupo.org/ms/mzml' version='1.1.0' id='example'>" ++
@@ -383,6 +384,81 @@ pub fn fuzzSeeded(
     }
 }
 
+fn tagAfter(document: []const u8, from: usize) ?[2]usize {
+    const start = std.mem.indexOfScalarPos(u8, document, from, '<') orelse return null;
+    const end = std.mem.indexOfScalarPos(u8, document, start, '>') orelse return null;
+    return .{ start, end + 1 };
+}
+
+fn elementAfter(document: []const u8, from: usize) ?[2]usize {
+    var first = tagAfter(document, from) orelse return null;
+    while (document[first[0] + 1] == '!') first = tagAfter(document, first[1]) orelse return null;
+    if (document[first[0] + 1] == '/') return null;
+    var at = first[0];
+    var depth: usize = 0;
+    while (tagAfter(document, at)) |tag| {
+        at = tag[1];
+        switch (document[tag[0] + 1]) {
+            '/' => depth -|= 1,
+            '!' => {},
+            else => depth += @intFromBool(document[at - 2] != '/'),
+        }
+        if (depth == 0) return .{ first[0], at };
+    }
+    return null;
+}
+
+fn elementAnywhere(document: []const u8, draws: Draws) ?[2]usize {
+    var found = elementAfter(document, 0) orelse return null;
+    while (true) {
+        var children: [16][2]usize = undefined;
+        var count: usize = 0;
+        var at = tagAfter(document, found[0]).?[1];
+        while (count != children.len) : (count += 1) {
+            children[count] = elementAfter(document[0..found[1]], at) orelse break;
+            at = children[count][1];
+        }
+        if (count == 0) return found;
+        found = children[draws.index(count)];
+        if (draws.chance(1, 1)) return found;
+    }
+}
+
+const STRAY_CONTENT = [_][]const u8{
+    "<cvParam cvRef='MS' accession='MS:1000511' name='ms level' value='1'/>", "<userParam name='n'>text</userParam>",
+    "<referenceableParamGroupRef ref='encoding'/>",                           "<other a='1'><scan/>text</other>",
+    "text",                                                                   "<!-- comment -->",
+};
+
+pub fn restructured(allocator: std.mem.Allocator, draws: Draws, source: []const u8) ![]u8 {
+    var document: std.ArrayList(u8) = .empty;
+    errdefer document.deinit(allocator);
+    try document.appendSlice(allocator, source);
+    while (draws.more(3, 1)) {
+        const start, const end = elementAnywhere(document.items, draws) orelse break;
+        const element = try allocator.dupe(u8, document.items[start..end]);
+        defer allocator.free(element);
+        const name_end = std.mem.indexOfAny(u8, element, " \t\r\n/>").?;
+        switch (draws.value(enum { drop, move, repeat, rename, surround })) {
+            .drop => document.replaceRangeAssumeCapacity(start, element.len, ""),
+            .move => {
+                document.replaceRangeAssumeCapacity(start, element.len, "");
+                const place = elementAnywhere(document.items, draws) orelse break;
+                try document.insertSlice(allocator, place[draws.index(place.len)], element);
+            },
+            .repeat => try document.insertSlice(allocator, end, element),
+            .rename => {
+                const name = draws.value(mzml.model.Kind).xmlName();
+                const closing = start + std.mem.lastIndexOfScalar(u8, element, '<').?;
+                if (closing != start) try document.replaceRange(allocator, closing + 2, name_end - 1, name);
+                try document.replaceRange(allocator, start + 1, name_end - 1, name);
+            },
+            .surround => try document.insertSlice(allocator, if (draws.chance(1, 1)) start else end, STRAY_CONTENT[draws.index(STRAY_CONTENT.len)]),
+        }
+    }
+    return document.toOwnedSlice(allocator);
+}
+
 pub fn nest(nodes: []mzml.model.Node) mzml.model.Node {
     var index = nodes.len - 1;
     nodes[index] = .{ .kind = .scan };
@@ -661,7 +737,7 @@ fn sizeDependentValue(tag: []const u8) !?usize {
     return null;
 }
 
-pub fn expectDecodedNode(expected: mzml.model.Node, actual: mzml.model.Node, texts: enum { dropped, selected }) !void {
+pub fn expectDecodedNode(expected: mzml.model.Node, actual: mzml.model.Node, texts: enum { dropped, selected, kept }) !void {
     try std.testing.expectEqual(expected.kind, actual.kind);
     try std.testing.expectEqualDeep(expected.attributes, actual.attributes);
     try std.testing.expectEqualDeep(expected.params, actual.params);
@@ -669,7 +745,7 @@ pub fn expectDecodedNode(expected: mzml.model.Node, actual: mzml.model.Node, tex
     try std.testing.expectEqual(expected.start_offset, actual.start_offset);
     try std.testing.expectEqual(expected.content_offset, actual.content_offset);
     try std.testing.expectEqual(expected.end_offset, actual.end_offset);
-    const dropped = expected.kind == .binary and (texts == .dropped or actual.text == null);
+    const dropped = expected.kind == .binary and (texts == .dropped or texts == .selected and actual.text == null);
     try std.testing.expectEqualDeep(if (dropped) null else expected.text, actual.text);
     try std.testing.expectEqual(expected.children.len, actual.children.len);
     for (expected.children, actual.children) |left, right| try expectDecodedNode(left, right, texts);
