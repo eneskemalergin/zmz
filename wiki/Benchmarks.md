@@ -96,6 +96,8 @@ Each library read 22 files, and every field it returned was compared with the re
 > [!IMPORTANT]
 > "Wrong" is the verdict that matters most: the program gets other data and no error. zmz has none, by design. It does not guess, and it refuses what it cannot read.
 
+Five of mzdata's eight have a fix that is not in a release yet ([details](#what-turned-up)).
+
 ## Test files of other projects
 
 22 files are a small sample of what the many programs that write mzML put into it. So the mzML files that 13 other projects publish with their own tests were read as well: 670 files, of which 644 have one right answer. The other 26 are drafts from before mzML 1.0, are broken on purpose, or contradict themselves. This is how many came back right, which means exact, equivalent, or rounded:
@@ -160,6 +162,7 @@ Every result short of right was traced to its cause. Worth knowing if you use th
   - What it does not take yet: MS-Numpress Linear arrays declared as 32-bit floats, MS-Numpress arrays without a type, Base64 with line breaks, parameters with an end tag of their own, and an instrument component whose order is above 255.
   - Of two selected ions in one precursor, two chromatograms with one ID, or two arrays without a name, only one is kept.
   - A spectrum without a scan time has the time 0, and so has one that gives it under the term's older name.
+  - Two of these have a fix that is not in a release yet: the chromatograms of a file without an index, and the files with an empty parameter group. Measured with it, mzdata reads 584 of the 644 test files right instead of 393, 18 of the 22 real files instead of 13, and 19 of the 34 hard cases instead of 17. It writes 17 of the 22 files right instead of 12.
 - **OpenMS:** intensities are held as 32-bit floats. Absent isolation offsets read back as 0.0, and the absent m/z of a selected ion as the target of its isolation window. mzML 1.0 is refused, and so is a file that lacks an attribute such as `defaultDataProcessingRef`, which the schema requires and some converters leave out.
 - **pymzML:** a chromatogram returns its time and intensity arrays, and no others that it holds. A document without a namespace stops the reader.
 - **pyteomics:** a charge state of 0 comes back as `None`, and arrays with Zstandard are not decoded.
