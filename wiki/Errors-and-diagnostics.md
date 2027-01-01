@@ -36,7 +36,7 @@ The fields of a report:
 - **`operation`** and **`stage`**: what was running, and in which layer: the gzip file around the document (`input`), `xml`, `metadata`, `base64`, `array`, `index`, or `output`.
 - **`location`**: `input_event` is a byte offset in the file, also when the file is UTF-16. For malformed XML it is the first byte of what broke the rule, and otherwise the start of the piece being read. A writer gives `output_byte`, the bytes written so far.
 - **`element`**, **`record`**, **`array_position`**: where in the document, with records and arrays counted from 0.
-- **`detail`**: the XML rule, the attribute, the limit with its maximum and what was needed, or the size that was expected and the one that was found.
+- **`detail`**: the XML rule, the attribute, the limit with its maximum, or the size that was expected and the one that was found.
 
 An `mgf.Diagnostic` has a `line` instead of an element, and an `imzml.Diagnostic` says which of the two `file`s it is about.
 

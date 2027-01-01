@@ -46,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
     defer target.close(init.io);
     var out_buffer: [64 * 1024]u8 = undefined;
     var output = target.writer(init.io, &out_buffer);
-    var writer = try mzml.Writer.initFile(init.gpa, &output, .{}, .{});
+    var writer = try mzml.Writer.initFile(init.gpa, &output, .{});
     defer writer.deinit();
     errdefer if (writer.diagnostic()) |report| std.debug.print("{s}: {f}\n", .{ args[2], report });
 
@@ -163,12 +163,12 @@ pub fn main(init: std.process.Init) !void {
     defer target.close(init.io);
     var out_buffer: [64 * 1024]u8 = undefined;
     var output = target.writer(init.io, &out_buffer);
-    var writer = try mzml.Writer.initFile(init.gpa, &output, .{}, .{});
+    var writer = try mzml.Writer.initFile(init.gpa, &output, .{});
     defer writer.deinit();
 
     var decoded = mzml.DecodedArrays.init(init.gpa, .{});
     defer decoded.deinit();
-    var builder = mzml.Builder.init(init.gpa, .{});
+    var builder = mzml.Builder.init(init.gpa);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(init.gpa, .fast);
     defer encoder.deinit();

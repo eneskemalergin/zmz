@@ -155,6 +155,6 @@ fn decodeBinary(
 }
 ```
 
-The limits and the order of errors are the readers' own. Remember that a file may give an array's terms in a parameter group of the header, which events show where it is defined and not where it is used.
+The order of errors is the readers' own. Remember that a file may give an array's terms in a parameter group of the header, which events show where it is defined and not where it is used.
 
 Memory stays flat only if your program keeps it so: one small allocation for each parameter can cost more than the parsing. Reuse a buffer.

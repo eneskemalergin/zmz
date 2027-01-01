@@ -117,23 +117,23 @@ In this repository:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmark-summary-dark.svg">
-    <img src="assets/benchmark-summary-light.svg" alt="zmz and five other mzML readers on the same real files: zmz decodes 431 MB/s, peaks at 2.8 MiB on a 673 MB file, and handles 69 of 69 damaged or unusual files" width="100%">
+    <img src="assets/benchmark-summary-light.svg" alt="zmz and five other mzML readers on the same real files: zmz decodes 443 MB/s, peaks at 2.8 MiB on a 673 MB file, and reads 98% of 644 published test files right" width="100%">
   </picture>
 </p>
 
 Six mzML libraries read the same real files through their own public APIs. Every value they return is first checked against an independent reference reader, and a library is timed only on files where it did the same work.
 
-| Library           | Language    | Full decode | Peak memory | Hard cases |
+| Library           | Language    | Full decode | Peak memory | Test files |
 | ----------------- | ----------- | ----------: | ----------: | ---------: |
-| **zmz**           | Zig         |    431 MB/s |     2.8 MiB |      69/69 |
-| mzdata            | Rust        |    193 MB/s |      29 MiB |      37/69 |
-| OpenMS (pyopenms) | C++, Python |     61 MB/s |     599 MiB |      64/69 |
-| mzmlpy            | Python      |     36 MB/s |     117 MiB |      65/69 |
-| pymzML            | Python      |     28 MB/s |     153 MiB |      62/69 |
-| pyteomics         | Python      |     12 MB/s |     121 MiB |      67/69 |
+| **zmz**           | Zig         |    443 MB/s |     2.8 MiB |        98% |
+| mzdata            | Rust        |    206 MB/s |      29 MiB |        61% |
+| OpenMS (pyopenms) | C++, Python |     61 MB/s |     599 MiB |        83% |
+| mzmlpy            | Python      |     36 MB/s |     117 MiB |        99% |
+| pymzML            | Python      |     29 MB/s |     154 MiB |        70% |
+| pyteomics         | Python      |     13 MB/s |     122 MiB |        99% |
 
 - Full decode is the median over files from 15 MB to 4 GB (673 MB for the Python libraries); peak memory is on a 673 MB file. On a 4 GB file, zmz peaks at 3.8 MiB. Each library is in its newest release of December 2026, with its default options, and all took turns on one core of the same machine; [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) gives the versions and how each was run.
-- Hard cases are damaged files (cut, stale or missing index) and unusual but valid mzML (encodings, CDATA, comments, number spellings).
+- Test files are the mzML files that 13 other projects publish with their own tests, 644 that have one right answer. The column gives the share that came back with every value right.
 - [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) in the wiki has the method, machine, versions, per-file numbers, and what each library got wrong.
 
 `zig build bench` measures zmz on its own, with nothing to download: forward reading, full decoding, XML events, indexed lookup, copying, and writing with zlib, Zstandard, and MS-Numpress on generated mzML files, reading, copying, writing, and lookup on a generated MGF peak list, and reading forward and by pixel on generated imzML pairs.
@@ -196,7 +196,7 @@ Contributions are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says what a change
 
 ## License
 
-zmz is licensed under the [Apache License, Version 2.0](LICENSE). [`NOTICE`](NOTICE) carries the third-party notices: zipir, the libdeflate code zipir's zlib decoder derives from, and Arm's `exp` and `log` tables (all MIT), the libzstd code zipir's Zstandard decoder and encoder derive from (BSD), and the bundled PSI-MS and Unit Ontology tables (Creative Commons Attribution 4.0). The logo and separator in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0; `NOTICE` has the details. Include `LICENSE` and `NOTICE` with source and binary distributions.
+zmz is licensed under the [Apache License, Version 2.0](LICENSE). [`NOTICE`](NOTICE) carries the third-party notices: zipir, the libdeflate code that zipir's zlib decoder and encoder derive from, and Arm's `exp` and `log` tables (all MIT), the libzstd code zipir's Zstandard decoder and encoder derive from (BSD), and the bundled PSI-MS and Unit Ontology tables (Creative Commons Attribution 4.0). The logo and separator in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0; `NOTICE` has the details. Include `LICENSE` and `NOTICE` with source and binary distributions.
 
 <p align="center">
   <picture>

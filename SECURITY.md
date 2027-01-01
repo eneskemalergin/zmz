@@ -20,6 +20,6 @@ An input that triggers the problem is enough to start with; attach it to the rep
 
 ## Scope
 
-In scope: anything in the library (`src/`) that untrusted input can drive into a crash, undefined behavior, out-of-bounds access, unbounded allocation or work beyond the configured limits, or silently wrong decoded values.
+In scope: anything in the library (`src/`) that untrusted input can drive into a crash, undefined behavior, out-of-bounds access, memory or work far beyond what the data it holds explains, or silently wrong decoded values. [Limits and safety](https://github.com/eneskemalergin/zmz/wiki/Limits-and-safety) says what a file can ask for.
 
-The example programs, the `check-mzml`, `check-mgf`, `check-imzml`, `vocabulary`, `libm-data`, and benchmark tools, and the build scripts are not meant to face untrusted input; a problem in them is an ordinary bug, so please open an issue, unless the cause is library code they call. Resource use within the limits a caller configured is expected behavior.
+The example programs, the `check-mzml`, `check-mgf`, `check-imzml`, `vocabulary`, `libm-data`, and benchmark tools, and the build scripts are not meant to face untrusted input; a problem in them is an ordinary bug, so please open an issue, unless the cause is library code they call. Memory that a valid file needs for its data is expected behavior, and the allocator a caller passes is the limit on it.

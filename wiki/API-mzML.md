@@ -43,23 +43,12 @@ pub const StreamReader = struct {
 <!-- zig: skip interface -->
 ```zig
 pub const Options = struct {
-    limits: Limits = .{},
     payload: Payload = .retain,
     array_selector: ?ArraySelector = null,
     retain_index: bool = false,
     gzip: ?*zlib.gzip.Decompressor = null,
 };
 pub const Payload = enum { retain, skip };
-pub const Limits = struct {
-    attributes: usize = 64,
-    attribute_bytes: usize = 1024 * 1024,
-    header_bytes: usize = 32 * 1024 * 1024,
-    record_bytes: usize = 256 * 1024 * 1024,
-    nodes: usize = 100_000,
-    list_entries: usize = 100_000,
-    group_params: usize = 1_000,
-    binary_text_bytes: usize = 256 * 1024 * 1024,
-};
 pub const ArraySelector = struct {
     user_data: ?*anyopaque = null,
     select: *const fn (?*anyopaque, Selection) model.MetadataError!Payload,
@@ -75,7 +64,6 @@ pub const Selection = struct {
 - **`payload`** rules `nextRecord` and `nextItem` only: `.skip` passes over the text of every array.
 - **`array_selector`** chooses arrays before they are decoded or kept. `select_record` sees the record up to its array list, once; `select` sees each array up to its text, with its `position` in the record. Both return `.retain` or `.skip`. Their errors stop the reader. [Decode only what you need](Reading#decode-only-what-you-need) has a program.
 - **`gzip`** is the decompressor whose `startReader` returned `input`: with it, the report of a damaged `.gz` names the damage, and the end of the records also checks the rest of the file.
-- **`Limits`**: what each one counts is in [Limits and safety](Limits-and-safety#the-limits-you-can-set).
 
 ## DecodedArrays
 
@@ -118,8 +106,6 @@ pub const Array = struct {
 };
 pub const Values = arrays.Values;
 pub const Options = struct {
-    array_bytes: usize = 192 * 1024 * 1024,
-    record_array_bytes: usize = 512 * 1024 * 1024,
     numpress_precision: enum { decoded, declared } = .decoded,
 };
 ```
@@ -187,10 +173,6 @@ pub const Source = union(enum) {
 };
 pub const Options = struct {
     policy: Policy = .open_embedded,
-    records: usize = 4_000_000,
-    index_bytes: usize = 256 * 1024 * 1024,
-    record_span_bytes: usize = 256 * 1024 * 1024,
-    tail_bytes: usize = 64 * 1024,
     reader: StreamReader.Options = .{},
 };
 pub const Policy = enum { rebuild, open_embedded };
@@ -209,7 +191,7 @@ pub const Entry = struct {
 - **`byIdDecoded`**, **`atDecoded`** also decode its arrays into `output`.
 - **`entryAt`** lists all entries, spectra first. Its `id` is valid until the next `entryAt`.
 - **`header`** is valid until `deinit`. Its `observed_count`s stay 0 with an embedded index.
-- **`options.reader`** applies to the header and to lookups: `payload`, `array_selector`, and limits.
+- **`options.reader`** applies to the header and to lookups: `payload` and `array_selector`.
 - One index serves one thread. A failed lookup does not affect the next one, and each clears the last report.
 
 ## Events
@@ -230,8 +212,6 @@ pub fn diagnostic(self: *const Events) ?Diagnostic
 pub fn kindOf(name: Name) ?model.Kind
 
 pub const Options = struct {
-    attributes: usize = 64,
-    attribute_bytes: usize = 1024 * 1024,
     skip_whitespace_text: bool = false,
     gzip: ?*zlib.gzip.Decompressor = null,
 };
@@ -402,7 +382,7 @@ pub const RecordList = struct {
 ```
 
 - **`document`** is the `mzML` element, with the file description, instruments, software, and processing below it. **`run`** is the `run` element, without its records. It is not among the children of `document`: to see every parameter of a header, walk both.
-- **`spectrum_list`** and **`chromatogram_list`** are null until the reader reaches them. `declared_count` is the file's claim, and `observed_count` what has been read.
+- **`spectrum_list`** and **`chromatogram_list`** are null until the reader reaches them. `declared_count` is the file's claim, null when there is none or when it is not a number, and `observed_count` what has been read.
 - **`cvDeclarations`** is what `cv.Resolver.init` takes. You free the slice.
 - **`indexed`** says that an `indexedmzML` element surrounds the document. It does not say that the index is good. That element's own attributes are not kept; `Events` sees them.
 
@@ -528,11 +508,9 @@ For any other term write the accession out: `.{ .raw = "MS:1000285" }`.
 
 <!-- zig: skip interface -->
 ```zig
-pub fn init(allocator: std.mem.Allocator, source: T, limits: Limits) Failure!@This()
+pub fn init(allocator: std.mem.Allocator, source: T) Failure!@This()
 pub fn deinit(self: *@This()) void
 value: T,
-
-pub const Limits = struct { bytes: usize = 256 * 1024 * 1024 };
 ```
 
 Read the copy through `.value`. A record's references to parameter groups stay references, so keep an `owned.Header` with it if you will ask it for parameters. Copying brings back no array text that was skipped.
@@ -543,21 +521,15 @@ Writes a document from front to back. Guide: [Writing](Writing).
 
 <!-- zig: skip interface -->
 ```zig
-pub fn init(
-    allocator: std.mem.Allocator,
-    sink: *std.Io.Writer,
-    limits: Limits,
-) error{InvalidOptions}!Writer
+pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer) Writer
 pub fn initIndexed(
     allocator: std.mem.Allocator,
     sink: *std.Io.Writer,
-    limits: Limits,
     index_options: IndexOptions,
 ) (std.mem.Allocator.Error || error{InvalidOptions})!Writer
 pub fn initFile(
     allocator: std.mem.Allocator,
     sink: *std.Io.File.Writer,
-    limits: Limits,
     index_options: ?IndexOptions,
 ) (std.mem.Allocator.Error || error{InvalidOptions})!Writer
 pub fn deinit(self: *Writer) void
@@ -605,10 +577,7 @@ pub fn diagnostic(self: *const Writer) ?Diagnostic
 
 <!-- zig: skip interface -->
 ```zig
-pub const Limits = struct { nodes: usize = 100_000, text_bytes: usize = 256 * 1024 * 1024 };
 pub const IndexOptions = struct {
-    records: usize = std.math.maxInt(u32),
-    id_bytes: usize = std.math.maxInt(u32),
     wrapper_attributes: []const model.Attribute = &.{},
 };
 pub const ArrayPayload = union(enum) {
@@ -636,7 +605,7 @@ Makes nodes, records, and array metadata, all owned by the builder until `reset`
 
 <!-- zig: skip interface -->
 ```zig
-pub fn init(allocator: std.mem.Allocator, limits: owned.Limits) Builder
+pub fn init(allocator: std.mem.Allocator) Builder
 pub fn deinit(self: *Builder) void
 pub fn reset(self: *Builder) void
 
@@ -739,7 +708,7 @@ pub const Detail = union(enum) {
     none,
     attribute: Attribute,
     xml: XmlRule,
-    limit: struct { name: Limit, maximum: u64, needed: ?u64 = null },
+    limit: struct { name: Limit, maximum: u64 },
     size: struct { expected: u64, actual: u64, unit: SizeUnit },
 };
 pub const SizeUnit = enum { bytes, records, arrays, index, values };
@@ -749,4 +718,4 @@ Print one with `{f}`. `@intFromEnum(report.id)` is the number of the [ID](Errors
 
 - **`Operation`** is one of `read_event`, `read_header`, `read_record`, `read_item`, `decode_array`, `open_index`, `rebuild_index`, `lookup_record`, `write_header`, `open_list`, `write_record`, `write_item`, `close_list`, `finish`.
 - **`XmlRule`** is one of `unexpected_end`, `mismatched_end_tag`, `unexpected_text`, `content_after_root`, `malformed_tag`, `less_than_in_attribute`, `malformed_markup`, `malformed_declaration`, `invalid_name`, `duplicate_attribute`, `unbound_prefix`, `invalid_namespace_declaration`, `unknown_entity`, `invalid_character_reference`, `invalid_character`.
-- **`Limit`** has the names of the option fields that set the limits, and four without one: `depth`, `xml_declaration_bytes`, `expansion_work`, and `id_search`. The gzip limit `output_bytes` is called `decompressed_bytes` here.
+- **`Limit`** is one of `depth`, `records`, `decompressed_bytes`. The last is the `output_bytes` you gave a gzip file, and the others are [fixed](Limits-and-safety#the-fixed-bounds).

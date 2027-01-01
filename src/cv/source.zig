@@ -4,11 +4,16 @@
 //! one is not.
 //!
 //! `EffectiveIterator` yields a list's parameters with every group reference replaced by the
-//! group's own. IDs match without the XML white space around them, one expansion does a bounded
-//! amount of work, and a failure is final. `GroupRef.position` is a shortcut that readers set and
-//! callers leave null.
+//! group's own. IDs match without the XML white space around them, and a failure is final.
+//! `GroupRef.position` and `Group.lookup` are shortcuts that readers set and callers leave alone.
 //!
-//! Internal: `XML_WHITESPACE`, `sameId`, `idKey`, `termNumber`, `referencedGroup`, and `nextEntry`.
+//! Every reference to a group looks into all of it, so a large group has its accessions in order
+//! once (`Group.init`), and a lookup costs about the same whatever a group holds. `ParamIterator`
+//! visits the `cvParam`s that can carry one of the accessions it is made for: of a large group only
+//! those, the first two of each, in the group's order.
+//!
+//! Internal: `XML_WHITESPACE`, `sameId`, `idKey`, `termNumber`, `referencedGroup`, `Group.init`,
+//! and `ParamIterator`.
 
 const std = @import("std");
 const number = @import("../number.zig");
@@ -117,75 +122,156 @@ pub const Entry = union(enum) {
 pub const Group = struct {
     id: []const u8,
     entries: []const Entry,
+    lookup: Lookup = .scan,
+
+    pub const Lookup = union(enum) { scan, nested, order: []const u32 };
+
+    pub fn init(allocator: std.mem.Allocator, id: []const u8, entries: []const Entry) std.mem.Allocator.Error!Group {
+        var group: Group = .{ .id = id, .entries = entries };
+        if (entries.len <= SCANNED_ENTRIES) return group;
+        var count: usize = 0;
+        for (entries) |*entry| switch (entry.*) {
+            .cv => |*param| count += @intFromBool(param.accession != null),
+            .user => {},
+            .group_ref => {
+                group.lookup = .nested;
+                return group;
+            },
+        };
+        const order = try allocator.alloc(u32, count);
+        var next: usize = 0;
+        for (entries, 0..) |*entry, position| if (entry.* == .cv and entry.cv.accession != null) {
+            order[next] = @intCast(position);
+            next += 1;
+        };
+        std.mem.sortUnstable(u32, order, entries, struct {
+            fn less(all: []const Entry, a: u32, b: u32) bool {
+                return switch (std.mem.order(u8, all[a].cv.accession.?.raw, all[b].cv.accession.?.raw)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => a < b,
+                };
+            }
+        }.less);
+        group.lookup = .{ .order = order };
+        return group;
+    }
+
+    fn having(self: *const Group, accession: []const u8) []const u32 {
+        const Wanted = struct { entries: []const Entry, accession: []const u8 };
+        const wanted: Wanted = .{ .entries = self.entries, .accession = accession };
+        const range = std.sort.equalRange(u32, self.lookup.order, wanted, struct {
+            fn compare(context: Wanted, position: u32) std.math.Order {
+                return std.mem.order(u8, context.accession, context.entries[position].cv.accession.?.raw);
+            }
+        }.compare);
+        return self.lookup.order[range[0]..range[1]];
+    }
 };
+
+const SCANNED_ENTRIES = 64;
 
 pub const ExpansionError = error{
     MissingGroup,
     DuplicateGroup,
     NestedGroup,
-    ExpansionLimit,
 };
-
-pub const EXPANSION_WORK = 1_000_000;
 
 pub const EffectiveIterator = struct {
     entries: []const Entry,
     groups: []const Group,
-    remaining_work: usize = EXPANSION_WORK,
     position: usize = 0,
     expanded: []const Entry = &.{},
     expanded_position: usize = 0,
     failed: ?ExpansionError = null,
 
     pub fn next(self: *EffectiveIterator) ExpansionError!?Entry {
-        const entry = try nextEntry(self) orelse return null;
-        return entry.*;
+        if (self.failed) |failure| return failure;
+        return self.advance() catch |failure| {
+            self.failed = failure;
+            return failure;
+        };
     }
 
-    fn advance(self: *EffectiveIterator) ExpansionError!?*const Entry {
-        while (true) {
-            if (self.expanded_position < self.expanded.len) {
-                try charge(&self.remaining_work);
-                const entry = &self.expanded[self.expanded_position];
-                self.expanded_position += 1;
-                if (entry.* == .group_ref) return error.NestedGroup;
-                return entry;
-            }
+    fn advance(self: *EffectiveIterator) ExpansionError!?Entry {
+        while (self.expanded_position == self.expanded.len) {
             if (self.position == self.entries.len) return null;
-            try charge(&self.remaining_work);
             const entry = &self.entries[self.position];
             self.position += 1;
-            if (entry.* != .group_ref) return entry;
-            self.expanded = try referencedGroup(entry.group_ref, self.groups, &self.remaining_work);
+            if (entry.* != .group_ref) return entry.*;
+            self.expanded = (try referencedGroup(&entry.group_ref, self.groups)).entries;
             self.expanded_position = 0;
         }
+        const entry = &self.expanded[self.expanded_position];
+        self.expanded_position += 1;
+        return if (entry.* == .group_ref) error.NestedGroup else entry.*;
     }
 };
 
-pub fn referencedGroup(ref: GroupRef, groups: []const Group, work: *usize) ExpansionError![]const Entry {
+pub fn ParamIterator(comptime wanted: []const []const u8) type {
+    return struct {
+        entries: []const Entry,
+        groups: []const Group,
+        position: usize = 0,
+        members: []const Entry = &.{},
+        scanned: usize = 0,
+        to_scan: usize = 0,
+        picks: [2 * wanted.len]u32 = undefined,
+        picked: usize = 0,
+        to_pick: usize = 0,
+
+        const Self = @This();
+
+        pub fn next(self: *Self) ExpansionError!?*const Param {
+            while (true) {
+                if (self.scanned != self.to_scan) {
+                    const member = &self.members[self.scanned];
+                    self.scanned += 1;
+                    if (member.* == .group_ref) return error.NestedGroup;
+                    if (member.* == .cv) return &member.cv;
+                } else if (self.picked != self.to_pick) {
+                    const member = &self.members[self.picks[self.picked]];
+                    self.picked += 1;
+                    return &member.cv;
+                } else if (self.position != self.entries.len) {
+                    const entry = &self.entries[self.position];
+                    self.position += 1;
+                    if (entry.* == .cv) return &entry.cv;
+                    if (entry.* == .group_ref) try self.enter(try referencedGroup(&entry.group_ref, self.groups));
+                } else return null;
+            }
+        }
+
+        fn enter(self: *Self, group: *const Group) ExpansionError!void {
+            self.members = group.entries;
+            self.scanned = 0;
+            self.to_scan = if (group.lookup == .scan) group.entries.len else 0;
+            self.picked = 0;
+            self.to_pick = 0;
+            if (group.lookup == .nested) return error.NestedGroup;
+            if (group.lookup != .order) return;
+            for (wanted) |accession| {
+                const found = group.having(accession);
+                for (found[0..@min(found.len, 2)]) |position| {
+                    self.picks[self.to_pick] = position;
+                    self.to_pick += 1;
+                }
+            }
+            std.mem.sortUnstable(u32, self.picks[0..self.to_pick], {}, std.sort.asc(u32));
+        }
+    };
+}
+
+pub fn referencedGroup(ref: *const GroupRef, groups: []const Group) ExpansionError!*const Group {
     const id = ref.ref orelse return error.MissingGroup;
-    if (ref.position) |position| if (position < groups.len and sameId(id, groups[position].id)) return groups[position].entries;
-    var found: ?[]const Entry = null;
-    for (groups) |group| {
-        try charge(work);
+    if (ref.position) |position| if (position < groups.len and sameId(id, groups[position].id)) return &groups[position];
+    var found: ?*const Group = null;
+    for (groups) |*group| {
         if (!sameId(id, group.id)) continue;
         if (found != null) return error.DuplicateGroup;
-        found = group.entries;
+        found = group;
     }
     return found orelse error.MissingGroup;
-}
-
-fn charge(work: *usize) error{ExpansionLimit}!void {
-    if (work.* == 0) return error.ExpansionLimit;
-    work.* -= 1;
-}
-
-pub fn nextEntry(iterator: *EffectiveIterator) ExpansionError!?*const Entry {
-    if (iterator.failed) |failure| return failure;
-    return iterator.advance() catch |failure| {
-        iterator.failed = failure;
-        return failure;
-    };
 }
 
 pub const Match = union(enum) { missing, one: Param, repeated };
@@ -204,19 +290,43 @@ pub fn idKey(id: []const u8) []const u8 {
 }
 
 pub fn findOne(entries: []const Entry, groups: []const Group, accession: Accession) ExpansionError!Match {
-    var iterator: EffectiveIterator = .{ .entries = entries, .groups = groups };
-    var found: ?*const Param = null;
-    var repeated = false;
-    while (try nextEntry(&iterator)) |entry| {
-        if (entry.* != .cv) continue;
-        const candidate = entry.cv.accession orelse continue;
-        if (!candidate.eql(accession)) continue;
-        repeated = found != null;
-        found = &entry.cv;
-    }
-    if (repeated) return .repeated;
-    return if (found) |param| .{ .one = param.* } else .missing;
+    var found: Found = .{};
+    for (entries) |*entry| switch (entry.*) {
+        .cv => |*param| found.consider(param, accession),
+        .user => {},
+        .group_ref => |*ref| {
+            const group = try referencedGroup(ref, groups);
+            switch (group.lookup) {
+                .nested => return error.NestedGroup,
+                .scan => for (group.entries) |*member| switch (member.*) {
+                    .cv => |*param| found.consider(param, accession),
+                    .user => {},
+                    .group_ref => return error.NestedGroup,
+                },
+                .order => {
+                    const positions = group.having(accession.raw);
+                    for (positions[0..@min(positions.len, 2)]) |position| found.add(&group.entries[position].cv);
+                },
+            }
+        },
+    };
+    if (found.repeated) return .repeated;
+    return if (found.param) |param| .{ .one = param.* } else .missing;
 }
+
+const Found = struct {
+    param: ?*const Param = null,
+    repeated: bool = false,
+
+    inline fn consider(self: *Found, param: *const Param, accession: Accession) void {
+        if (param.accession) |candidate| if (candidate.eql(accession)) self.add(param);
+    }
+
+    fn add(self: *Found, param: *const Param) void {
+        self.repeated = self.param != null;
+        self.param = param;
+    }
+};
 
 // --- Tests ---
 
@@ -238,4 +348,48 @@ test "[property] - [CV accessions]: a term's number is read from exactly its pre
         }
         byte.* = original;
     }
+}
+
+const WANTED = [_][]const u8{ "MS:3", "MS:1", "X" };
+
+fn collectWanted(groups: []const Group, out: *std.ArrayList(*const Param)) ExpansionError!void {
+    var params: ParamIterator(&WANTED) = .{ .entries = &.{.{ .group_ref = .{ .ref = "g" } }}, .groups = groups };
+    var seen: [WANTED.len]usize = @splat(0);
+    while (try params.next()) |param| for (WANTED, &seen) |name, *count| {
+        if (!std.mem.eql(u8, name, if (param.accession) |accession| accession.raw else continue)) continue;
+        count.* += 1;
+        if (count.* <= 2) out.appendAssumeCapacity(param);
+    };
+}
+
+fn expectSameGroup(random: std.Random) !void {
+    const names = [_][]const u8{ "MS:1", "MS:10", "MS:2", "MS:3", "", "X" };
+    var entries: [200]Entry = undefined;
+    const length = random.uintAtMost(usize, entries.len);
+    for (entries[0..length]) |*entry| entry.* = switch (random.uintLessThan(u16, 400)) {
+        0 => .{ .group_ref = .{ .ref = "g" } },
+        1...40 => .{ .user = .{ .name = "user" } },
+        41...60 => .{ .cv = .{ .name = "no accession" } },
+        else => .{ .cv = .{ .accession = .{ .raw = names[random.uintLessThan(usize, names.len)] } } },
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const scanned = [_]Group{.{ .id = "g", .entries = entries[0..length] }};
+    const ordered = [_]Group{try .init(arena.allocator(), "g", entries[0..length])};
+    try std.testing.expectEqual(length > SCANNED_ENTRIES, ordered[0].lookup != .scan);
+    const list = [_]Entry{ .{ .cv = .{ .accession = .{ .raw = "MS:3" } } }, .{ .group_ref = .{ .ref = "g" } } };
+    for (names ++ .{ "MS", "MS:11", "Z" }) |name| {
+        for ([_][]const Entry{ &list, list[1..] }) |own|
+            try std.testing.expectEqualDeep(findOne(own, &scanned, .{ .raw = name }), findOne(own, &ordered, .{ .raw = name }));
+    }
+    var expected: std.ArrayList(*const Param) = try .initCapacity(arena.allocator(), 2 * WANTED.len);
+    var found: std.ArrayList(*const Param) = try .initCapacity(arena.allocator(), 2 * WANTED.len);
+    const result = collectWanted(&scanned, &expected);
+    try std.testing.expectEqual(result, collectWanted(&ordered, &found));
+    if (result) |_| try std.testing.expectEqualSlices(*const Param, expected.items, found.items) else |_| {}
+}
+
+test "[property] - [CV groups]: a group in order gives the answers of a scanned one" {
+    var random = std.Random.DefaultPrng.init(0x6701);
+    for (0..2000) |_| try expectSameGroup(random.random());
 }

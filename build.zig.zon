@@ -3,8 +3,8 @@
     .version = "0.5.0",
     .dependencies = .{
         .zipir = .{
-            .url = "https://github.com/eneskemalergin/zipir/releases/download/v0.5.0/zipir-0.5.0-source.tar.gz",
-            .hash = "zipir-0.5.0-_67xOafuLwDpZ_4RsXCEALtOFwfoSvbatZCXKyGMbOsB",
+            .url = "git+https://github.com/eneskemalergin/zipir?ref=v0.6.1#8050463cf366d8f4c02ac3e23aee7bef8cb3a969",
+            .hash = "zipir-0.6.1-_67xOVTJNwA2wo7s1fxZw3z983PxfMAe9WnmrkTdtwVO",
         },
     },
     .fingerprint = 0xc6a4b95cef75bbdc,

@@ -7,7 +7,10 @@
 //! not be copied. Every pipeline but Zstandard decodes as the text arrives, and an error in the
 //! text comes before one in the bytes it holds.
 //!
-//! Internal, for the readers: `beginArray`, `decodeText`, `setRole`, `complete`, `busy`, and
+//! A file may declare more values than it holds. Up to `START_BYTES`, an array gets its memory at
+//! once, and beyond that as its data arrives, so the data decides what it takes.
+//!
+//! Internal, for the readers: `beginArray`, `decodeText`, `addRole`, `complete`, `busy`, and
 //! `failure`; for `zmz.imzml`: `beginValues`, `payloadScratch`, `releaseScratch`, `decodeRetained`,
 //! and `snapshotRanges`.
 
@@ -36,8 +39,6 @@ pub const Array = struct {
 };
 
 pub const Options = struct {
-    array_bytes: usize = 192 * 1024 * 1024,
-    record_array_bytes: usize = 512 * 1024 * 1024,
     numpress_precision: enum { decoded, declared } = .decoded,
 };
 
@@ -50,8 +51,9 @@ zstd_decoder: ?zstd.Decoder = null,
 gathered: std.ArrayList(u8) = .empty,
 unpacked: std.ArrayList(u8) = .empty,
 count: usize = 0,
-record_bytes: usize = 0,
-held_bytes: usize = 0,
+record_words: usize = 0,
+most_words: usize = 0,
+held_words: usize = 0,
 ranges: std.ArrayList(Range) = .empty,
 ready: bool = false,
 decoder: base64.Decoder = undefined,
@@ -81,7 +83,7 @@ pub fn deinit(self: *DecodedArrays) void {
 pub fn reset(self: *DecodedArrays) void {
     if (self.busy) return;
     self.count = 0;
-    self.record_bytes = 0;
+    self.record_words = 0;
     self.ready = false;
     self.failure = null;
 }
@@ -122,7 +124,7 @@ pub fn decodeArrayText(self: *DecodedArrays, encoding: model.Encoding, length: u
     defer self.busy = false;
     errdefer |err| self.keepReport(err);
     self.position = 0;
-    try self.beginArrayWith(encoding, length, 0);
+    try self.beginArrayWith(encoding, length, 0, START_BYTES);
     try self.decodeText(source);
     self.complete();
     return self.get(0).?.values;
@@ -146,7 +148,7 @@ pub fn beginArray(
         } };
     };
     const array = try model.BinaryArray.init(node, default_length, groups);
-    try self.beginArrayWith(array.encoding, array.length, source_position);
+    try self.beginArrayWith(array.encoding, array.length, source_position, START_BYTES);
     self.outputs.items[self.count - 1].role = try model.arrayRole(node, groups);
 }
 
@@ -174,8 +176,9 @@ pub fn complete(self: *DecodedArrays) void {
     self.ready = true;
 }
 
-pub fn setRole(self: *DecodedArrays, role: model.ArrayRole) void {
-    self.outputs.items[self.count - 1].role = role;
+pub fn addRole(self: *DecodedArrays, role: model.ArrayRole) void {
+    const held = &self.outputs.items[self.count - 1].role.?;
+    if (@intFromEnum(role) < @intFromEnum(held.*)) held.* = role;
 }
 
 pub fn beginValues(
@@ -186,16 +189,15 @@ pub fn beginValues(
     source_position: usize,
 ) Error![]u8 {
     self.position = source_position;
-    try self.beginArrayWith(.{ .primitive = encoding.primitive, .pipeline = .none }, length, source_position);
+    try self.beginArrayWith(.{ .primitive = encoding.primitive, .pipeline = .none }, length, source_position, std.math.maxInt(usize));
     const output = &self.outputs.items[self.count - 1];
     output.encoding = encoding;
     output.role = role;
     output.text = .{};
-    return std.mem.sliceAsBytes(output.words.items)[0..output.bytes];
+    return output.room(u8);
 }
 
 pub fn payloadScratch(self: *DecodedArrays, bytes: usize) Error![]u8 {
-    if (bytes > self.options.array_bytes) return self.limitError(.array_bytes, self.options.array_bytes, bytes);
     self.gathered.clearRetainingCapacity();
     try self.gathered.ensureTotalCapacityPrecise(self.allocator, bytes);
     self.gathered.items.len = bytes;
@@ -235,6 +237,8 @@ pub fn decodeRetained(
 }
 
 const RETAINED_BYTES = 1024 * 1024;
+
+const START_BYTES = 16 * 1024 * 1024;
 
 const WINDOW = 64 * 1024;
 
@@ -294,18 +298,19 @@ fn text(self: *DecodedArrays, bytes: []const u8) Error!void {
     errdefer if (self.failure == null) {
         self.failure = .{ .stage = .base64 };
     };
-    const pipeline = self.outputs.items[self.count - 1].encoding.pipeline;
-    if (pipeline.isNumpress()) return self.numpressText(bytes);
+    const output = &self.outputs.items[self.count - 1];
+    if (output.encoding.pipeline.isNumpress()) return self.numpressText(bytes);
+    const decoded = self.decoder.counts.decoded_bytes;
+    const most = decoded + bytes.len / 4 * 3 + 3;
+    if (output.isShort(most)) {
+        try self.makeRoom(output, most);
+        self.decoder.retarget(output.room(u8)[decoded..]);
+    }
     self.decoder.update(bytes) catch |err| {
         if (err != error.OutputTooSmall) return err;
         self.failure = .{ .stage = .array };
         return error.DecodedSizeMismatch;
     };
-}
-
-fn limitError(self: *DecodedArrays, name: Diagnostic.Limit, maximum: usize, needed: usize) error{LimitExceeded} {
-    self.failure = .{ .stage = .array, .detail = .{ .limit = .{ .name = name, .maximum = maximum, .needed = needed } } };
-    return error.LimitExceeded;
 }
 
 fn numpressText(self: *DecodedArrays, bytes: []const u8) Error!void {
@@ -314,64 +319,47 @@ fn numpressText(self: *DecodedArrays, bytes: []const u8) Error!void {
     while (rest.len != 0) {
         const part = rest[0..@min(rest.len, piece)];
         try self.decoder.update(part);
-        self.feed(self.decoder.take());
+        try self.feed(self.decoder.take());
         rest = rest[part.len..];
     }
 }
 
-fn feed(self: *DecodedArrays, bytes: []const u8) void {
+const MOST_PER_NUMPRESS_BYTE = 2 * @sizeOf(f64);
+
+fn feed(self: *DecodedArrays, bytes: []const u8) error{OutOfMemory}!void {
     if (self.deferred != null) return;
+    const output = &self.outputs.items[self.count - 1];
+    const most = MOST_PER_NUMPRESS_BYTE *| (self.values.total +| bytes.len);
+    if (output.isShort(most)) {
+        try self.makeRoom(output, most);
+        self.values.output = output.room(f64);
+    }
     self.values.update(bytes) catch |err| {
         self.deferred = err;
     };
 }
 
-fn beginArrayWith(self: *DecodedArrays, encoding: model.Encoding, length: usize, source_position: usize) Error!void {
+fn beginArrayWith(self: *DecodedArrays, encoding: model.Encoding, length: usize, source_position: usize, room: usize) Error!void {
     errdefer if (self.failure == null) {
         self.failure = .{ .stage = .array };
     };
     if (self.count == self.outputs.items.len) try self.outputs.append(self.allocator, .{});
     const output = &self.outputs.items[self.count];
     self.count += 1;
+    output.words.clearRetainingCapacity();
     output.source_position = source_position;
     output.encoding = encoding;
     output.role = null;
     output.narrowed = false;
     output.length = 0;
-    output.bytes = 0;
-    const bytes = std.math.mul(usize, length, output.primitive().size()) catch return error.LengthOverflow;
-    if (bytes > self.options.array_bytes) return self.limitError(.array_bytes, self.options.array_bytes, bytes);
-    const words = bytes / 8 + @intFromBool(bytes % 8 != 0);
-    const whole = words *| 8;
-    const record_bytes = self.record_bytes +| whole;
-    if (record_bytes > self.options.record_array_bytes)
-        return self.limitError(.record_array_bytes, self.options.record_array_bytes, record_bytes);
-    const slot_bytes = output.words.capacity * 8;
-    if (slot_bytes < whole) {
-        self.held_bytes -= slot_bytes;
-        output.words.clearAndFree(self.allocator);
-        if (self.held_bytes +| whole > self.options.record_array_bytes) {
-            for (self.outputs.items[self.count..]) |*slot| {
-                self.held_bytes -= slot.words.capacity * 8;
-                slot.words.clearAndFree(self.allocator);
-            }
-        }
-        if (self.held_bytes +| whole > self.options.record_array_bytes) {
-            for (self.outputs.items[0 .. self.count - 1]) |*slot| {
-                const before = slot.words.capacity;
-                if (before == slot.words.items.len) continue;
-                slot.words.shrinkAndFree(self.allocator, slot.words.items.len);
-                self.held_bytes -= (before - slot.words.capacity) * 8;
-            }
-        }
-        try output.words.ensureTotalCapacityPrecise(self.allocator, words);
-        self.held_bytes += whole;
-    }
-    output.words.items.len = words;
-    self.record_bytes = record_bytes;
+    output.bytes = std.math.mul(usize, length, output.primitive().size()) catch return error.LengthOverflow;
+    try self.makeRoom(output, room);
     output.length = length;
-    output.bytes = bytes;
     const pipeline = encoding.pipeline;
+    if (pipeline.transform()) |transform| {
+        self.values = numpress.Decoder.initExact(transform, output.room(f64));
+        self.deferred = null;
+    }
     if (pipeline.hasZstd()) {
         self.decoder = base64.Decoder.init(&.{});
         return;
@@ -380,11 +368,38 @@ fn beginArrayWith(self: *DecodedArrays, encoding: model.Encoding, length: usize,
         try self.window.ensureTotalCapacityPrecise(self.allocator, WINDOW);
         self.window.items.len = WINDOW;
     }
-    if (pipeline.transform()) |transform| {
-        self.values = numpress.Decoder.initExact(transform, output.values(f64));
-        self.deferred = null;
+    self.decoder = base64.Decoder.init(if (pipeline == .none) output.room(u8) else self.window.items);
+}
+
+fn makeRoom(self: *DecodedArrays, output: *Output, bytes: usize) error{OutOfMemory}!void {
+    if (!output.isShort(bytes)) return;
+    errdefer if (self.failure == null) {
+        self.failure = .{ .stage = .array };
+    };
+    const held = output.words.items.len;
+    const words = @min(wordsFor(output.bytes), @max(wordsFor(bytes), 2 *| held, output.words.capacity));
+    self.record_words += words - held;
+    self.most_words = @max(self.most_words, self.record_words, wordsFor(RETAINED_BYTES));
+    if (output.words.capacity < words) {
+        if (held == 0) self.release(output, 0);
+        if (self.held_words + words - held > 2 *| self.most_words)
+            for (self.outputs.items, 0..) |*slot, i| self.release(slot, if (i < self.count) slot.words.items.len else 0);
+        const before = output.words.capacity;
+        try output.words.ensureTotalCapacityPrecise(self.allocator, words);
+        self.held_words += output.words.capacity - before;
     }
-    self.decoder = base64.Decoder.init(if (pipeline == .none) std.mem.sliceAsBytes(output.words.items)[0..bytes] else self.window.items);
+    output.words.items.len = words;
+}
+
+fn release(self: *DecodedArrays, slot: *Output, kept: usize) void {
+    const before = slot.words.capacity;
+    if (before == kept) return;
+    if (kept == 0) slot.words.clearAndFree(self.allocator) else slot.words.shrinkAndFree(self.allocator, kept);
+    self.held_words -= before - slot.words.capacity;
+}
+
+fn wordsFor(bytes: usize) usize {
+    return bytes / 8 + @intFromBool(bytes % 8 != 0);
 }
 
 fn finishArray(self: *DecodedArrays) Error!void {
@@ -399,19 +414,19 @@ fn finishArray(self: *DecodedArrays) Error!void {
         if (err == error.DecodedSizeMismatch and output.encoding.pipeline == .none)
             self.failure.?.detail = .{ .size = .{ .expected = output.bytes, .actual = counts.decoded_bytes, .unit = .bytes } };
     }
-    if (output.encoding.pipeline.isNumpress()) return self.finishNumpress();
+    if (output.payloadPipeline().isNumpress()) return self.finishNumpress();
     if (counts.decoded_bytes != output.bytes) return error.DecodedSizeMismatch;
 }
 
 fn finishNumpress(self: *DecodedArrays) Error!void {
     if (self.deferred) |err| return err;
-    _ = try self.values.finish();
+    if (try self.values.finish() != self.outputs.items[self.count - 1].length) return error.DecodedSizeMismatch;
 }
 
 fn decompressText(self: *DecodedArrays, source: anytype) !void {
     const output = &self.outputs.items[self.count - 1];
     var input = Base64Input(@TypeOf(source)).init(source, self.window.items);
-    if (!output.encoding.pipeline.isNumpress()) {
+    if (!output.encoding.pipeline.isNumpress() and !output.isShort(output.bytes)) {
         input.fill();
         if (input.failure) |err| return input.fail(self, err);
         if (input.ended) return self.decompressWhole(output, input.reader.buffered(), input.decoder.counts);
@@ -424,6 +439,7 @@ fn decompressText(self: *DecodedArrays, source: anytype) !void {
     if (input.failure) |err| return input.fail(self, err);
     input.drain() catch |err| return input.fail(self, err);
     output.text = input.decoder.counts;
+    if (output.payloadPipeline() == .none) return;
     inflated catch |err| {
         self.failure = .{ .stage = .array, .detail = output.shortDetail(short) };
         return err;
@@ -434,11 +450,6 @@ fn decompressText(self: *DecodedArrays, source: anytype) !void {
     }
 }
 
-fn growCapped(list: *std.ArrayList(u8), allocator: std.mem.Allocator, needed: usize, cap: usize) !void {
-    if (list.capacity >= needed) return;
-    try list.ensureTotalCapacityPrecise(allocator, @max(needed, @min(std.ArrayList(u8).growCapacity(needed), cap)));
-}
-
 fn gatherText(self: *DecodedArrays, source: anytype) !void {
     const output = &self.outputs.items[self.count - 1];
     self.gathered.clearRetainingCapacity();
@@ -447,19 +458,13 @@ fn gatherText(self: *DecodedArrays, source: anytype) !void {
         if (self.unpacked.capacity > RETAINED_BYTES) self.unpacked.clearAndFree(self.allocator);
     }
     while (try source.next()) |bytes| {
-        const room = @min(bytes.len / 4 * 3 + 3, (self.options.array_bytes -| self.gathered.items.len) +| 1);
-        try growCapped(&self.gathered, self.allocator, self.gathered.items.len + room, self.options.array_bytes +| 1);
-        self.decoder.retarget(self.gathered.unusedCapacitySlice()[0..room]);
+        try self.gathered.ensureUnusedCapacity(self.allocator, bytes.len / 4 * 3 + 3);
+        self.decoder.retarget(self.gathered.unusedCapacitySlice());
         self.decoder.update(bytes) catch |err| {
-            if (err != error.OutputTooSmall) {
-                self.failure = .{ .stage = .base64 };
-                return err;
-            }
-            return self.limitError(.array_bytes, self.options.array_bytes, self.gathered.items.len +| room +| 1);
+            self.failure = .{ .stage = .base64 };
+            return err;
         };
         self.gathered.items.len += self.decoder.take().len;
-        if (self.gathered.items.len > self.options.array_bytes)
-            return self.limitError(.array_bytes, self.options.array_bytes, self.gathered.items.len);
     }
     output.text = self.decoder.finish() catch |err| {
         self.failure = .{ .stage = .base64 };
@@ -468,68 +473,45 @@ fn gatherText(self: *DecodedArrays, source: anytype) !void {
     errdefer if (self.failure == null) {
         self.failure = .{ .stage = .array };
     };
-    const pipeline = output.encoding.payloadPipeline(output.length, output.text.significant_bytes == 0);
+    const pipeline = output.payloadPipeline();
     const wire = self.gathered.items;
-    if (pipeline == .none) {
-        const bytes = std.mem.sliceAsBytes(output.words.items)[0..output.bytes];
-        if (wire.len != bytes.len) {
-            self.failure = .{ .stage = .array, .detail = .{ .size = .{ .expected = output.bytes, .actual = wire.len, .unit = .bytes } } };
-            return error.DecodedSizeMismatch;
-        }
-        return @memcpy(bytes, wire);
-    }
+    if (pipeline == .none) return;
     if (self.zstd_decoder == null) self.zstd_decoder = try zstd.Decoder.init(self.allocator);
     const decoder = &self.zstd_decoder.?;
-    if (pipeline.isShuffled()) return self.unshuffleGathered(output, decoder);
+    const most = zstd.contentBound(wire);
     if (pipeline.isNumpress()) {
-        const bound = try arrays.wireBound(f64, output.length, pipeline);
-        try growCapped(&self.unpacked, self.allocator, bound, self.options.array_bytes);
+        const bound = @min(try arrays.wireBound(f64, output.length, pipeline), most);
+        self.unpacked.clearRetainingCapacity();
+        try self.unpacked.ensureTotalCapacity(self.allocator, bound);
         self.unpacked.items.len = bound;
+        try self.feed(try expand(decoder, self.unpacked.items, wire));
+        return self.finishNumpress();
     }
-    switch (output.encoding.decodedPrimitive()) {
-        inline else => |kind| arrays.decodeWireWith(
-            kind.Type(),
-            output.values(kind.Type()),
-            wire,
-            pipeline,
-            self.unpacked.items,
-            decoder,
-        ) catch |err| {
-            const short = if (err == error.DecodedSizeMismatch and pipeline == .zstd)
-                if (decoder.decode(std.mem.sliceAsBytes(output.words.items)[0..output.bytes], wire)) |decoded| decoded.len else |_| null
-            else
-                null;
-            self.failure = .{ .stage = .array, .detail = output.shortDetail(short) };
-            return err;
-        },
-    }
-}
-
-fn unshuffleGathered(self: *DecodedArrays, output: *Output, decoder: *zstd.Decoder) Error!void {
-    const bytes = std.mem.sliceAsBytes(output.words.items)[0..output.bytes];
-    const planes = decoder.decode(bytes, self.gathered.items) catch |err| {
-        self.failure = .{ .stage = .array };
-        return if (err == error.OutputTooSmall) error.DecodedSizeMismatch else err;
-    };
-    if (planes.len != bytes.len) {
-        self.failure = .{ .stage = .array, .detail = output.shortDetail(planes.len) };
+    try self.makeRoom(output, most);
+    const plain = try expand(decoder, output.room(u8), wire);
+    if (plain.len != output.bytes) {
+        self.failure = .{ .stage = .array, .detail = output.shortDetail(plain.len) };
         return error.DecodedSizeMismatch;
     }
+    if (!pipeline.isShuffled()) return;
     self.gathered.clearRetainingCapacity();
-    try growCapped(&self.gathered, self.allocator, bytes.len, self.options.array_bytes);
-    self.gathered.appendSliceAssumeCapacity(bytes);
+    try self.gathered.appendSlice(self.allocator, plain);
     switch (output.encoding.primitive.size()) {
-        inline 4, 8 => |width| try arrays.unshuffle(width, bytes, self.gathered.items),
+        inline 4, 8 => |width| try arrays.unshuffle(width, plain, self.gathered.items),
         else => unreachable,
     }
 }
 
+fn expand(decoder: *zstd.Decoder, output: []u8, wire: []const u8) (zstd.DecompressError || error{DecodedSizeMismatch})![]u8 {
+    return decoder.decode(output, wire) catch |err| if (err == error.OutputTooSmall) error.DecodedSizeMismatch else err;
+}
+
 fn decompressWhole(self: *DecodedArrays, output: *Output, wire: []const u8, counts: base64.Counts) Error!void {
     output.text = counts;
-    const pipeline = output.encoding.payloadPipeline(output.length, counts.significant_bytes == 0);
+    const pipeline = output.payloadPipeline();
     switch (output.primitive()) {
         inline else => |kind| arrays.decodeWire(kind.Type(), output.values(kind.Type()), wire, pipeline, &.{}) catch |err| {
-            const bytes = std.mem.sliceAsBytes(output.words.items)[0..output.bytes];
+            const bytes = output.room(u8);
             const short = if (err == error.DecodedSizeMismatch and pipeline == .zlib)
                 if (zlib.decompress(bytes, wire)) |inflated| inflated.len else |_| null
             else
@@ -548,12 +530,18 @@ fn decompressInto(self: *DecodedArrays, decompressor: *zlib.Decompressor, output
             const piece = try decompressor.next(bound - total + 1) orelse return;
             total += piece.len;
             if (total > bound) return error.DecodedSizeMismatch;
-            self.feed(piece);
+            try self.feed(piece);
         }
     }
-    const bytes = std.mem.sliceAsBytes(output.words.items)[0..output.bytes];
-    const length = if (try decompressor.read(bytes)) |piece| piece.len else 0;
-    if (length != bytes.len) {
+    var length: usize = 0;
+    while (true) {
+        const room = output.room(u8)[length..];
+        const piece = try decompressor.read(room) orelse break;
+        length += piece.len;
+        if (piece.len < room.len or length == output.bytes) break;
+        try self.makeRoom(output, length + 1);
+    }
+    if (length != output.bytes) {
         short.* = length;
         return error.DecodedSizeMismatch;
     }
@@ -658,9 +646,22 @@ const Output = struct {
     bytes: usize = 0,
     text: base64.Counts = .{},
 
+    fn isShort(self: *const Output, needed: usize) bool {
+        return self.words.items.len *| 8 < @min(needed, self.bytes);
+    }
+
+    fn room(self: *const Output, comptime T: type) []T {
+        const held = std.mem.sliceAsBytes(self.words.items);
+        return std.mem.bytesAsSlice(T, held[0..@min(held.len, self.bytes)]);
+    }
+
     fn shortDetail(self: *const Output, short: ?usize) Diagnostic.Detail {
         const actual = short orelse return .none;
         return .{ .size = .{ .expected = self.bytes, .actual = actual, .unit = .bytes } };
+    }
+
+    fn payloadPipeline(self: *const Output) arrays.Pipeline {
+        return self.encoding.payloadPipeline(self.length, self.text.significant_bytes == 0);
     }
 
     fn primitive(self: *const Output) model.Primitive {
@@ -679,12 +680,12 @@ test "[unit] - [mzML decoded arrays]: the window for compressed text is allocate
     defer output.deinit();
     for ([_]arrays.Pipeline{ .none, .zlib, .linear, .zlib }) |pipeline| {
         const before = output.window.capacity;
-        try output.beginArrayWith(.{ .primitive = .float64, .pipeline = pipeline }, 3, 0);
+        try output.beginArrayWith(.{ .primitive = .float64, .pipeline = pipeline }, 3, 0, START_BYTES);
         try std.testing.expectEqual(if (pipeline == .none) before else WINDOW, output.window.capacity);
     }
 }
 
-test "[failure] - [mzML decoded arrays]: refuses text before its array and leaves a limit-stopped array empty" {
+test "[failure] - [mzML decoded arrays]: refuses text before its array, and an array without memory stays empty" {
     const int32 = cv.Entry{ .cv = .{ .accession = .{ .raw = "MS:1000519" }, .name = "32-bit integer" } };
     const plain = cv.Entry{ .cv = .{ .accession = .{ .raw = "MS:1000576" }, .name = "no compression" } };
     const node: model.Node = .{
@@ -697,11 +698,12 @@ test "[failure] - [mzML decoded arrays]: refuses text before its array and leave
             return null;
         }
     };
-    var output = DecodedArrays.init(std.testing.allocator, .{ .array_bytes = 64 });
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 1 });
+    var output = DecodedArrays.init(failing.allocator(), .{});
     defer output.deinit();
     var empty: Empty = .{};
     try std.testing.expectError(error.InvalidState, output.decodeText(&empty));
-    try std.testing.expectError(error.LimitExceeded, output.beginArray(node, 1000, &.{}, 0));
+    try std.testing.expectError(error.OutOfMemory, output.beginArray(node, 1000, &.{}, 0));
     output.complete();
     try std.testing.expectEqual(@as(usize, 0), output.get(0).?.values.int32.len);
 }

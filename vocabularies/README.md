@@ -52,7 +52,7 @@ A name that differs from the term's current name sets `stale_name`. When it was 
 
 ## Newer releases at run time
 
-`Vocabulary.parseObo` builds the same tables from an OBO 1.2 or 1.4 file of at most 32 MiB, so a program can use a newer PSI-MS release than the one it was built with, or the full `psi-ms.obo` with its column models:
+`Vocabulary.parseObo` builds the same tables from an OBO 1.2 or 1.4 file, so a program can use a newer PSI-MS release than the one it was built with, or the full `psi-ms.obo` with its column models:
 
 ```zig
 // The declaration spellings let the resolver recognize documents' `cv` entries for PSI-MS.
@@ -119,7 +119,7 @@ zig build vocabulary -- generate candidate-manifest.json history.json psi-ms-cor
 
 The [vocabulary update workflow](../.github/workflows/vocabulary.yml) runs these steps every week. When either resource has released since the bundled snapshot, it collects every release from upstream git, reviews the newest, extends the history, generates, tests, and opens a pull request with a summary of the review. A blocked review fails the run and lists the blocking events. The pull request still needs a maintainer: read the full review, update the snapshot facts above, and run the release-gate checks. GitHub does not start other workflows for pull requests a workflow opens, and the repository must allow workflows to open pull requests.
 
-`review` and `generate` reject incorrect digests, required fields, duplicate primary or alternate IDs, unsupported manifest or artifact versions, and count mismatches. Input files are limited to 32 MiB each. The ingestion profile accepts OBO 1.2 and 1.4 term and typedef stanzas and requires `format-version`, `data-version`, and `ontology` headers.
+`review` and `generate` reject incorrect digests, required fields, duplicate primary or alternate IDs, unsupported manifest or artifact versions, and count mismatches. The ingestion profile accepts OBO 1.2 and 1.4 term and typedef stanzas and requires `format-version`, `data-version`, and `ontology` headers.
 
 The update policy lives in [tools/vocabulary.zig](../tools/vocabulary.zig), separate from generated data:
 

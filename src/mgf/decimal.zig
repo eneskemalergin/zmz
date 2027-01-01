@@ -3,10 +3,12 @@
 //!
 //! Parsing takes the grammar of `number.zig` and also `nan`, `inf`, and `infinity` in any case, as
 //! C, Python, and Rust print them. Every value is correctly rounded: by Clinger's fast path, by
-//! Eisel and Lemire's algorithm, or else by `std.fmt.parseFloat`. Formatting gives Ryu's digits,
+//! Eisel and Lemire's algorithm, or else by `std.fmt.parseFloat`, which cannot count the digits of
+//! a number longer than `MAX_FLOAT_BYTES`: that is `Overflow`. Formatting gives Ryu's digits,
 //! found by Giulietti's Schubfach algorithm where no exponent is written.
 
 const std = @import("std");
+const MAX_FLOAT_BYTES = @import("../number.zig").MAX_FLOAT_BYTES;
 
 pub const Error = error{ InvalidValue, Overflow };
 
@@ -117,6 +119,7 @@ const RECIPROCALS = blk: {
 };
 
 pub fn parse(token: []const u8) Error!f64 {
+    if (token.len > MAX_FLOAT_BYTES) return error.Overflow;
     if (scan(token, 0)) |number| if (number.end == token.len) return number.value;
     if (std.mem.indexOfAny(u8, token, "_xX") != null) return error.InvalidValue;
     const value = std.fmt.parseFloat(f64, token) catch return error.InvalidValue;
@@ -246,6 +249,12 @@ test "[edge] - [MGF decimal]: the fast path's edges read as std.fmt.parseFloat r
         const expected = try std.fmt.parseFloat(f64, token);
         try std.testing.expectEqual(@as(u64, @bitCast(expected)), @as(u64, @bitCast(try parse(token))));
     }
+}
+
+test "[failure] - [MGF decimal]: a number longer than its digits can be counted is an overflow" {
+    const longest: []const u8 = @as([]const u8, "1").ptr[0 .. 1 << 31];
+    try std.testing.expectError(error.Overflow, parse(longest));
+    try std.testing.expectError(error.Overflow, @import("../number.zig").parseFloat(f64, longest));
 }
 
 test "[property] - [MGF decimal]: formats every value as Ryu does and reads it back" {

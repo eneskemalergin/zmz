@@ -80,16 +80,15 @@ pub fn declared(array: model.Node, groups: []const cv.Group) Error!Declared {
     if (array.kind != .binary_data_array) return error.UnexpectedElement;
     var result: Declared = .{};
     var roles: [3]bool = @splat(false);
-    var iterator: cv.EffectiveIterator = .{ .entries = array.params, .groups = groups };
-    while (try cv.nextEntry(&iterator)) |entry| {
-        if (entry.* != .cv) continue;
-        const accession = entry.cv.accession orelse continue;
+    var iterator: cv.ParamIterator(KNOWN) = .{ .entries = array.params, .groups = groups };
+    while (try iterator.next()) |param| {
+        const accession = param.accession orelse continue;
         if (cv.termNumber("IMS", accession.raw)) |number| switch (number) {
-            imaging(Terms.EXTERNAL_OFFSET) => try setOnce(&result.offset, &entry.cv),
-            imaging(Terms.EXTERNAL_ARRAY_LENGTH) => try setOnce(&result.count, &entry.cv),
-            imaging(Terms.EXTERNAL_ENCODED_LENGTH) => try setOnce(&result.encoded_length, &entry.cv),
+            imaging(Terms.EXTERNAL_OFFSET) => try setOnce(&result.offset, param),
+            imaging(Terms.EXTERNAL_ARRAY_LENGTH) => try setOnce(&result.count, param),
+            imaging(Terms.EXTERNAL_ENCODED_LENGTH) => try setOnce(&result.encoded_length, param),
             imaging(Terms.EXTERNAL_DATA) => if (result.external_data == null) {
-                result.external_data = entry.cv;
+                result.external_data = param.*;
             },
             else => {},
         } else inline for (.{ model.Terms.MZ_ARRAY, model.Terms.INTENSITY_ARRAY, model.Terms.TIME_ARRAY }, 0..) |term, i| {
@@ -112,6 +111,12 @@ pub fn declared(array: model.Node, groups: []const cv.Group) Error!Declared {
     result.role = if (roles[0]) .mz else if (roles[1]) .intensity else if (roles[2]) .time else .other;
     return result;
 }
+
+const KNOWN = encoding.KNOWN ++ [_][]const u8{
+    Terms.EXTERNAL_ARRAY_LENGTH.raw, Terms.EXTERNAL_ENCODED_LENGTH.raw, Terms.EXTERNAL_DATA.raw,
+    Terms.INT8.raw,                  Terms.INT16.raw,                   model.Terms.MZ_ARRAY.raw,
+    model.Terms.INTENSITY_ARRAY.raw, model.Terms.TIME_ARRAY.raw,
+};
 
 fn imaging(comptime accession: cv.Accession) u32 {
     return cv.termNumber("IMS", accession.raw).?;

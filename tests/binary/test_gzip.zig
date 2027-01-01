@@ -224,7 +224,7 @@ test "[failure] - [gzip]: a reader's report names why its gzip input failed" {
         const Case = struct { length: usize, options: gzip.Options = .{}, named: bool = true, expected: []const u8 };
         for ([_]Case{
             .{ .length = 60, .expected = "compressed input is damaged (TruncatedInput)" },
-            .{ .length = file.len, .options = .{ .output_bytes = 9 }, .expected = "configured limit exceeded (LimitExceeded)" },
+            .{ .length = file.len, .options = .{ .output_bytes = 9 }, .expected = "limit exceeded (LimitExceeded)" },
             .{ .length = 60, .named = false, .expected = "input or output operation failed (ReadFailed)" },
         }) |case| {
             var input = std.Io.Reader.fixed(file[0..case.length]);
@@ -262,7 +262,7 @@ test "[failure] - [gzip]: every index refuses a gzip file, and no reader takes o
         try std.testing.expectError(error.UnsupportedSource, mzml.IndexedReader.buildWithDiagnostic(allocator, source, .{}, &report));
         try std.testing.expectEqual(.unsupported_source, report.?.id);
         var mgf_report: ?mgf.Diagnostic = null;
-        try std.testing.expectError(error.UnsupportedSource, mgf.IndexedReader.buildWithDiagnostic(allocator, source, .{}, &mgf_report));
+        try std.testing.expectError(error.UnsupportedSource, mgf.IndexedReader.buildWithDiagnostic(allocator, source, &mgf_report));
         try std.testing.expectEqual(.unsupported_source, mgf_report.?.id);
         try std.testing.expectError(error.UnsupportedSource, zmz.imzml.IndexedReader.build(allocator, source, .{ .bytes = "" }, .{}));
     }
@@ -299,9 +299,9 @@ fn copyInto(sink: *std.Io.Writer, which: enum { plain, indexed, blocks }) !void 
     var reader = try mzml.StreamReader.init(allocator, &input, .{});
     defer reader.deinit();
     var writer = if (which == .indexed)
-        try mzml.Writer.initIndexed(allocator, sink, .{}, .{})
+        try mzml.Writer.initIndexed(allocator, sink, .{})
     else
-        try mzml.Writer.init(allocator, sink, .{});
+        mzml.Writer.init(allocator, sink);
     defer writer.deinit();
     try writer.writeHeader((try reader.readHeader()).*);
     while (try reader.nextItem()) |item| try writer.writeItem(item);

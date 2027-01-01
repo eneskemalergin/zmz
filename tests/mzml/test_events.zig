@@ -88,46 +88,6 @@ test "[unit] - [mzML events]: report source spans of every element in any root a
     }
 }
 
-fn attributeLimitOutcome(input: *std.Io.Reader, limit: usize, out: *std.Io.Writer) !void {
-    var events = try mzml.Events.init(std.testing.allocator, input, .{ .attribute_bytes = limit });
-    defer events.deinit();
-    while (true) {
-        const event = events.next() catch |err| {
-            const report = events.diagnostic().?;
-            try out.print("{s} {any}", .{ @errorName(err), report.detail });
-            return;
-        } orelse return;
-        if (event.data != .start_element) continue;
-        for (event.data.start_element.attributes) |attribute| {
-            try out.print("{s}={s};", .{ attribute.name.raw, attribute.value });
-        }
-    }
-}
-
-test "[edge] - [mzML events]: applies attribute byte limits to the same totals when raw and decoded lengths differ" {
-    const namespace = "http://psi.hupo.org/ms/mzml";
-    for ([_][]const u8{ "a='&amp;&amp;&lt;&gt;'", "a='&#x1F600;'", "a='x&#10;y\tz'" }) |attributes| {
-        const document = try std.fmt.allocPrint(std.testing.allocator, "<mzML xmlns='{s}'><run {s}/></mzML>", .{ namespace, attributes });
-        defer std.testing.allocator.free(document);
-        var refused: usize = 0;
-        for (30..60) |limit| {
-            var whole_bytes: [512]u8 = undefined;
-            var whole_out = std.Io.Writer.fixed(&whole_bytes);
-            var whole = std.Io.Reader.fixed(document);
-            try attributeLimitOutcome(&whole, limit, &whole_out);
-            if (std.mem.startsWith(u8, whole_out.buffered(), "LimitExceeded")) refused += 1;
-            const cut = std.mem.indexOf(u8, document, "<run ").? + 5;
-            var buffer: [256]u8 = undefined;
-            var split: std.testing.Reader = .init(&buffer, &.{ .{ .buffer = document[0..cut] }, .{ .buffer = document[cut..] } });
-            var split_bytes: [512]u8 = undefined;
-            var split_out = std.Io.Writer.fixed(&split_bytes);
-            try attributeLimitOutcome(&split.interface, limit, &split_out);
-            try std.testing.expectEqualStrings(whole_out.buffered(), split_out.buffered());
-        }
-        try std.testing.expect(refused != 0 and refused != 30);
-    }
-}
-
 test "[regression] - [mzML events]: an empty default namespace is null, for the element that declares it" {
     var input = std.Io.Reader.fixed("<r xmlns='urn:r'><a xmlns=''/><b/></r>");
     var events = try mzml.Events.init(std.testing.allocator, &input, .{});
@@ -511,21 +471,15 @@ test "[failure] - [mzML events]: an input reader cannot reenter the stream it fe
     try hook.calls.expectAll();
 }
 
-test "[failure] - [mzML events]: report limits with their maximum" {
-    const cases = .{
-        .{ "<root a='1' b='2' c='3'/>", mzml.Diagnostic.Limit.attributes, 2 },
-        .{ "<root xmlns='urn:d' xmlns:p='urn:p' a='1'/>", mzml.Diagnostic.Limit.attributes, 2 },
-        .{ "<?xml version='1.0'" ++ " " ** 4096 ++ "?><root/>", mzml.Diagnostic.Limit.xml_declaration_bytes, 4096 },
-    };
-    inline for (cases) |case| {
-        var input = std.Io.Reader.fixed(case[0]);
-        var events = try mzml.Events.init(std.testing.allocator, &input, .{ .attributes = 2 });
-        defer events.deinit();
-        try std.testing.expectError(error.LimitExceeded, events.next());
-        const limit = events.diagnostic().?.detail.limit;
-        try std.testing.expectEqual(case[1], limit.name);
-        try std.testing.expectEqual(case[2], limit.maximum);
-    }
+test "[failure] - [mzML events]: report the limit of elements that nest too deep" {
+    var input = std.Io.Reader.fixed("<a>" ** (mzml.MAX_DEPTH + 1));
+    var events = try mzml.Events.init(std.testing.allocator, &input, .{});
+    defer events.deinit();
+    for (0..mzml.MAX_DEPTH) |_| try std.testing.expect((try events.next()).?.data == .start_element);
+    try std.testing.expectError(error.LimitExceeded, events.next());
+    const report = events.diagnostic().?;
+    try std.testing.expectEqual(mzml.Diagnostic.Detail{ .limit = .{ .name = .depth, .maximum = mzml.MAX_DEPTH } }, report.detail);
+    try std.testing.expectEqual(@as(u64, 3 * mzml.MAX_DEPTH), report.location.?.input_event);
 }
 
 test "[failure] - [mzML events]: readers report the same broken rule" {

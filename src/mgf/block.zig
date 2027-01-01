@@ -374,24 +374,22 @@ pub fn findBreak(bytes: []const u8, start: usize) ?usize {
 
 pub const PeakRun = struct { lines: usize, end: usize };
 
-pub fn peakRun(bytes: []const u8, start: usize, line_bytes: usize, max_lines: usize) PeakRun {
+pub fn peakRun(bytes: []const u8, start: usize) PeakRun {
     const STEP = 64;
     const Bytes = @Vector(STEP, u8);
     var run: PeakRun = .{ .lines = 0, .end = start };
     var position = start;
     var begins: u64 = 1;
-    while (bytes.len - position > STEP and position + STEP - run.end <= line_bytes) : (position += STEP) {
+    while (bytes.len - position > STEP) : (position += STEP) {
         const step: Bytes = bytes[position..][0..STEP].*;
         const lf: u64 = @bitCast(step == @as(Bytes, @splat('\n')));
         const cr: u64 = @bitCast(step == @as(Bytes, @splat('\r')));
         const digits: u64 = @bitCast(step -% @as(Bytes, @splat('0')) < @as(Bytes, @splat(10)));
-        const before_lf = lf >> 1 | @as(u64, @intFromBool(bytes[position + STEP] == '\n')) << 63;
-        const ends = lf | (cr & ~before_lf);
+        var ends = lf | (cr & ~(lf >> 1));
+        if (cr >> 63 != 0 and bytes[position + STEP] == '\n') ends &= ~(@as(u64, 1) << 63);
         const other = (ends << 1 | begins) & ~digits;
         const whole = ends & ((other & -%other) -% 1);
-        const count = @popCount(whole);
-        if (count > max_lines - run.lines) break;
-        run.lines += count;
+        run.lines += @popCount(whole);
         if (whole != 0) run.end = position + STEP - @clz(whole);
         if (other != 0) break;
         begins = ends >> 63;
@@ -575,7 +573,7 @@ test "[property] - [MGF block]: finds line breaks across word boundaries" {
     }
 }
 
-test "[property] - [MGF block]: a run of peak lines ends where reading them one at a time would, within the limits" {
+test "[property] - [MGF block]: a run of peak lines ends where reading them one at a time would" {
     var prng = std.Random.DefaultPrng.init(11);
     const random = prng.random();
     var bytes: [600]u8 = undefined;
@@ -588,22 +586,18 @@ test "[property] - [MGF block]: a run of peak lines ends where reading them one 
             bytes[at..][0..2].* = ending;
         }
         const text = bytes[0..random.uintAtMost(usize, bytes.len)];
-        const line_bytes = random.intRangeAtMost(usize, 1, 200);
-        const max_lines = random.uintAtMost(usize, 60);
-        const run = peakRun(text, 0, line_bytes, max_lines);
+        const run = peakRun(text, 0);
         var count: usize = 0;
         var position: usize = 0;
         while (position < run.end) : (count += 1) {
             try std.testing.expect(std.ascii.isDigit(text[position]));
             const end = nextLine(text, position);
-            try std.testing.expect(end.text_end != text.len and end.next - position <= line_bytes);
+            try std.testing.expect(end.text_end != text.len);
             position = end.next;
         }
         try std.testing.expectEqual(run, PeakRun{ .lines = count, .end = position });
-        try std.testing.expect(count <= max_lines);
         const next = nextLine(text, position);
-        const stopped = position == text.len or !std.ascii.isDigit(text[position]) or text.len - position <= 2 * 64 + (next.next - position) or
-            next.next - position + 64 > line_bytes or count + 64 > max_lines;
+        const stopped = position == text.len or !std.ascii.isDigit(text[position]) or text.len - position <= 2 * 64 + (next.next - position);
         try std.testing.expect(stopped);
     }
 }

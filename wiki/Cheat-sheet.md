@@ -173,7 +173,7 @@ fn every(_: ?*anyopaque, _: Reader.Selection) mzml.model.MetadataError!Reader.Pa
 ```zig
 // Copy everything, the XML between records included, into an indexed file. `output` is the file
 // writer of a new, empty file. For plain mzML pass null in place of the last .{}.
-var writer = try mzml.Writer.initFile(allocator, &output, .{}, .{});
+var writer = try mzml.Writer.initFile(allocator, &output, .{});
 defer writer.deinit();
 try writer.writeHeader((try reader.readHeader()).*);
 while (try reader.nextItem()) |item| try writer.writeItem(item);
@@ -204,7 +204,7 @@ A read that fails, and one that returns null, count as the next read too.
 
 - **`diagnostic()`** of the reader, writer, or index that failed says what broke and where, down to the byte and, past the header, the record: print it with `{f}`.
 - **`FailedState`** means an earlier call failed. A reader or writer stops at its first failure. Index lookups and the decode calls of `DecodedArrays` stand alone: one may fail and the next succeed.
-- **`LimitExceeded`** means that the file wants more than a [limit](Limits-and-safety) allows. The diagnostic names the limit.
+- **`OutOfMemory`** is the only limit on size, and your allocator sets it. [Limits and safety](Limits-and-safety#a-ceiling-for-files-from-strangers) shows how.
 - **Every error name**, with its cause and what to do, is in the [Error index](Error-index).
 
 ## Easy to get wrong

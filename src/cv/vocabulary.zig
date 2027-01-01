@@ -113,7 +113,7 @@ pub const Core = struct {
     names: Strings,
     obsolete: []const bool,
     subset_names: Strings = .{},
-    subsets: Lists(u8) = .{},
+    subsets: Lists(u16) = .{},
     aliases: Strings = .{},
     alias_terms: []const u32 = &.{},
     parents: Lists(u32),
@@ -189,7 +189,7 @@ pub const Term = struct {
 
     pub fn subsets(self: Term) StringIterator {
         const core = self.resource.core;
-        return .{ .indexes = .{ .u8s = core.subsets.get(self.index) }, .strings = core.subset_names };
+        return .{ .indexes = .{ .u16s = core.subsets.get(self.index) }, .strings = core.subset_names };
     }
 
     pub fn inSubset(self: Term, subset: []const u8) bool {
@@ -300,7 +300,7 @@ pub const TermIterator = struct {
 };
 
 pub const StringIterator = struct {
-    indexes: union(enum) { u8s: []const u8, u32s: []const u32 },
+    indexes: union(enum) { u16s: []const u16, u32s: []const u32 },
     strings: Strings,
     position: usize = 0,
 

@@ -10,7 +10,7 @@ test "[integration] - [mzML extensions]: array replacement retains XML and late 
     defer reader.deinit();
     const header = try reader.readHeader();
     const original = (try reader.nextRecord()).?;
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
@@ -25,7 +25,7 @@ test "[integration] - [mzML extensions]: array replacement retains XML and late 
     record.children = &.{ original.node.children[0], array_list };
     var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink.writer, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink.writer);
     defer writer.deinit();
     try writer.writeHeader(header.*);
     try writer.beginListWithAttributes(.spectrum_list, 1, header.spectrum_list.?.attributes);
@@ -56,7 +56,7 @@ fn reencodeReferenceAllocated(allocator: std.mem.Allocator) !void {
     defer reader.deinit();
     const header = try reader.readHeader();
     const source = (try reader.nextRecord()).?;
-    var header_builder = mzml.Builder.init(allocator, .{});
+    var header_builder = mzml.Builder.init(allocator);
     defer header_builder.deinit();
     var encoder = mzml.arrays.Encoder.init(allocator, .fast);
     defer encoder.deinit();
@@ -65,7 +65,7 @@ fn reencodeReferenceAllocated(allocator: std.mem.Allocator) !void {
     try std.testing.expectEqual(@as(usize, 2), prepared_header.header.groups.len);
     try std.testing.expectEqualDeep(header.groups, prepared_header.source_groups);
     try std.testing.expectEqualDeep(header.groups[0].entries[0].cv.xml, prepared_header.header.groups[1].entries[0].cv.xml);
-    var builder = mzml.Builder.init(allocator, .{});
+    var builder = mzml.Builder.init(allocator);
     defer builder.deinit();
     const values = [_]f32{ 5, 6 };
     const first_source = source.binaryArrays()[0];
@@ -84,7 +84,7 @@ fn reencodeReferenceAllocated(allocator: std.mem.Allocator) !void {
     record.children = &.{ source.node.children[0], list };
     var buffer: [8192]u8 = undefined;
     var sink = std.Io.Writer.fixed(&buffer);
-    var writer = try mzml.Writer.initIndexed(allocator, &sink, .{}, .{});
+    var writer = try mzml.Writer.initIndexed(allocator, &sink, .{});
     defer writer.deinit();
     try writer.writeHeader(prepared_header.header);
     try writer.beginListWithAttributes(.spectrum_list, 1, header.spectrum_list.?.attributes);
@@ -124,11 +124,11 @@ test "[integration] - [parameter namespaces]: reencoding keeps reference and mem
                 "<userParam xmlns:t='urn:label' name='note' type='t:Label'/>" ++
                 "<cvParam accession='MS:1000514'/><binary>AAAAAAAA8D8=</binary>" ++
                 "</binaryDataArray></binaryDataArrayList></spectrum></spectrumList></run></mzML>";
-            var header_builder = mzml.Builder.init(allocator, .{});
+            var header_builder = mzml.Builder.init(allocator);
             defer header_builder.deinit();
             var encoder = mzml.arrays.Encoder.init(allocator, .fast);
             defer encoder.deinit();
-            var builder = mzml.Builder.init(allocator, .{});
+            var builder = mzml.Builder.init(allocator);
             defer builder.deinit();
             const values = [_]f32{3};
             const prepared = blk: {
@@ -193,14 +193,14 @@ test "[integration] - [mzML containers]: prepared writing preserves extra contai
             defer reader.deinit();
             const header = try reader.readHeader();
             const record = (try reader.nextRecord()).?;
-            var header_builder = mzml.Builder.init(allocator, .{});
+            var header_builder = mzml.Builder.init(allocator);
             defer header_builder.deinit();
             var encoder = mzml.arrays.Encoder.init(allocator, .fast);
             defer encoder.deinit();
             const prepared_header = try header_builder.reencoding(header.*, &.{.{ .primitive = .float32, .pipeline = .none }});
             try std.testing.expectEqual(@as(usize, 2), prepared_header.header.groups.len);
             try std.testing.expectEqualStrings("zmz-reencoded-1", prepared_header.header.groups[1].id);
-            var builder = mzml.Builder.init(allocator, .{});
+            var builder = mzml.Builder.init(allocator);
             defer builder.deinit();
             const first = try prepared_header.prepareArray(&builder, f32, &.{1}, record.binaryArrays()[0], .{}, &encoder);
             const second = try prepared_header.prepareArray(&builder, f32, &.{2}, record.binaryArrays()[1], .{}, &encoder);
@@ -213,7 +213,7 @@ test "[integration] - [mzML containers]: prepared writing preserves extra contai
             node.children = children;
             var bytes: [16 * 1024]u8 = undefined;
             var sink: std.Io.Writer = .fixed(&bytes);
-            var writer = try mzml.Writer.initIndexed(allocator, &sink, .{}, .{});
+            var writer = try mzml.Writer.initIndexed(allocator, &sink, .{});
             defer writer.deinit();
             try writer.writeHeader(prepared_header.header);
             try writer.beginListWithAttributes(.spectrum_list, 1, header.spectrum_list.?.attributes);
@@ -266,7 +266,7 @@ test "[integration] - [group reencoding]: handles partial groups, ID collisions,
         .content = &.{ .items = &.{ .{ .children = 3 }, .{ .xml = "<e:note xmlns:e='urn:producer'/>" } } },
     };
     const header: mzml.model.Header = .{ .document = .{ .kind = .mzml, .children = &.{list} }, .run = .{ .kind = .run }, .groups = &.{} };
-    var owner = mzml.Builder.init(std.testing.allocator, .{});
+    var owner = mzml.Builder.init(std.testing.allocator);
     defer owner.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
@@ -284,7 +284,7 @@ test "[integration] - [group reencoding]: handles partial groups, ID collisions,
     try std.testing.expectEqualDeep(list.content.?.items, copied_list.content.?.items[0..2]);
     try std.testing.expectEqual(@as(usize, 2), copied_list.content.?.items[2].children);
     try std.testing.expectEqualDeep(&xml, prepared.header.groups[3].entries[0].cv.xml.?);
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     const array: mzml.model.Node = .{
         .kind = .binary_data_array,
@@ -300,9 +300,6 @@ test "[integration] - [group reencoding]: handles partial groups, ID collisions,
         error.GroupRewriteRequired,
         prepared.prepareArray(&builder, i32, &.{1}, array, .{ .pipeline = .zlib }, &encoder),
     );
-    var limited = mzml.Builder.init(std.testing.allocator, .{ .bytes = 1 });
-    defer limited.deinit();
-    try std.testing.expectError(error.LimitExceeded, limited.reencoding(header, &.{.{ .primitive = .float32, .pipeline = .zlib }}));
 }
 
 fn replaceArrayAllocated(allocator: std.mem.Allocator) !void {
@@ -325,7 +322,7 @@ fn replaceArrayAllocated(allocator: std.mem.Allocator) !void {
         .params = &.{ .{ .group_ref = .{ .ref = "encoding" } }, .{ .user = .{ .name = "local note", .value = "" } }, params[1], params[2] },
         .children = &.{.{ .kind = .binary, .attributes = &.{.{ .name = "extra", .value = "binary" }}, .text = "A" ** 8192 }},
     };
-    var builder = mzml.Builder.init(allocator, .{ .bytes = 4096 });
+    var builder = mzml.Builder.init(allocator);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(allocator, .fast);
     defer encoder.deinit();
@@ -334,10 +331,6 @@ fn replaceArrayAllocated(allocator: std.mem.Allocator) !void {
             builder.reset();
             const values = [_]f32{ 2, 4 };
             const result = try builder.prepareArrayFrom(f32, values[0..length], source, &groups, .{ .pipeline = pipeline }, &encoder);
-            var copied = mzml.Builder.init(allocator, .{});
-            defer copied.deinit();
-            _ = try copied.node(result.array.node);
-            try std.testing.expectEqual(copied.limits.bytes - copied.remaining, builder.limits.bytes - builder.remaining);
             try std.testing.expectEqual(length, result.array.length);
             try std.testing.expect(result.array.is_default);
             try std.testing.expectEqual(null, result.array.node.child(.binary).?.text);
@@ -370,12 +363,12 @@ test "[integration] - [array replacement]: preserves source metadata while chang
     try std.testing.checkAllAllocationFailures(std.testing.allocator, replaceArrayAllocated, .{});
 }
 
-test "[regression] - [array replacement]: charges only final metadata and outlives the source" {
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+test "[regression] - [array replacement]: the result outlives its source" {
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
-    var copied = mzml.Builder.init(std.testing.allocator, .{});
+    var copied = mzml.Builder.init(std.testing.allocator);
     defer copied.deinit();
     const values = [_]f64{ 5, 6 };
     const nodes = blk: {
@@ -389,36 +382,20 @@ test "[regression] - [array replacement]: charges only final metadata and outliv
         var expected_source = source;
         expected_source.children = &.{binary};
         const expected = try copied.node(expected_source);
-        const bytes = copied.limits.bytes - copied.remaining;
-        var limited = mzml.Builder.init(std.testing.allocator, .{ .bytes = bytes - 1 });
-        defer limited.deinit();
-        try std.testing.expectError(error.LimitExceeded, limited.prepareArrayFrom(f64, &values, source, header.groups, .{}, &encoder));
-        var exact = mzml.Builder.init(std.testing.allocator, .{ .bytes = bytes });
-        defer exact.deinit();
-        const bounded = try exact.prepareArrayFrom(f64, &values, source, header.groups, .{}, &encoder);
-        try std.testing.expectEqual(@as(usize, 0), exact.remaining);
-        try std.testing.expectEqualDeep(expected, bounded.array.node);
-        try std.testing.expectError(error.LimitExceeded, exact.prepareArrayFrom(f64, &values, source, header.groups, .{}, &encoder));
-        exact.reset();
-        const retried = try exact.prepareArrayFrom(f64, &values, source, header.groups, .{}, &encoder);
-        try std.testing.expectEqualDeep(expected, retried.array.node);
         const result = try builder.prepareArrayFrom(f64, &values, source, header.groups, .{}, &encoder);
         break :blk .{ expected, result.array.node };
     };
     try std.testing.expectEqualDeep(nodes[0], nodes[1]);
-    try std.testing.expectEqual(copied.remaining, builder.remaining);
-    builder.reset();
-    try std.testing.expectEqual(builder.limits.bytes, builder.remaining);
     try std.testing.expectEqualStrings("24", nodes[0].attribute("encodedLength").?);
 }
 
-test "[failure] - [array replacement]: rejects missing groups, extra binary children, and the byte limit" {
+test "[failure] - [array replacement]: rejects missing groups and extra binary children" {
     var input = std.Io.Reader.fixed(support.DOCUMENT);
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
     defer reader.deinit();
     const header = try reader.readHeader();
     const source = (try reader.nextRecord()).?.binaryArrays()[0];
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
@@ -426,9 +403,6 @@ test "[failure] - [array replacement]: rejects missing groups, extra binary chil
     var extra_child = source;
     extra_child.children = &.{ source.children[0], .{ .kind = .binary } };
     try std.testing.expectError(error.InvalidStructure, builder.prepareArrayFrom(f64, &.{1}, extra_child, header.groups, .{}, &encoder));
-    var limited = mzml.Builder.init(std.testing.allocator, .{ .bytes = 1 });
-    defer limited.deinit();
-    try std.testing.expectError(error.LimitExceeded, limited.prepareArrayFrom(f64, &.{1}, source, header.groups, .{}, &encoder));
 }
 
 test "[integration] - [record editing]: changes values and length while retaining source references" {
@@ -449,7 +423,7 @@ test "[integration] - [record editing]: changes values and length while retainin
     const original = (try reader.nextDecodedRecord(&decoded)).?;
     const values = [_]f64{ decoded.get(0).?.values.float64[0] * 2, 3 };
     const old_array = original.binaryArrays()[0];
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
@@ -468,7 +442,7 @@ test "[integration] - [record editing]: changes values and length while retainin
     changed_record.children = &.{changed_list};
     var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var writer = try mzml.Writer.initIndexed(std.testing.allocator, &sink.writer, .{}, .{});
+    var writer = try mzml.Writer.initIndexed(std.testing.allocator, &sink.writer, .{});
     defer writer.deinit();
     try writer.writeHeader(header.*);
     try writer.beginList(.spectrum_list, 1, "dp");
@@ -491,7 +465,7 @@ test "[integration] - [record editing]: changes values and length while retainin
 }
 
 test "[integration] - [prepared construction]: declares the encoding and borrows the values until written" {
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
@@ -526,11 +500,11 @@ test "[integration] - [prepared construction]: declares the encoding and borrows
 }
 
 test "[integration] - [prepared construction]: keeps builder and writer failure checks" {
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
-    var other = mzml.Builder.init(std.testing.allocator, .{});
+    var other = mzml.Builder.init(std.testing.allocator);
     defer other.deinit();
     const options = support.MZ_OPTIONS;
     var intensity_options = options;
@@ -552,7 +526,7 @@ test "[integration] - [prepared construction]: keeps builder and writer failure 
     try std.testing.expectError(error.InvalidOptions, builder.prepareArray(f64, &.{1}, unnamed, &encoder));
     const single = try builder.record(.spectrum, "scan=1", 0, 1, &.{}, &.{}, &.{a.array});
     try std.testing.expectEqual(@as(usize, 1), single.binaryArrays().len);
-    var stale = mzml.Builder.init(std.testing.allocator, .{});
+    var stale = mzml.Builder.init(std.testing.allocator);
     defer stale.deinit();
     const old = try stale.prepareArray(f64, &.{1}, options, &encoder);
     stale.reset();
@@ -577,16 +551,13 @@ test "[integration] - [prepared construction]: keeps builder and writer failure 
         bad.encoding.fixed_point = 0;
         _ = try builder.prepareArray(f64, &.{}, bad, &encoder);
     }
-    var limited = mzml.Builder.init(std.testing.allocator, .{ .bytes = 1 });
-    defer limited.deinit();
-    try std.testing.expectError(error.LimitExceeded, limited.prepareArray(f64, &.{1}, options, &encoder));
     const record = try builder.record(.spectrum, "scan=1", 0, 1, &.{}, &.{}, &.{ a.array, b.array });
     var input = std.Io.Reader.fixed(support.DOCUMENT);
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
     defer reader.deinit();
     var buffer: [8192]u8 = undefined;
     var sink = std.Io.Writer.fixed(&buffer);
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink);
     defer writer.deinit();
     try writer.writeHeader((try reader.readHeader()).*);
     try writer.beginList(.spectrum_list, 1, "dp");
@@ -651,7 +622,7 @@ test "[integration] - [mzML construction]: cleans failed allocations and keeps s
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
     defer reader.deinit();
     var header = (try reader.readHeader()).*;
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     header.run.kind = .scan;
     try std.testing.expectError(error.InvalidStructure, builder.header(header));
@@ -687,7 +658,7 @@ test "[integration] - [mzML construction]: cleans failed allocations and keeps s
 }
 
 test "[failure] - [mzML construction]: rejects nodes nested past the depth ceiling" {
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var chain: [mzml.MAX_DEPTH + 1]mzml.model.Node = undefined;
     _ = try builder.node(support.nest(chain[1..]));
@@ -696,7 +667,7 @@ test "[failure] - [mzML construction]: rejects nodes nested past the depth ceili
 }
 
 test "[integration] - [mzML binary construction]: preserves text without decoding it" {
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "", "0" },
@@ -722,7 +693,7 @@ test "[integration] - [mzML binary construction]: preserves text without decodin
 }
 
 test "[integration] - [mzML construction]: preserves partial fields and supplied array order" {
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     const source: mzml.model.Header = .{
         .document = .{ .kind = .mzml, .attributes = &.{.{ .name = "version", .value = "1.1.0" }} },
@@ -777,7 +748,7 @@ test "[integration] - [mzML header IDs]: preserves document labels, run labels, 
         var input = std.Io.Reader.fixed(source);
         var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
         defer reader.deinit();
-        var builder = mzml.Builder.init(std.testing.allocator, .{});
+        var builder = mzml.Builder.init(std.testing.allocator);
         defer builder.deinit();
         const copied = try builder.header((try reader.readHeader()).*);
         try std.testing.expectEqualStrings(id, copied.document.attribute("id").?);
@@ -788,7 +759,7 @@ test "[integration] - [mzML header IDs]: preserves document labels, run labels, 
         var source_input = std.Io.Reader.fixed(source);
         var source_reader = try mzml.StreamReader.init(std.testing.allocator, &source_input, .{});
         defer source_reader.deinit();
-        var owner = mzml.Builder.init(std.testing.allocator, .{});
+        var owner = mzml.Builder.init(std.testing.allocator);
         defer owner.deinit();
         const copied = try owner.header((try source_reader.readHeader()).*);
         try std.testing.expectEqualStrings(id, copied.run.attribute("id").?);
@@ -797,7 +768,7 @@ test "[integration] - [mzML header IDs]: preserves document labels, run labels, 
     var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
     defer reader.deinit();
     var header = (try reader.readHeader()).*;
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     for ([_][]const u8{ "example", "missing", "sw" }) |reference| {
         header.run.attributes = &.{
@@ -814,9 +785,9 @@ test "[failure] - [group reencoding]: refuses a reencoding whose builder was res
     defer reader.deinit();
     const header = try reader.readHeader();
     const record = (try reader.nextRecord()).?;
-    var header_builder = mzml.Builder.init(std.testing.allocator, .{});
+    var header_builder = mzml.Builder.init(std.testing.allocator);
     defer header_builder.deinit();
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
@@ -843,7 +814,7 @@ test "[failure] - [mzML builder]: resolves an annotated group reference as param
     const values = [_]f64{ 1, 2 };
     var encoder = mzml.arrays.Encoder.init(std.testing.allocator, .fast);
     defer encoder.deinit();
-    var builder = mzml.Builder.init(std.testing.allocator, .{});
+    var builder = mzml.Builder.init(std.testing.allocator);
     defer builder.deinit();
     const referring = struct {
         fn array(ref: mzml.cv.GroupRef) mzml.model.Node {

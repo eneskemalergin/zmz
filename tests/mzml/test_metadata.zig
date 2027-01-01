@@ -313,11 +313,11 @@ test "[integration] - [mzML scientific metadata]: keeps all scans, ions, and win
         var input = std.Io.Reader.fixed(source);
         var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
         defer reader.deinit();
-        header = try mzml.owned.Header.init(std.testing.allocator, (try reader.readHeader()).*, .{});
+        header = try mzml.owned.Header.init(std.testing.allocator, (try reader.readHeader()).*);
         errdefer header.deinit();
-        spectrum = try mzml.owned.Record.init(std.testing.allocator, (try reader.nextRecord()).?, .{});
+        spectrum = try mzml.owned.Record.init(std.testing.allocator, (try reader.nextRecord()).?);
         errdefer spectrum.deinit();
-        chromatogram = try mzml.owned.Record.init(std.testing.allocator, (try reader.nextRecord()).?, .{});
+        chromatogram = try mzml.owned.Record.init(std.testing.allocator, (try reader.nextRecord()).?);
         errdefer chromatogram.deinit();
         try std.testing.expectEqual(null, try reader.nextRecord());
     }
@@ -383,7 +383,7 @@ test "[integration] - [mzML scientific metadata]: keeps all scans, ions, and win
 
     var bytes: [8192]u8 = undefined;
     var sink = std.Io.Writer.fixed(&bytes);
-    var writer = try mzml.Writer.init(std.testing.allocator, &sink, .{});
+    var writer = mzml.Writer.init(std.testing.allocator, &sink);
     defer writer.deinit();
     try writer.writeHeader(header.value);
     try writer.beginList(.spectrum_list, 1, "dp");
@@ -408,7 +408,7 @@ test "[integration] - [mzML scientific metadata]: keeps all scans, ions, and win
             .policy = .rebuild,
         });
         defer index.deinit();
-        indexed_header = try mzml.owned.Header.init(std.testing.allocator, index.header().*, .{});
+        indexed_header = try mzml.owned.Header.init(std.testing.allocator, index.header().*);
         errdefer indexed_header.deinit();
         indexed_record = (try index.byId(std.testing.allocator, record.id)).?;
     }

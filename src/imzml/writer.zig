@@ -30,7 +30,6 @@ pub const Options = struct {
     mode: parameters.Mode = .processed,
     checksum: Ibd.ChecksumKind = .sha1,
     uuid: ?Uuid = null,
-    limits: MzmlWriter.Limits = .{},
 };
 
 pub const Error = MzmlWriter.Error || External.Error || std.Io.Writer.Error || std.mem.Allocator.Error ||
@@ -75,7 +74,7 @@ pub fn init(
     };
     return .{
         .allocator = allocator,
-        .inner = try MzmlWriter.initFile(allocator, document, options.limits, null),
+        .inner = try MzmlWriter.initFile(allocator, document, null),
         .binary = binary,
         .options = options,
         .id = id,

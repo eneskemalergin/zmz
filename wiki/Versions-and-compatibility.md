@@ -15,6 +15,7 @@ A document says what it is by its XML namespace, and that is what zmz goes by:
 The revision 1.1.1 of either format counts as 1.1.
 
 - **Any other namespace** is `WrongNamespace`, the drafts before 1.0 included.
+- **No namespace at all** is read as mzML 1.1. MSFragger 3.6 and ThermoRawFileParser 1.2.3 wrote such files. Written again, they get the namespace that they lack.
 - **The `version` attribute decides nothing.** Converters write `version="1.1.0"` on files with newer terms, and some write nothing. zmz keeps what it finds.
 
 ### Files from 2008

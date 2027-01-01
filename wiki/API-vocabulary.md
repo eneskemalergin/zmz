@@ -101,9 +101,7 @@ pub const ExpansionError = error{
     MissingGroup,
     DuplicateGroup,
     NestedGroup,
-    ExpansionLimit,
 };
-pub const EXPANSION_WORK = 1_000_000;
 ```
 
 - **`EffectiveIterator`** walks a node's parameters with every group reference replaced by the group's own: `var it: cv.EffectiveIterator = .{ .entries = node.params, .groups = header.groups };`. It returns `.cv` and `.user` entries only.
@@ -139,7 +137,6 @@ resources: []const Vocabulary,
 declarations: []const cv.Declaration,
 bindings: []const Binding = &.{},
 known_versions: []const KnownVersion = &.{},
-max_work: usize = 100_000,
 
 pub const BUNDLED: []const Vocabulary = &generated_data.RESOURCES;
 
@@ -188,7 +185,7 @@ pub const KnownVersion = struct {
 };
 ```
 
-- **`init`** takes `try header.cvDeclarations(allocator)` and uses the two bundled vocabularies. It borrows the declarations. The resolver is a plain value: change `resources`, `bindings`, or `max_work` on it as you like.
+- **`init`** takes `try header.cvDeclarations(allocator)` and uses the two bundled vocabularies. It borrows the declarations. The resolver is a plain value: change `resources` or `bindings` on it as you like.
 - **`resolve`** answers for the term and for its unit. What a file gets wrong is a flag in `issues`, and an error only means that the question itself has no single answer. `match` is null for an accession the vocabulary does not have, and also when the file refers to a vocabulary that the resolver does not have, with `issues.unrecognized_resource`.
 - **`Quantity(T)`** is `.value`, not converted, with `.parameter`, the same as `resolve` returns.
 - **`unit_allowed`** is `not_declared` when the vocabulary lists no unit for the term, which forbids none.
@@ -250,7 +247,7 @@ pub const Identity = struct {
 - **`isA`** is true for the term itself and for everything above it.
 - **`valueTypes`** follows `has_value_type` from a term to the types its value may have, such as `xsd:float`, and fills `output` with them.
 - **`count`** and **`term(i)`** walk all terms in the order of their accessions.
-- **`parseObo`** reads an OBO file of up to 32 MiB. It borrows the strings of `identity`, which must outlive the result, and copies the rest. Hand `parsed.vocabulary` to a resolver. `namespace` is the prefix of its accessions, such as `IMS`, and `uri`, `declaration_uris`, and the names are how files declare it. A `source_version` that you set must match the file.
+- **`parseObo`** reads an OBO file below 4 GiB. It borrows the strings of `identity`, which must outlive the result, and copies the rest. Hand `parsed.vocabulary` to a resolver. `namespace` is the prefix of its accessions, such as `IMS`, and `uri`, `declaration_uris`, and the names are how files declare it. A `source_version` that you set must match the file.
 - `Identity` has more fields that record where a vocabulary came from: `repository`, `commit`, `path`, `retrieved`, `license`, `attribution`, `sha256`, `artifact_version`, and `counts`. All have defaults.
 - The other types in `cv.Vocabulary` (`Core`, `Tiers`, `Lists`, and so on) are the layout of the tables, which only generated code and `parseObo` build.
 

@@ -83,7 +83,7 @@ fn keepIds(allocator: std.mem.Allocator, reader: *mzml.StreamReader) !std.ArrayL
 ```zig
 fn keepFirst(allocator: std.mem.Allocator, reader: *mzml.StreamReader) !?mzml.owned.Record {
     const record = try reader.nextRecord() orelse return null;
-    return try mzml.owned.Record.init(allocator, record, .{});
+    return try mzml.owned.Record.init(allocator, record);
 }
 ```
 

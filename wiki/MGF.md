@@ -142,14 +142,14 @@ error: InvalidValue
 
 The report belongs to the block, `block.diagnostic()`, and names the line. The reader itself is unharmed: a program that catches the error can go on to the next block. These do stop it:
 
-| Input                   | Error                 |
-| ----------------------- | --------------------- |
-| nested `BEGIN IONS`     | `InvalidStructure`    |
-| stray `END IONS`        | `InvalidStructure`    |
-| block cut short         | `TruncatedSource`     |
-| [limit](#limits) passed | `LimitExceeded`       |
-| UTF-16 or UTF-32 mark   | `UnsupportedEncoding` |
-| gzip bytes              | `UnsupportedEncoding` |
+| Input                 | Error                 |
+| --------------------- | --------------------- |
+| nested `BEGIN IONS`   | `InvalidStructure`    |
+| stray `END IONS`      | `InvalidStructure`    |
+| block cut short       | `TruncatedSource`     |
+| block [past 4 GiB](#limits) | `LimitExceeded` |
+| UTF-16 or UTF-32 mark | `UnsupportedEncoding` |
+| gzip bytes            | `UnsupportedEncoding` |
 
 A nested `BEGIN IONS` stands inside an open block, and a stray `END IONS` outside any. The encodings are recognized by the first bytes of the file.
 
@@ -239,7 +239,7 @@ A block need not have a `PEPMASS` or an `RTINSECONDS`, and either may be broken.
 ## Find a block by title
 
 ```zig
-var index = try mgf.IndexedReader.build(allocator, .{ .file = .{ .handle = file, .io = io } }, .{});
+var index = try mgf.IndexedReader.build(allocator, .{ .file = .{ .handle = file, .io = io } });
 defer index.deinit();
 var found = try index.byTitle(allocator, "run7.1034.1034.2") orelse return;
 defer found.deinit();
@@ -252,16 +252,9 @@ Titles need not be unique. One that several blocks share returns `AmbiguousId`, 
 
 ## Limits
 
-`Reader.Limits` bounds what one file can make the reader hold, and a limit error names the field to raise:
+A block with the lines before it stays below 4 GiB, and so does the header, because positions in them are 32-bit numbers. Past that the reader returns `LimitExceeded` at the line that goes too far. Nothing else is bounded, so memory goes by the longest block: [Limits and safety](Limits-and-safety#a-ceiling-for-files-from-strangers) shows how to set a ceiling.
 
-| Field          |    Default | Bounds            |
-| -------------- | ---------: | ----------------- |
-| `line_bytes`   |      1 MiB | one line          |
-| `block_bytes`  |    256 MiB | one block         |
-| `header_bytes` |     64 MiB | the header        |
-| `lines`        | 16,000,000 | lines of one part |
-
-The trailer is bounded like a block. Mascot's search parameters (`CLE`, `MODS`, `TOL`) are text like any other key: read them with `get`.
+Mascot's search parameters (`CLE`, `MODS`, `TOL`) are text like any other key: read them with `get`.
 
 ## Where to go next
 

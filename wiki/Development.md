@@ -39,7 +39,7 @@ flowchart TB
 
 - **`src/mzml`** is the model, the readers, the writer, and the builder. The forward reader and the index share one engine, `internal/reader_engine.zig`.
 - **`src/imzml`** adds the binary file and the link between the two files to `src/mzml`, and **`src/mgf`** stands alone.
-- **`src/xml`** knows XML, and of mzML only the namespaces. Well-formedness, encodings, namespaces, and the limits that keep a parser in bounds are here.
+- **`src/xml`** knows XML, and of mzML only the namespaces. Well-formedness, encodings, and namespaces are here.
 - **`src/binary`** allocates only for the zlib and Zstandard state and in `arrays.Encoder`.
 - **`src/cv`** has parameters as written, the generated vocabulary tables, the OBO parser, and the resolver.
 - **At the top of `src/`** is what every format needs: the decimal grammar, the compact ID index, files read by offset, and the numbered diagnostic IDs. `root.zig` is what `@import("zmz")` sees.

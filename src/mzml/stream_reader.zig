@@ -15,7 +15,6 @@ const Diagnostic = @import("diagnostic.zig");
 const Engine = @import("internal/reader_engine.zig");
 
 pub const StreamReader = struct {
-    pub const Limits = Engine.Limits;
     pub const Payload = Engine.Payload;
     pub const ArraySelector = Engine.ArraySelector;
     pub const Selection = Engine.Selection;

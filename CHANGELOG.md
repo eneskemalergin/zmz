@@ -6,6 +6,33 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+Two changes need action:
+
+- **Take the limits out of your calls.** The options that set them are gone, and so are the arguments that carried them, as in this call. `mzml.Writer.init` takes no `try` any more. The compiler names every place. If your program relied on `array_bytes` to refuse large arrays, compare an array's length with your own bound before you decode it.
+
+  ```zig
+  var writer = try mzml.Writer.initFile(allocator, &output, .{}, .{}); // 0.5.0
+  var writer = try mzml.Writer.initFile(allocator, &output, .{});
+  ```
+
+- **Give files from strangers an allocator with a limit.** The defaults used to stop a small file that unpacks to gigabytes, and now only the allocator does. [Limits and safety](https://github.com/eneskemalergin/zmz/wiki/Limits-and-safety#a-ceiling-for-files-from-strangers) has a program.
+
+### Added
+
+- **Files of any size** (`mzml`, `mgf`, `imzml`, `cv.Vocabulary.parseObo`): zmz refuses no file for how much it holds. Before, it stopped at 4,000,000 records in an index, 100,000 elements in a list, 192 MiB in an array, 1,000 parameters in a group, 32 MiB of OBO text, and IDs that share too many hash slots, among others.
+  - Memory goes by the data that is there. A length or a count that a file only claims reserves at most 16 MiB.
+  - Elements nest at most 64 deep, as before, and the bounds of integers remain. [Limits and safety](https://github.com/eneskemalergin/zmz/wiki/Limits-and-safety#the-fixed-bounds) lists them.
+
+### Changed
+
+- **Speed**: files with Zstandard arrays are read faster, most of all those with long profile spectra, and so are MGF files and most files with zlib arrays. Writing compressed arrays takes less time too.
+- **Zstandard arrays that zmz writes**: can differ slightly in size from those of 0.5.0. Each version reads the other's files. Files with zlib arrays are the same byte for byte.
+- **Size of programs**: one that reads or writes compressed arrays grows by 40 to 115 KB.
+
+### Removed
+
+- **Size limits**: `StreamReader.Limits`, `mgf.Reader.Limits`, `mzml.Writer.Limits`, `owned.Limits`, the sizes in the options of the indexes, of `Events`, and of `DecodedArrays`, `cv.Resolver.max_work`, `cv.EXPANSION_WORK`, the error `ExpansionLimit`, and `needed` in a diagnostic. The `output_bytes` of a gzip file stays.
+
 ### Fixed
 
 - **A header that ends after a parameter** (`mzml.StreamReader`, `mzml.IndexedReader`, and the imzML readers): an `mzML` element without a `run` is refused with `InvalidStructure` when a parameter stands last in it too. Before, such a file aborted a build with safety checks and left any other in an undefined state.
@@ -13,8 +40,17 @@ All notable changes to zmz are documented here. The format follows [Keep a Chang
   - A spectrum, chromatogram, or parameter group without an `id` is `MissingAttribute`. Before, only indexed output refused such a record.
   - A `defaultArrayLength` that is not a number is refused, as an `index` is.
   - XML that a program adds itself is `InvalidStructure` where a reader would take it for the run, a list, or the text of an array.
+- **MS-Numpress arrays** (`mzml`): two forms that other tools read are read here too.
+  - An empty array may have no text, which is how ProteoWizard writes an empty spectrum. Before, the first one in a file stopped the reader with `TruncatedInput`.
+  - An array may leave out its number type, and decodes to 64-bit floats like every other MS-Numpress array. Before, it was `MissingPrimitive`.
+- **Files without a namespace** (`mzml`): a document whose root declares none is read as mzML 1.1. MSFragger 3.6 and ThermoRawFileParser 1.2.3 wrote such files. Before, they were refused with `WrongNamespace`.
+- **A list whose `count` is not a number** (`mzml`): a spectrum or chromatogram list with an empty count, or one such as `count="20000.0"`, reads in full. `declared_count` is null then, and the attribute keeps its text. Before, such a file was refused with `InvalidValue`.
+- **Damaged Zstandard arrays without a checksum**: one whose damage leaves bits over at the end of a literal stream is refused with `InvalidData`, as the format asks. Before, a longer array of that kind was read as wrong values, without an error.
+- **An MGF input without a buffer** (`mgf.Reader`): `init` refuses it with `InvalidOptions`, as the mzML readers do. Before, the first read aborted a build with safety checks and left any other in an undefined state.
 - **Spectra inside extensions** (`mzml.Writer`): a record that holds a `spectrum` element somewhere inside an extension can be copied. Before, the copy stopped with `InvalidStructure`.
-- **Comparison with other libraries**: the figures in the README and on the [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) page are measured again, each library in its newest release. The earlier ones were unfair to mzdata, which was built without its default zlib library. With it, mzdata takes 18% to 38% less time.
+- **Comparison with other libraries**: the figures in the README and on the [Benchmarks](https://github.com/eneskemalergin/zmz/wiki/Benchmarks) page are measured again, each library in its newest release. The earlier ones were unfair to mzdata in two ways:
+  - It was built without its default zlib library. With it, mzdata takes 18% to 38% less time.
+  - Its writer was not given the chromatograms of a file, so every copy it wrote was called lossy or wrong. With them, most of its copies are right.
 
 ## [0.5.0] - 2026-12-23
 

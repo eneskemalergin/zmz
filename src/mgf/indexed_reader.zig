@@ -6,7 +6,7 @@
 const std = @import("std");
 const seekable = @import("../input.zig");
 const IdIndex = @import("../id_index.zig").IdIndex;
-const text_table = @import("../text_table.zig");
+const TextTable = @import("../text_table.zig").TextTable;
 const Block = @import("block.zig");
 const Reader = @import("reader.zig");
 const Diagnostic = @import("diagnostic.zig");
@@ -15,14 +15,10 @@ const IndexedReader = @This();
 
 pub const Source = seekable.Source;
 
-pub const Options = struct {
-    records: usize = 16_000_000,
-    index_bytes: usize = 1024 * 1024 * 1024,
-    limits: Reader.Limits = .{},
-};
-
 pub const Error = Reader.Error || std.Io.File.StatError || std.Io.File.ReadPositionalError ||
-    error{ InvalidOptions, UnsupportedSource, StaleSource, AmbiguousId };
+    error{ UnsupportedSource, StaleSource, AmbiguousId };
+
+const MAX_RECORDS = std.math.maxInt(u32);
 
 const Entry = packed struct(u128) { offset: u48, first_line: u48, len: u32 };
 
@@ -39,42 +35,37 @@ pub const OwnedBlock = struct {
 
 allocator: std.mem.Allocator,
 source: Source,
-options: Options,
 size: u64,
 stamp: ?std.Io.File.Stat,
 entries: std.ArrayList(Entry) = .empty,
 titles: IdIndex = .{},
 title_blocks: std.ArrayList(u32) = .empty,
-repeated: text_table.TextTable = .{},
+repeated: TextTable = .{},
 repeated_bytes: std.heap.ArenaAllocator,
-remaining: usize,
 failure: ?Diagnostic = null,
 active: bool = false,
 
-pub fn build(allocator: std.mem.Allocator, source: Source, options: Options) Error!IndexedReader {
+pub fn build(allocator: std.mem.Allocator, source: Source) Error!IndexedReader {
     var report: ?Diagnostic = null;
-    return buildWithDiagnostic(allocator, source, options, &report);
+    return buildWithDiagnostic(allocator, source, &report);
 }
 
-pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, options: Options, failure: *?Diagnostic) Error!IndexedReader {
+pub fn buildWithDiagnostic(allocator: std.mem.Allocator, source: Source, failure: *?Diagnostic) Error!IndexedReader {
     failure.* = null;
-    return buildReporting(allocator, source, options, failure) catch |err| {
+    return buildReporting(allocator, source, failure) catch |err| {
         if (failure.* == null) failure.* = .{ .id = Diagnostic.idOf(err), .code = err, .operation = .index };
         return err;
     };
 }
 
-fn buildReporting(allocator: std.mem.Allocator, source: Source, options: Options, failure: *?Diagnostic) Error!IndexedReader {
-    if (options.records > std.math.maxInt(u32)) return error.InvalidOptions;
+fn buildReporting(allocator: std.mem.Allocator, source: Source, failure: *?Diagnostic) Error!IndexedReader {
     const stamp = try seekable.documentStamp(source);
     var self: IndexedReader = .{
         .allocator = allocator,
         .source = source,
-        .options = options,
         .size = seekable.size(source, stamp),
         .stamp = stamp,
         .repeated_bytes = .init(allocator),
-        .remaining = options.index_bytes,
     };
     errdefer self.deinit();
     errdefer failure.* = self.failure;
@@ -83,7 +74,7 @@ fn buildReporting(allocator: std.mem.Allocator, source: Source, options: Options
     const buffer: []u8 = if (source == .file) try allocator.alloc(u8, seekable.Stream.BUFFER_BYTES) else &.{};
     defer allocator.free(buffer);
     var input: seekable.Stream = .init(source, buffer);
-    var reader = Reader.init(allocator, input.reader(), .{ .limits = options.limits }) catch return error.InvalidOptions;
+    var reader = Reader.init(allocator, input.reader(), .{}) catch unreachable;
     defer reader.deinit();
     errdefer if (self.failure == null) {
         self.failure = reader.diagnostic();
@@ -91,7 +82,7 @@ fn buildReporting(allocator: std.mem.Allocator, source: Source, options: Options
     while (try reader.next()) |block| try self.add(block);
     self.entries.shrinkAndFree(allocator, self.entries.items.len);
     self.title_blocks.shrinkAndFree(allocator, self.title_blocks.items.len);
-    self.titles.trim(allocator) catch return self.crowded();
+    self.titles.trim(allocator);
     return self;
 }
 
@@ -136,11 +127,9 @@ fn enter(self: *IndexedReader) error{InvalidState}!void {
 }
 
 fn add(self: *IndexedReader, block: *const Block) Error!void {
-    const limit = self.options.records;
-    if (self.entries.items.len == limit)
-        return self.fail(error.LimitExceeded, .{ .limit = .{ .name = .records, .maximum = limit, .needed = limit + 1 } });
+    if (self.entries.items.len == MAX_RECORDS)
+        return self.fail(error.LimitExceeded, .{ .limit = .{ .name = .records, .maximum = MAX_RECORDS } });
     const position: u32 = @intCast(self.entries.items.len);
-    try self.charge(@sizeOf(Entry));
     if (position == self.entries.capacity) try self.makeRoom(block);
     self.entries.appendAssumeCapacity(.{
         .offset = @intCast(block.offset),
@@ -149,18 +138,11 @@ fn add(self: *IndexedReader, block: *const Block) Error!void {
     });
     const title = block.title() orelse return;
     if (self.repeated.find(title) != null) return;
-    const prepared = self.titles.prepare(title);
-    try self.charge(prepared.length + 16 + @sizeOf(u32));
-    self.titles.add(self.allocator, title, prepared) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.LimitExceeded => return self.crowded(),
+    self.titles.add(self.allocator, title, self.titles.prepare(title)) catch |err| switch (err) {
+        error.OutOfMemory, error.LimitExceeded => |failure| return failure,
         error.DuplicateId => {
-            try self.charge(title.len);
             const copy = try self.repeated_bytes.allocator().dupe(u8, title);
-            _ = self.repeated.add(self.allocator, copy) catch |failure| switch (failure) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.LimitExceeded => return self.crowded(),
-            };
+            _ = try self.repeated.add(self.allocator, copy);
             return;
         },
     };
@@ -178,16 +160,9 @@ fn makeRoom(self: *IndexedReader, block: *const Block) Error!void {
     const first = if (count == 0) block.offset else self.entries.items[0].offset;
     const end = block.offset + block.bytes.len;
     const wanted = IdIndex.roomFor(count, seekable.recordsToCome(count + 1, null, end - first, self.size -| end));
-    const more = @min(wanted, self.options.records - count, self.remaining / (@sizeOf(Entry) + 16) + 1);
+    const more = @min(wanted, MAX_RECORDS - count);
     try self.entries.ensureTotalCapacityPrecise(self.allocator, count + more);
-    if (self.titles.count() == count) self.titles.expect(self.allocator, more) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.LimitExceeded => return self.crowded(),
-    };
-}
-
-fn crowded(self: *IndexedReader) Error {
-    return self.fail(error.LimitExceeded, .{ .limit = .{ .name = .id_search, .maximum = text_table.MAX_STEPS } });
+    if (self.titles.count() == count) try self.titles.expect(self.allocator, more);
 }
 
 fn load(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry) Error!OwnedBlock {
@@ -202,7 +177,7 @@ fn load(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry) Error!
     var position: usize = 0;
     while (position < bytes.len) {
         if (builder.in_block and std.ascii.isDigit(bytes[position])) {
-            const run = Block.peakRun(bytes, position, std.math.maxInt(usize), std.math.maxInt(u32));
+            const run = Block.peakRun(bytes, position);
             builder.addPeaks(@intCast(run.lines), @intCast(position), @intCast(run.end));
             position = run.end;
         }
@@ -215,15 +190,6 @@ fn load(self: *IndexedReader, allocator: std.mem.Allocator, entry: Entry) Error!
     }
     const owned = try params.toOwnedSlice(allocator);
     return .{ .allocator = allocator, .block = builder.block(bytes, owned, entry.first_line, entry.offset) };
-}
-
-fn charge(self: *IndexedReader, bytes: usize) Error!void {
-    if (bytes > self.remaining) {
-        const limit = self.options.index_bytes;
-        const needed = limit - self.remaining +| bytes;
-        return self.fail(error.LimitExceeded, .{ .limit = .{ .name = .index_bytes, .maximum = limit, .needed = needed } });
-    }
-    self.remaining -= bytes;
 }
 
 fn fail(self: *IndexedReader, err: anytype, detail: Diagnostic.Detail) @TypeOf(err) {

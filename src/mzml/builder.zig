@@ -1,4 +1,4 @@
-//! Makes mzML nodes, records, headers, and encoded arrays, within a byte limit.
+//! Makes mzML nodes, records, headers, and encoded arrays.
 //!
 //! What it returns is copied from its inputs and lasts until `reset` or `deinit`; a prepared
 //! payload borrows its values and its encoder until the record is written. Arrays and reencodings
@@ -67,12 +67,10 @@ pub const Reencoding = struct {
 };
 
 arena: Arena,
-limits: owned.Limits,
-remaining: usize,
 generation: usize = 0,
 
-pub fn init(allocator: std.mem.Allocator, limits: owned.Limits) Builder {
-    return .{ .arena = .init(allocator), .limits = limits, .remaining = limits.bytes };
+pub fn init(allocator: std.mem.Allocator) Builder {
+    return .{ .arena = .init(allocator) };
 }
 
 pub fn deinit(self: *Builder) void {
@@ -82,13 +80,11 @@ pub fn deinit(self: *Builder) void {
 
 pub fn reset(self: *Builder) void {
     self.arena.reset(0);
-    self.remaining = self.limits.bytes;
     self.generation +%= 1;
 }
 
 pub fn node(self: *Builder, source: model.Node) copy.Error!model.Node {
-    var copier = self.makeCopier();
-    defer self.remaining = copier.remaining;
+    var copier: copy.Copier = .{ .arena = &self.arena };
     return copier.node(source, schema.MAX_DEPTH);
 }
 
@@ -130,8 +126,7 @@ pub fn record(
         if (array.is_default and array.length != default_length) return error.InvalidOptions;
     }
     const child_count = std.math.add(usize, children.len, @intFromBool(binary_arrays.len != 0)) catch return error.LimitExceeded;
-    var copier = self.makeCopier();
-    defer self.remaining = copier.remaining;
+    var copier: copy.Copier = .{ .arena = &self.arena };
     const record_children = try copier.alloc(model.Node, child_count);
     for (children, record_children[0..children.len]) |child, *destination|
         destination.* = try copier.node(child, schema.MAX_DEPTH - 1);
@@ -159,8 +154,7 @@ pub fn record(
 
 pub fn header(self: *Builder, source: model.Header) (owned.Error || schema.Error)!model.Header {
     try schema.checkHeader(source);
-    var copier = self.makeCopier();
-    defer self.remaining = copier.remaining;
+    var copier: copy.Copier = .{ .arena = &self.arena };
     return copier.header(.{ .document = source.document, .run = source.run, .namespace_uri = source.namespace_uri });
 }
 
@@ -244,8 +238,7 @@ pub fn reencoding(self: *Builder, source: model.Header, targets: []const model.E
         .owner = self,
         .generation = self.generation,
     };
-    var copier = self.makeCopier();
-    defer self.remaining = copier.remaining;
+    var copier: copy.Copier = .{ .arena = &self.arena };
     const replacements = try copier.alloc(GroupReplacement, count);
     const total = std.math.add(usize, source_groups.len, count) catch return error.LimitExceeded;
     const groups = try copier.alloc(cv.Group, total);
@@ -288,7 +281,7 @@ pub fn reencoding(self: *Builder, source: model.Header, targets: []const model.E
             node_copy.attributes = attributes;
             node_copy.params = params;
             nodes[next] = node_copy;
-            groups[next] = .{ .id = id, .entries = params };
+            groups[next] = try .init(self.arena.allocator(), id, params);
             replacements[next - source_groups.len] = .{ .source_id = group.id, .encoding = key, .id = id };
             next += 1;
         };
@@ -340,11 +333,10 @@ fn prepareArrayFromInner(
     _ = try model.arrayEncoding(source, groups);
     if (source.children.len != 1 or source.children[0].kind != .binary) return error.InvalidStructure;
     const target: model.Encoding = .{ .primitive = encoding.Primitive.of(T), .pipeline = options.pipeline };
-    const counted = try reencodedParams(null, source.params, groups, target, replacements, self.remaining / @sizeOf(cv.Entry));
+    const counted = try reencodedParams(null, source.params, groups, target, replacements, std.math.maxInt(usize));
     const prepared = arrays.Source.of(T, values, options, encoder);
     try prepared.check();
-    var copier = self.makeCopier();
-    defer self.remaining = copier.remaining;
+    var copier: copy.Copier = .{ .arena = &self.arena };
     const params = try copier.alloc(cv.Entry, counted.count);
     _ = try reencodedParams(params, source.params, groups, target, replacements, params.len);
     for (params) |*entry| entry.* = try copier.entry(entry.*);
@@ -451,7 +443,7 @@ fn addExtraGroupIds(
     for (content.items) |item| {
         if (item != .xml) continue;
         var input = std.Io.Reader.fixed(item.xml);
-        var cursor = try xml.Cursor.init(allocator, &input, @max(1, item.xml.len / 4), item.xml.len);
+        var cursor = try xml.Cursor.init(allocator, &input);
         defer cursor.deinit();
         try cursor.advanceFragment(false);
         const root = cursor.current orelse return error.InvalidXml;
@@ -468,22 +460,34 @@ fn addExtraGroupIds(
     }
 }
 
-fn changedGroupEncoding(entries: []const cv.Entry, target: model.Encoding) ?GroupEncoding {
-    var result: GroupEncoding = .{};
-    var changed = false;
-    for (entries) |entry| {
-        if (entry != .cv) continue;
-        const accession = entry.cv.accession orelse continue;
+const GroupChange = struct {
+    encoding: GroupEncoding = .{},
+    changed: bool = false,
+
+    fn add(self: *GroupChange, accession: cv.Accession, target: model.Encoding) void {
         if (encoding.primitiveFromAccession(accession.raw)) |primitive| {
-            result.primitive = target.primitive;
-            changed = changed or primitive != target.primitive;
+            self.encoding.primitive = target.primitive;
+            self.changed = self.changed or primitive != target.primitive;
         }
         if (encoding.codecFromAccession(accession.raw)) |pipeline| {
-            result.pipeline = target.pipeline;
-            changed = changed or pipeline != target.pipeline;
+            self.encoding.pipeline = target.pipeline;
+            self.changed = self.changed or pipeline != target.pipeline;
         }
     }
-    return if (changed) result else null;
+
+    fn key(self: *const GroupChange) ?GroupEncoding {
+        return if (self.changed) self.encoding else null;
+    }
+};
+
+const ARRAY_TERMS = encoding.KNOWN ++ [_][]const u8{
+    model.Terms.MZ_ARRAY.raw, model.Terms.INTENSITY_ARRAY.raw, model.Terms.TIME_ARRAY.raw,
+};
+
+fn changedGroupEncoding(entries: []const cv.Entry, target: model.Encoding) ?GroupEncoding {
+    var change: GroupChange = .{};
+    for (entries) |*entry| if (entry.* == .cv) if (entry.cv.accession) |accession| change.add(accession, target);
+    return change.key();
 }
 
 fn groupReplacement(entries: []const cv.Entry, targets: []const model.Encoding, position: usize) ?GroupEncoding {
@@ -531,13 +535,18 @@ fn reencodedParams(
     limit: usize,
 ) ReencodedArrayError!ParamCount {
     var result: ParamCount = .{};
-    var work: usize = cv.EXPANSION_WORK;
     for (params, 0..) |entry, position| {
         if (entry == .group_ref and (entry.group_ref.xml != null or replacements != null)) {
             const id = entry.group_ref.ref orelse return error.MissingGroup;
-            const entries = try cv.referencedGroup(entry.group_ref, groups, &work);
+            var change: GroupChange = .{};
+            var members: cv.ParamIterator(ARRAY_TERMS) = .{ .entries = params[position..][0..1], .groups = groups };
+            while (try members.next()) |member| {
+                const accession = member.accession orelse continue;
+                change.add(accession, target);
+                result.is_default = result.is_default or isDefaultRole(accession);
+            }
             var retained = entry;
-            if (changedGroupEncoding(entries, target)) |key| {
+            if (change.key()) |key| {
                 retained.group_ref.ref = replacement: {
                     for (replacements orelse return error.GroupRewriteRequired) |replacement| {
                         if (cv.sameId(id, replacement.source_id) and std.meta.eql(key, replacement.encoding))
@@ -546,7 +555,6 @@ fn reencodedParams(
                     return error.GroupRewriteRequired;
                 };
             }
-            for (entries) |member| result.is_default = result.is_default or isDefaultParam(member);
             if (result.count == limit) return error.LimitExceeded;
             if (output) |destination| destination[result.count] = retained;
             result.count += 1;
@@ -561,8 +569,4 @@ fn reencodedParams(
         }
     }
     return result;
-}
-
-fn makeCopier(self: *Builder) copy.Copier {
-    return .{ .arena = &self.arena, .remaining = self.remaining };
 }

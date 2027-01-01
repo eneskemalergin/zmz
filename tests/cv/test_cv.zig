@@ -311,13 +311,10 @@ test "[property] - [CV quantities]: parses source values without converting or h
         .{ @as(?[]const u8, null), error.MissingValue }, .{ "", error.EmptyValue },
         .{ "1 2", error.InvalidValue },                  .{ "1e9999", error.Overflow },
     };
-    resolver.max_work = 0;
     inline for (cases) |case| {
         source.value = case[0];
         try std.testing.expectError(case[1], resolver.quantity(f64, source));
     }
-    source.value = "1";
-    try std.testing.expectError(error.LimitExceeded, resolver.quantity(f64, source));
 }
 
 test "[edge] - [CV resolver]: classifies only explicitly catalogued historical and future versions" {
@@ -355,15 +352,13 @@ test "[edge] - [CV resolver]: classifies only explicitly catalogued historical a
     try std.testing.expectEqual(null, unknown.term.match);
 }
 
-test "[failure] - [CV resolver]: rejects exhausted work, duplicate declarations, and missing bindings" {
+test "[failure] - [CV resolver]: rejects duplicate declarations and missing bindings" {
     const graph = try cv.Vocabulary.parseObo(std.testing.allocator, GRAPH_OBO, GRAPH_IDENTITY);
     defer graph.deinit();
     const resources = [_]cv.Vocabulary{graph.vocabulary};
     const declarations = [_]cv.Declaration{.{ .id = "local", .version = null }};
-    var resolver: cv.Resolver = .{ .resources = &resources, .declarations = &declarations, .max_work = 0 };
+    var resolver: cv.Resolver = .{ .resources = &resources, .declarations = &declarations };
     const parameter: cv.Param = .{ .cv_ref = "local", .accession = .{ .raw = "X:02" }, .name = "old label" };
-    try std.testing.expectError(error.LimitExceeded, resolver.resolve(parameter));
-    resolver.max_work = 100;
     resolver.declarations = &.{ declarations[0], declarations[0] };
     try std.testing.expectError(error.DuplicateDeclaration, resolver.resolve(parameter));
     resolver.declarations = &declarations;
@@ -488,30 +483,46 @@ test "[edge] - [CV vocabulary graph]: answers ancestry at any depth and identifi
     try std.testing.expectError(error.UnknownTerm, chain.vocabulary.valueTypes("X:199", &destination, 10));
 }
 
-test "[failure] - [CV OBO]: refuses an is_a chain whose ancestor sets grow past the limit" {
+test "[edge] - [CV OBO]: knows every ancestor in a long chain of terms, and once where chains meet" {
+    const length = 2000;
     var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer source.deinit();
     try source.writer.writeAll("format-version: 1.2\ndata-version: current\n");
-    for (0..6000) |index| {
+    for (0..length) |index| {
         try source.writer.print("[Term]\nid: X:{d:0>4}\nname: t\n", .{index});
-        if (index < 5999) try source.writer.print("is_a: X:{d:0>4}\n", .{index + 1});
+        if (index + 1 < length) try source.writer.print("is_a: X:{d:0>4}\n", .{index + 1});
+        if (index + 7 < length) try source.writer.print("is_a: X:{d:0>4}\n", .{index + 7});
     }
-    try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY));
+    const graph = try cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY);
+    defer graph.deinit();
+    for ([_]usize{ 0, 1, 990, length - 2, length - 1 }) |index| {
+        var ancestors = graph.vocabulary.term(index).ancestors();
+        for (index + 1..length) |expected| try std.testing.expectEqual(expected, ancestors.next().?.index);
+        try std.testing.expectEqual(null, ancestors.next());
+    }
 }
 
-test "[failure] - [CV OBO]: refuses more than 255 relation kinds, as more than 255 subsets" {
-    for ([_]usize{ 255, 256 }) |kinds| {
+test "[edge] - [CV OBO]: tells apart as many kinds of relation and subsets as 16 bits count" {
+    for ([_]usize{ 300, 65_536, 65_537 }) |count| {
         var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer source.deinit();
         try source.writer.writeAll("format-version: 1.2\ndata-version: current\n[Term]\nid: X:1\nname: t\n");
-        for (0..kinds) |kind| try source.writer.print("relationship: kind{d} X:1\n", .{kind});
-        if (kinds == 255) {
-            const parsed = try cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY);
-            parsed.deinit();
-        } else try std.testing.expectError(
-            error.InvalidObo,
-            cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY),
-        );
+        for (0..count) |k| try source.writer.print("relationship: kind{d} X:1\n", .{k});
+        if (count == 300) for (0..count) |k| try source.writer.print("subset: set{d}\n", .{k});
+        if (count > 65_536) {
+            try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY));
+            continue;
+        }
+        const graph = try cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY);
+        defer graph.deinit();
+        const term = graph.vocabulary.term(0);
+        for ([_]usize{ 0, 255, 256, count - 1 }) |k| {
+            var name: [16]u8 = undefined;
+            var targets = term.targets(try std.fmt.bufPrint(&name, "kind{d}", .{k}));
+            try std.testing.expectEqualStrings("X:1", targets.next().?);
+            try std.testing.expectEqual(null, targets.next());
+            if (count == 300) try std.testing.expect(term.inSubset(try std.fmt.bufPrint(&name, "set{d}", .{k})));
+        }
     }
 }
 
@@ -529,18 +540,27 @@ test "[failure] - [CV OBO]: names each way a file is refused" {
         .{ header ++ "[Term]\nid: X:1\nname:\n", error.InvalidObo },
     };
     inline for (cases) |case| try std.testing.expectError(case[1], cv.Vocabulary.parseObo(std.testing.allocator, case[0], GRAPH_IDENTITY));
-    const big = try std.testing.allocator.alloc(u8, 32 * 1024 * 1024 + 1);
-    defer std.testing.allocator.free(big);
-    @memset(big, '\n');
-    try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, big, GRAPH_IDENTITY));
+    const longest: []const u8 = @as([]const u8, header).ptr[0 .. 1 << 32];
+    try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, longest, GRAPH_IDENTITY));
 }
 
-test "[failure] - [CV OBO]: refuses term IDs chosen to share hash slots" {
+test "[regression] - [CV OBO]: term IDs chosen to share hash slots are parsed like any others" {
+    const ids = support.crowdedIds();
     var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer source.deinit();
     try source.writer.writeAll("format-version: 1.2\ndata-version: current\n");
-    for (support.crowdedIds()) |id| try source.writer.print("[Term]\nid: scan={d}\nname: a\n", .{id});
-    try std.testing.expectError(error.TooLarge, cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY));
+    for (ids) |id| try source.writer.print("[Term]\nid: scan={d}\nname: {d}\nis_a: scan={d}\n", .{ id, id, ids[0] + @intFromBool(id == ids[0]) });
+    const graph = try cv.Vocabulary.parseObo(std.testing.allocator, source.written(), GRAPH_IDENTITY);
+    defer graph.deinit();
+    try std.testing.expectEqual(ids.len, graph.vocabulary.count());
+    for (ids[1..]) |id| {
+        var buffer: [16]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "scan={d}", .{id});
+        const term = graph.vocabulary.lookup(text).?.term;
+        try std.testing.expectEqualStrings(text["scan=".len..], term.name());
+        var parents = term.parents();
+        try std.testing.expectEqual(ids[0], try std.fmt.parseInt(u32, parents.next().?.id()["scan=".len..], 10));
+    }
 }
 
 test "[regression] - [CV OBO]: a comment ends with its line, whatever its last byte" {
@@ -658,7 +678,7 @@ test "[unit] - [CV expansion]: expands at the reference position without overrid
     }, accession));
 }
 
-test "[failure] - [CV expansion]: bounds missing, duplicate, and nested references" {
+test "[failure] - [CV expansion]: refuses missing, duplicate, and nested references" {
     const entries = [_]cv.Entry{.{ .group_ref = .{ .ref = "g" } }};
     const group: cv.Group = .{ .id = "g", .entries = &.{} };
     try std.testing.expectError(error.MissingGroup, cv.findOne(&entries, &.{}, .{ .raw = "MS:1" }));
@@ -671,13 +691,9 @@ test "[failure] - [CV expansion]: bounds missing, duplicate, and nested referenc
         error.NestedGroup,
         cv.findOne(&entries, &.{nested}, .{ .raw = "MS:1" }),
     );
-    var iterator: cv.EffectiveIterator = .{
-        .entries = &entries,
-        .groups = &.{group},
-        .remaining_work = 1,
-    };
-    try std.testing.expectError(error.ExpansionLimit, iterator.next());
-    try std.testing.expectError(error.ExpansionLimit, iterator.next());
+    var iterator: cv.EffectiveIterator = .{ .entries = &entries, .groups = &.{nested} };
+    try std.testing.expectError(error.NestedGroup, iterator.next());
+    try std.testing.expectError(error.NestedGroup, iterator.next());
 }
 
 test "[edge] - [CV lexical values]: distinguishes absence, empty, invalid, and overflow" {

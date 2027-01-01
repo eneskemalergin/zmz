@@ -344,4 +344,4 @@ if (sums.sha1) |text| try ibd.verify(allocator, .sha1, text); // ChecksumMismatc
 - **The imaging vocabulary** is not in the library, whose resolver knows PSI-MS and the units. Its OBO file loads at run time ([Vocabulary](Vocabulary#another-release-or-another-vocabulary)).
 - **Ion images, binning, and normalization** are your program's business. zmz hands over the arrays.
 
-The arrays of a pair may overlap, as the shared m/z array does, so a small file can hold far more values than bytes. [Limits](Limits-and-safety) bound each record, not their sum.
+The arrays of a pair may overlap, as the shared m/z array does, so a small pair can hold far more values than bytes. Each record takes its own memory, and reading all of them takes time for all ([Limits and safety](Limits-and-safety#a-ceiling-for-files-from-strangers)).

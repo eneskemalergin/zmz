@@ -1,5 +1,6 @@
-//! The deep copier behind owned values and the builder. A slice of attributes that many nodes
-//! share, as the reader shares a scope's namespace declarations, is copied once.
+//! The deep copier behind owned values and the builder. What many nodes share is copied once: a
+//! slice of attributes, as the reader shares a scope's namespace declarations, and the texts of an
+//! attribute in a namespace, whose URI can be long.
 
 const std = @import("std");
 const cv = @import("../../cv/source.zig");
@@ -12,13 +13,10 @@ pub const HeaderError = Error || error{MissingAttribute};
 
 pub const Copier = struct {
     arena: *Arena,
-    remaining: usize,
+    texts: std.AutoHashMapUnmanaged(struct { usize, usize }, []const u8) = .empty,
     shared: struct { source: []const model.Attribute = &.{}, copy: []const model.Attribute = &.{} } = .{},
 
     pub fn alloc(self: *Copier, comptime T: type, count: usize) Error![]T {
-        const bytes = std.math.mul(usize, @sizeOf(T), count) catch return error.LimitExceeded;
-        if (bytes > self.remaining) return error.LimitExceeded;
-        self.remaining -= bytes;
         return self.arena.take(T, count);
     }
 
@@ -52,11 +50,14 @@ pub const Copier = struct {
     }
 
     pub fn attribute(self: *Copier, source: model.Attribute) Error!model.Attribute {
-        return .{
-            .name = try self.text(source.name),
-            .namespace_uri = try self.optionalText(source.namespace_uri),
-            .value = try self.text(source.value),
-        };
+        const uri = source.namespace_uri orelse return .{ .name = try self.text(source.name), .value = try self.text(source.value) };
+        return .{ .name = try self.once(source.name), .namespace_uri = try self.once(uri), .value = try self.once(source.value) };
+    }
+
+    fn once(self: *Copier, source: []const u8) Error![]const u8 {
+        const found = try self.texts.getOrPut(self.arena.allocator(), .{ @intFromPtr(source.ptr), source.len });
+        if (!found.found_existing) found.value_ptr.* = try self.text(source);
+        return found.value_ptr.*;
     }
 
     pub fn node(self: *Copier, source: model.Node, depth: usize) Error!model.Node {
@@ -100,10 +101,8 @@ pub const Copier = struct {
         result.run = try self.node(source.run, schema.MAX_DEPTH);
         const group_nodes = if (result.document.child(.referenceable_param_group_list)) |groups| groups.children else &.{};
         const groups = try self.alloc(cv.Group, group_nodes.len);
-        for (group_nodes, groups) |group, *destination| destination.* = .{
-            .id = group.attribute("id") orelse return error.MissingAttribute,
-            .entries = group.params,
-        };
+        for (group_nodes, groups) |group, *destination|
+            destination.* = try .init(self.arena.allocator(), group.attribute("id") orelse return error.MissingAttribute, group.params);
         result.groups = groups;
         result.spectrum_list = try self.list(source.spectrum_list);
         result.chromatogram_list = try self.list(source.chromatogram_list);

@@ -8,7 +8,6 @@
 
 const std = @import("std");
 const diagnostic_id = @import("../diagnostic_id.zig");
-const cv = @import("../cv/source.zig");
 const Gzip = @import("../binary/zlib.zig").gzip.Decompressor;
 const xml = @import("../xml/mzml_adapter.zig");
 const model = @import("model.zig");
@@ -64,34 +63,13 @@ pub const Attribute = enum {
         };
     }
 };
-pub const Limit = enum {
-    depth,
-    attributes,
-    attribute_bytes,
-    header_bytes,
-    record_bytes,
-    nodes,
-    list_entries,
-    group_params,
-    binary_text_bytes,
-    array_bytes,
-    record_array_bytes,
-    index_bytes,
-    record_span_bytes,
-    records,
-    id_bytes,
-    text_bytes,
-    xml_declaration_bytes,
-    expansion_work,
-    id_search,
-    decompressed_bytes,
-};
+pub const Limit = enum { depth, records, decompressed_bytes };
 pub const XmlRule = xml.Rule;
 pub const Detail = union(enum) {
     none,
     attribute: Attribute,
     xml: XmlRule,
-    limit: struct { name: Limit, maximum: u64, needed: ?u64 = null },
+    limit: struct { name: Limit, maximum: u64 },
     size: struct { expected: u64, actual: u64, unit: SizeUnit },
 };
 pub const SizeUnit = enum { bytes, records, arrays, index, values };
@@ -153,13 +131,6 @@ pub fn init(code: Errors, operation: Operation, stage: Stage, detail: Detail) Di
         error.OutputTooSmall, error.OverlappingBuffers => .buffer_error,
         error.PayloadNotRetained => .missing_payload,
         error.MissingGroup, error.DuplicateGroup, error.NestedGroup => .group_error,
-        error.ExpansionLimit => return .{
-            .id = .limit_exceeded,
-            .code = code,
-            .operation = operation,
-            .stage = stage,
-            .detail = .{ .limit = .{ .name = .expansion_work, .maximum = cv.EXPANSION_WORK } },
-        },
         error.MissingPrimitive,
         error.MissingCompression,
         error.ConflictingPrimitive,
@@ -220,14 +191,7 @@ pub fn ofGzip(gzip: ?*const Gzip, err: anyerror, operation: Operation) ?Diagnost
 
 pub fn xmlDetail(cursor: *const xml.Cursor) Detail {
     if (cursor.xml_rule) |rule| if (cursor.failure) |failure| if (failure == error.InvalidXml) return .{ .xml = rule };
-    const limit = cursor.limit_failure orelse return .none;
-    return .{ .limit = switch (limit) {
-        .depth => .{ .name = .depth, .maximum = xml.MAX_DEPTH },
-        .attributes => .{ .name = .attributes, .maximum = cursor.max_attributes },
-        .attribute_bytes => .{ .name = .attribute_bytes, .maximum = cursor.max_attribute_bytes, .needed = cursor.limit_needed },
-        .declaration_bytes => .{ .name = .xml_declaration_bytes, .maximum = xml.MAX_DECLARATION_BYTES },
-        .nodes => return .none,
-    } };
+    return if (cursor.too_deep) .{ .limit = .{ .name = .depth, .maximum = xml.MAX_DEPTH } } else .none;
 }
 
 pub fn translate(self: *Diagnostic, start: u64, length: u64, prefix: usize) void {
@@ -255,10 +219,7 @@ pub fn format(self: Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void
         .none => {},
         .attribute => |attribute| try writer.print("; attribute={s}", .{attribute.xmlName()}),
         .xml => |rule| try writer.print("; xml_rule={s}", .{@tagName(rule)}),
-        .limit => |limit| {
-            try writer.print("; limit={s}; maximum={d}", .{ @tagName(limit.name), limit.maximum });
-            if (limit.needed) |needed| try writer.print("; needed={d}", .{needed});
-        },
+        .limit => |limit| try writer.print("; limit={s}; maximum={d}", .{ @tagName(limit.name), limit.maximum }),
         .size => |size| try writer.print("; expected={d}; actual={d}; unit={s}", .{ size.expected, size.actual, @tagName(size.unit) }),
     }
 }

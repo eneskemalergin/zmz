@@ -28,8 +28,6 @@ pub const Source = seekable.Source;
 
 pub const Options = struct {
     uuid: enum { check, ignore } = .check,
-    records: usize = 4_000_000,
-    index_bytes: usize = 256 * 1024 * 1024,
     reader: StreamReader.Options = .{},
 };
 
@@ -39,8 +37,6 @@ pub const Bounds = struct { x: [2]u32, y: [2]u32, z: ?[2]u32 };
 
 pub const Error = StreamReader.Error || MzmlIndex.Error || Ibd.ReadError || External.Error || owned.Error ||
     error{ PairMismatch, RepeatedArray };
-
-pub const ROW_BYTES = 51;
 
 const Row = struct {
     x: u32 = 0,
@@ -95,7 +91,6 @@ pub fn buildWithDiagnostic(
     errdefer |err| if (failure.* == null) {
         failure.* = Diagnostic.init(err, .build_index, .document, .none);
     };
-    if (options.records > std.math.maxInt(u32)) return error.InvalidOptions;
     const stamp = try seekable.documentStamp(document);
     var opened = Ibd.open(binary) catch |err| {
         failure.* = Diagnostic.init(err, .open, .binary, .none);
@@ -139,9 +134,12 @@ pub fn buildWithDiagnostic(
             if (failure.* == null) failure.* = Diagnostic.init(err, .build_index, .document, .none);
             failure.*.?.record = .of(.spectrum, self.rows.len);
         }
-        if (self.rows.len == options.records) return try limit(failure, .records, options.records, null);
-        const needed = std.math.mul(usize, self.rows.len + 1, ROW_BYTES) catch return error.LimitExceeded;
-        if (needed > options.index_bytes) return try limit(failure, .index_bytes, options.index_bytes, needed);
+        if (self.rows.len == std.math.maxInt(u32)) {
+            failure.* = Diagnostic.init(error.LimitExceeded, .build_index, .document, .{
+                .limit = .{ .name = .records, .maximum = std.math.maxInt(u32) },
+            });
+            return error.LimitExceeded;
+        }
         const row = try rowOf(spectrum, source_header.groups, failure);
         positioned += @intFromBool(row.flags.position);
         if (self.rows.len == 0) first = spectrum.node.start_offset;
@@ -149,13 +147,12 @@ pub fn buildWithDiagnostic(
             const declared = if (source_header.spectrum_list) |list| list.declared_count else null;
             const end = spectrum.node.end_offset;
             const more = moreRows(self.rows.len, declared, end - first, seekable.size(document, stamp) -| end);
-            const allowed = @min(options.records, options.index_bytes / ROW_BYTES) - self.rows.len;
-            try self.rows.setCapacity(allocator, self.rows.len + @min(more, allowed));
+            try self.rows.setCapacity(allocator, @min(self.rows.len + more, std.math.maxInt(u32)));
         }
         self.rows.appendAssumeCapacity(row);
     }
     if (self.rows.len != self.rows.capacity) self.rows.shrinkAndFree(allocator, self.rows.len);
-    self.metadata = try owned.Header.init(allocator, source_header.*, .{ .bytes = options.reader.limits.header_bytes });
+    self.metadata = try owned.Header.init(allocator, source_header.*);
     try self.sort(positioned);
     try seekable.check(document, stamp);
     return self;
@@ -245,8 +242,6 @@ pub fn record(self: *IndexedReader, allocator: std.mem.Allocator, at: usize) Err
         var report: ?MzmlDiagnostic = null;
         var records = MzmlIndex.buildWithDiagnostic(self.allocator, self.document, .{
             .policy = .rebuild,
-            .records = std.math.maxInt(u32),
-            .index_bytes = @min(self.options.index_bytes, std.math.maxInt(u32)),
             .reader = self.options.reader,
         }, &report) catch |err| {
             if (report) |value| self.failure = Diagnostic.ofDocument(value, .lookup);
@@ -388,13 +383,6 @@ fn rowOf(spectrum: model.Record, groups: []const cv.Group, failure: *?Diagnostic
         }
     }
     return row;
-}
-
-fn limit(failure: *?Diagnostic, name: Diagnostic.Limit, maximum: usize, needed: ?usize) error{LimitExceeded}!noreturn {
-    failure.* = Diagnostic.init(error.LimitExceeded, .build_index, .document, .{
-        .limit = .{ .name = name, .maximum = maximum, .needed = needed },
-    });
-    return error.LimitExceeded;
 }
 
 // --- Tests ---

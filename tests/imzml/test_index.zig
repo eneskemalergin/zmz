@@ -210,21 +210,12 @@ test "[failure] - [imzML index]: refuses to build over a spectrum it cannot plac
 
     var pair = try imagePair(std.testing.allocator);
     defer pair.deinit();
-    var report = try expectBuildFails(error.LimitExceeded, &pair, .{ .records = 3 });
-    try std.testing.expectEqual(mzml.Diagnostic.Limit.records, report.detail.limit.name);
-    try std.testing.expectEqual(@as(u64, 3), report.detail.limit.maximum);
-    report = try expectBuildFails(error.LimitExceeded, &pair, .{ .index_bytes = 4 * imzml.IndexedReader.ROW_BYTES - 1 });
-    try std.testing.expectEqual(mzml.Diagnostic.Limit.index_bytes, report.detail.limit.name);
-    try std.testing.expectEqual(@as(u64, 4 * imzml.IndexedReader.ROW_BYTES), report.detail.limit.needed.?);
-    var exact = try buildIndex(std.testing.allocator, &pair, .{ .records = 4, .index_bytes = 4 * imzml.IndexedReader.ROW_BYTES });
-    exact.deinit();
-    _ = try expectBuildFails(error.InvalidOptions, &pair, .{ .records = 1 << 32 });
 
     var other = try Pair.init(std.testing.allocator, .{ .uuid_text = "00000000-0000-4000-8000-000000000001" });
     defer other.deinit();
     try other.spectrum(.{ .x = 1, .y = 1 }, &.{good});
     try other.finish();
-    report = try expectBuildFails(error.PairMismatch, &other, .{});
+    var report = try expectBuildFails(error.PairMismatch, &other, .{});
     try std.testing.expectEqual(imzml.Diagnostic.Id.pair_mismatch, report.id);
     try std.testing.expect(report.detail.pair.found.eql(support.UUID));
     var ignoring = try buildIndex(std.testing.allocator, &other, .{ .uuid = .ignore });
@@ -307,11 +298,6 @@ test "[failure] - [imzML index]: checks each read against the binary file and re
     try std.testing.expectEqual(@as(usize, 1), report.array_position.?);
     try std.testing.expectEqual(@as(u64, 8), report.detail.place.offset);
     try std.testing.expectEqualSlices(f64, &MZ, (try index.readArray(1, .mz, &decoded)).?.float64);
-
-    var small = mzml.DecodedArrays.init(std.testing.allocator, .{ .array_bytes = 8 });
-    defer small.deinit();
-    try std.testing.expectError(error.LimitExceeded, index.readArray(1, .mz, &small));
-    try std.testing.expectEqual(mzml.Diagnostic.Limit.array_bytes, index.diagnostic().?.detail.limit.name);
 }
 
 test "[integration] - [imzML index]: returns a spectrum's metadata and notices either file changing" {

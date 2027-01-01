@@ -30,8 +30,6 @@ pub const Error = xml.ReadError || std.mem.Allocator.Error || error{FailedState}
 pub const Event = xml.Event;
 
 pub const Options = struct {
-    attributes: usize = 64,
-    attribute_bytes: usize = 1024 * 1024,
     skip_whitespace_text: bool = false,
     gzip: ?*zlib.gzip.Decompressor = null,
 };
@@ -42,7 +40,7 @@ active: bool = false,
 failure: ?Diagnostic = null,
 
 pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader, options: Options) error{InvalidOptions}!Events {
-    var cursor = try xml.Cursor.init(allocator, input, options.attributes, options.attribute_bytes);
+    var cursor = try xml.Cursor.init(allocator, input);
     cursor.skip_whitespace_text = options.skip_whitespace_text;
     return .{ .cursor = cursor, .gzip = zlib.gzip.Decompressor.behind(input, options.gzip) };
 }

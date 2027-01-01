@@ -69,7 +69,7 @@ pub fn Quantity(comptime T: type) type {
     return struct { value: T, parameter: Parameter };
 }
 
-pub const Error = error{ LimitExceeded, DuplicateDeclaration, InvalidBinding, AmbiguousResource, ConflictingVersion };
+pub const Error = error{ DuplicateDeclaration, InvalidBinding, AmbiguousResource, ConflictingVersion };
 
 pub const BUNDLED: []const Vocabulary = &generated_data.RESOURCES;
 
@@ -77,19 +77,17 @@ resources: []const Vocabulary,
 declarations: []const cv.Declaration,
 bindings: []const Binding = &.{},
 known_versions: []const KnownVersion = &.{},
-max_work: usize = 100_000,
 
 pub fn init(declarations: []const cv.Declaration) Resolver {
     return .{ .resources = BUNDLED, .declarations = declarations };
 }
 
 pub fn resolve(self: Resolver, parameter: cv.Param) Error!Parameter {
-    var remaining = self.max_work;
-    const term = try self.find(parameter.cv_ref, parameter.accession, parameter.name, &remaining);
+    const term = try self.find(parameter.cv_ref, parameter.accession, parameter.name);
     const unit = if (parameter.unit.isAbsent())
         Resolution{}
     else
-        try self.find(parameter.unit.cv_ref, parameter.unit.accession, parameter.unit.name, &remaining);
+        try self.find(parameter.unit.cv_ref, parameter.unit.accession, parameter.unit.name);
     var result: Parameter = .{
         .source = parameter,
         .term = term,
@@ -102,7 +100,6 @@ pub fn resolve(self: Resolver, parameter: cv.Param) Error!Parameter {
         var has_units = false;
         var allowed = false;
         while (targets.next()) |target| {
-            try charge(&remaining);
             has_units = true;
             if (unit.match) |unit_match| if (unit.resource.?.lookup(target)) |found| {
                 allowed = allowed or found.term.eql(unit_match.term);
@@ -127,7 +124,6 @@ fn find(
     reference: ?[]const u8,
     accession: ?cv.Accession,
     name: ?[]const u8,
-    remaining: *usize,
 ) Error!Resolution {
     var result: Resolution = .{};
     result.issues.missing_accession = accession == null;
@@ -136,7 +132,6 @@ fn find(
         return result;
     };
     for (self.declarations) |*declaration| {
-        try charge(remaining);
         const id = declaration.id orelse continue;
         if (!cv.sameId(id, ref)) continue;
         if (result.declaration != null) return error.DuplicateDeclaration;
@@ -148,14 +143,12 @@ fn find(
     };
     var bound: ?[]const u8 = null;
     for (self.bindings) |binding| {
-        try charge(remaining);
         if (!cv.sameId(binding.declaration_id, ref)) continue;
         if (bound != null) return error.InvalidBinding;
         bound = binding.resource_key;
     }
     var evidence: ?*const Vocabulary = null;
     for (self.resources) |*resource| {
-        try charge(remaining);
         if (bound) |key| if (std.mem.eql(u8, key, resource.identity.key)) {
             if (result.resource != null) return error.AmbiguousResource;
             result.resource = resource;
@@ -180,7 +173,7 @@ fn find(
     result.issues.unrecognized_uri = declaration.uri != null and !knownUri(declaration.uri, resource.identity);
     result.issues.unrecognized_declaration_name = declaration.full_name != null and
         !knownName(declaration.full_name, resource.identity);
-    result.version = try self.version(resource.*, declaration.version, remaining);
+    result.version = try self.version(resource.*, declaration.version);
     if (accession) |given| {
         if (given.curie()) |curie|
             result.issues.namespace_mismatch = !std.mem.eql(u8, curie.prefix, resource.identity.namespace);
@@ -192,7 +185,6 @@ fn find(
                 result.issues.stale_name = true;
                 var former = match.term.formerNames();
                 while (former.next()) |entry| {
-                    try charge(remaining);
                     if (std.mem.eql(u8, entry.name, label)) result.issues.former_name = true;
                 }
             };
@@ -201,17 +193,15 @@ fn find(
     return result;
 }
 
-fn version(self: Resolver, resource: Vocabulary, declared: ?[]const u8, remaining: *usize) Error!Version {
+fn version(self: Resolver, resource: Vocabulary, declared: ?[]const u8) Error!Version {
     const text = declared orelse return .absent;
     if (text.len == 0) return .empty;
     if (std.mem.eql(u8, text, resource.identity.version) or
         (resource.identity.source_version.len != 0 and std.mem.eql(u8, text, resource.identity.source_version)))
         return .exact;
-    try charge(remaining);
     const recorded = resource.findRelease(text) != null;
     var known: ?Version = null;
     for (self.known_versions) |entry| {
-        try charge(remaining);
         if (std.mem.eql(u8, entry.resource_key, resource.identity.key) and std.mem.eql(u8, entry.version, text)) {
             if (known != null) return error.ConflictingVersion;
             known = switch (entry.relationship) {
@@ -225,11 +215,6 @@ fn version(self: Resolver, resource: Vocabulary, declared: ?[]const u8, remainin
         return relationship;
     }
     return if (recorded) .historical else .unrecognized_version;
-}
-
-fn charge(remaining: *usize) Error!void {
-    if (remaining.* == 0) return error.LimitExceeded;
-    remaining.* -= 1;
 }
 
 fn matches(source: ?[]const u8, known: []const u8) bool {

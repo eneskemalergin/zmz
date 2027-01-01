@@ -5,12 +5,11 @@
 //! other ID, and the first of every block, is stored whole, so decoding one reads at most a block.
 //! A position is an ID's place in the order they were added, and `text_table.zig` finds it.
 //!
-//! A failed `add` leaves the index as it was, except `LimitExceeded`, after which it can only be
-//! freed. Internal: the mzML writer and the indexed readers of mzML and MGF use it.
+//! A failed `add` leaves the index as it was, and only an index of 2^32 - 1 IDs refuses another.
+//! Internal: the mzML writer and the indexed readers of mzML and MGF use it.
 
 const std = @import("std");
-const text_table = @import("text_table.zig");
-const hashOf = text_table.hashOf;
+const PositionTable = @import("text_table.zig").PositionTable;
 
 const BLOCK = 16;
 const MAX_NUMBERS = 8;
@@ -22,7 +21,7 @@ const CHANGES: u8 = 1;
 pub const IdIndex = struct {
     encoded: std.ArrayList(u8) = .empty,
     blocks: std.ArrayList(u64) = .empty,
-    table: text_table.PositionTable = .{},
+    table: PositionTable = .{},
     previous: std.ArrayList(u8) = .empty,
     previous_numbers: ?Numbers = null,
     longest: usize = 0,
@@ -59,7 +58,7 @@ pub const IdIndex = struct {
             matchTemplate(self.previous.items, &self.previous_numbers.?, id, &self.prepared_numbers);
         return .{
             .position = position,
-            .hash = hashOf(id),
+            .hash = self.table.hashOf(id),
             .changes = changes,
             .length = if (changes)
                 changesLength(&self.prepared_numbers, &self.previous_numbers.?)
@@ -70,23 +69,29 @@ pub const IdIndex = struct {
 
     pub fn add(self: *IdIndex, allocator: std.mem.Allocator, id: []const u8, prepared: Prepared) AddError!void {
         const position = self.count();
-        std.debug.assert(prepared.position == position and position < std.math.maxInt(u32));
+        std.debug.assert(prepared.position == position);
+        if (position == std.math.maxInt(u32)) return error.LimitExceeded;
         if (self.encoded.capacity - self.encoded.items.len < prepared.length)
             try self.encoded.ensureUnusedCapacity(allocator, prepared.length);
         if (position % BLOCK == 0) try self.blocks.ensureUnusedCapacity(allocator, 1);
-        try self.table.reserve(allocator);
+        const keys = self.table.keys;
+        try self.table.reserve(allocator, Query{ .index = self, .id = id });
         if (self.previous.capacity < id.len) try self.previous.ensureTotalCapacity(allocator, id.len);
         const longest = @max(self.longest, id.len);
         if (self.scratch.capacity < 2 * longest) {
             try self.scratch.ensureTotalCapacity(allocator, 2 * longest);
             self.decoded = null;
         }
-        const room = switch (self.table.search(prepared.hash, Query{ .index = self, .id = id })) {
+        var hash = if (self.table.keys == keys) prepared.hash else self.table.hashOf(id);
+        const room = while (true) switch (self.table.search(hash, Query{ .index = self, .id = id })) {
             .position => return error.DuplicateId,
-            .crowded => return error.LimitExceeded,
-            .room => |room| room,
+            .room => |room| break room,
+            .crowded => {
+                self.table.rehash(Query{ .index = self, .id = id });
+                hash = self.table.hashOf(id);
+            },
         };
-        self.table.take(room, prepared.hash, @intCast(position));
+        self.table.take(room, hash, @intCast(position));
 
         if (position % BLOCK == 0) self.blocks.appendAssumeCapacity(self.encoded.items.len);
         if (prepared.changes) {
@@ -112,19 +117,19 @@ pub const IdIndex = struct {
         return std.math.clamp(coming, held / 8, held * 3) + 8;
     }
 
-    pub fn expect(self: *IdIndex, allocator: std.mem.Allocator, more: usize) error{ OutOfMemory, LimitExceeded }!void {
+    pub fn expect(self: *IdIndex, allocator: std.mem.Allocator, more: usize) error{OutOfMemory}!void {
         try self.blocks.ensureTotalCapacityPrecise(allocator, (self.count() + more) / BLOCK + 1);
-        try self.table.expect(allocator, self.count() + more);
+        try self.table.expect(allocator, self.count() + more, Query{ .index = self });
     }
 
-    pub fn trim(self: *IdIndex, allocator: std.mem.Allocator) error{LimitExceeded}!void {
+    pub fn trim(self: *IdIndex, allocator: std.mem.Allocator) void {
         self.encoded.shrinkAndFree(allocator, self.encoded.items.len);
         self.blocks.shrinkAndFree(allocator, self.blocks.items.len);
-        try self.table.trim(allocator);
+        self.table.trim(allocator, Query{ .index = self });
     }
 
     pub fn find(self: *IdIndex, id: []const u8) ?u32 {
-        return switch (self.table.search(hashOf(id), Query{ .index = self, .id = id })) {
+        return switch (self.table.search(self.table.hashOf(id), Query{ .index = self, .id = id })) {
             .position => |position| position,
             else => null,
         };
@@ -150,10 +155,18 @@ pub const IdIndex = struct {
 
     const Query = struct {
         index: *IdIndex,
-        id: []const u8,
+        id: []const u8 = "",
 
         pub fn eql(self: Query, position: u32) bool {
             return std.mem.eql(u8, self.id, self.index.get(position));
+        }
+
+        pub fn len(self: Query) usize {
+            return self.index.count();
+        }
+
+        pub fn at(self: Query, position: usize) ?[]const u8 {
+            return self.index.get(position);
         }
     };
 };
@@ -352,7 +365,7 @@ fn expectRoundTrip(ids: []const []const u8) !void {
         try std.testing.expectEqual(@as(?u32, @intCast(position)), index.find(id));
         try std.testing.expectError(error.DuplicateId, index.add(allocator, id, index.prepare(id)));
     }
-    try index.trim(allocator);
+    index.trim(allocator);
     try std.testing.expectEqual(index.encoded.items.len, index.encoded.capacity);
     for (ids, 0..) |id, position| try std.testing.expectEqualStrings(id, index.get(position));
     var position = ids.len;
@@ -488,7 +501,7 @@ test "[edge] - [ID index]: tells IDs apart when their stored hashes collide" {
     var buffer: [64]u8 = undefined;
     for (0..count) |i| {
         const id = try std.fmt.bufPrint(&buffer, "controllerType=0 controllerNumber=1 scan={d}", .{i});
-        if ((try seen.getOrPut(allocator, hashOf(id))).found_existing) collisions += 1;
+        if ((try seen.getOrPut(allocator, index.table.hashOf(id))).found_existing) collisions += 1;
         try index.add(allocator, id, index.prepare(id));
     }
     try std.testing.expect(collisions > 0);

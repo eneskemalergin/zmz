@@ -134,7 +134,7 @@ pub fn main(init: std.process.Init) !void {
 
     var reader = try mzml.StreamReader.init(init.gpa, &input.interface, .{});
     defer reader.deinit();
-    var writer = try mzml.Writer.initIndexed(init.gpa, sink, .{}, .{});
+    var writer = try mzml.Writer.initIndexed(init.gpa, sink, .{});
     defer writer.deinit();
     try writer.writeHeader((try reader.readHeader()).*);
     while (try reader.nextItem()) |item| try writer.writeItem(item);

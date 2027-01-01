@@ -52,7 +52,7 @@ fn copy(init: std.process.Init, args: []const [:0]const u8, options: Options) !v
     defer destination.close(init.io);
     var output_buffer: [64 * 1024]u8 = undefined;
     var output = destination.writer(init.io, &output_buffer);
-    var writer = try mzml.Writer.initFile(init.gpa, &output, .{}, .{});
+    var writer = try mzml.Writer.initFile(init.gpa, &output, .{});
     defer writer.deinit();
     errdefer |err| if (err != error.CountMismatch or !options.trust_counts) if (writer.diagnostic()) |report|
         std.debug.print("{s}: {f}\n", .{ args[2], report });
@@ -65,7 +65,7 @@ fn copy(init: std.process.Init, args: []const [:0]const u8, options: Options) !v
     defer if (editor) |*value| value.deinit(init.gpa);
     var decoded = mzml.DecodedArrays.init(init.gpa, .{});
     defer decoded.deinit();
-    var header_builder = mzml.Builder.init(init.gpa, .{});
+    var header_builder = mzml.Builder.init(init.gpa);
     defer header_builder.deinit();
     const prepared_header = if (options.reencode) try header_builder.reencoding(header.*, &.{
         .{ .primitive = .float32, .pipeline = .zlib },
@@ -176,7 +176,7 @@ const Reencoder = struct {
     payloads: std.ArrayList(mzml.Writer.ArrayPayload) = .empty,
 
     fn init(allocator: std.mem.Allocator, reencoding: mzml.Builder.Reencoding) Reencoder {
-        return .{ .allocator = allocator, .builder = .init(allocator, .{}), .reencoding = reencoding, .encoder = .init(allocator, .fast) };
+        return .{ .allocator = allocator, .builder = .init(allocator), .reencoding = reencoding, .encoder = .init(allocator, .fast) };
     }
 
     fn deinit(self: *Reencoder) void {

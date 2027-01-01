@@ -7,7 +7,7 @@ const support = @import("support.zig");
 test "[integration] - [mzML extensions]: owns XML after reader closure and cleans failed copies" {
     const Check = struct {
         fn run(allocator: std.mem.Allocator) !void {
-            var builder = mzml.Builder.init(allocator, .{});
+            var builder = mzml.Builder.init(allocator);
             defer builder.deinit();
             var header: mzml.owned.Header = undefined;
             var record: mzml.owned.Record = undefined;
@@ -15,9 +15,9 @@ test "[integration] - [mzML extensions]: owns XML after reader closure and clean
                 var input = std.Io.Reader.fixed(support.EXTENSIONS);
                 var reader = try mzml.StreamReader.init(allocator, &input, .{});
                 defer reader.deinit();
-                header = try mzml.owned.Header.init(allocator, (try reader.readHeader()).*, .{});
+                header = try mzml.owned.Header.init(allocator, (try reader.readHeader()).*);
                 errdefer header.deinit();
-                record = try mzml.owned.Record.init(allocator, (try reader.nextRecord()).?, .{});
+                record = try mzml.owned.Record.init(allocator, (try reader.nextRecord()).?);
                 errdefer record.deinit();
                 const copy = try builder.node(record.value.node);
                 break :blk copy;
@@ -28,7 +28,7 @@ test "[integration] - [mzML extensions]: owns XML after reader closure and clean
             try std.testing.expectEqualStrings("keep", record.value.node.params[0].user.xml.?.attributes[4].value);
             var bytes: [32768]u8 = undefined;
             var sink = std.Io.Writer.fixed(&bytes);
-            var writer = try mzml.Writer.initIndexed(allocator, &sink, .{}, .{});
+            var writer = try mzml.Writer.initIndexed(allocator, &sink, .{});
             defer writer.deinit();
             try writer.writeHeader(header.value);
             try writer.beginListWithAttributes(.spectrum_list, 1, header.value.spectrum_list.?.attributes);
@@ -52,7 +52,7 @@ test "[integration] - [mzML extensions]: owns XML after reader closure and clean
 test "[integration] - [mzML 1.0 copies]: keeps header and record metadata after reader reuse" {
     const Check = struct {
         fn run(allocator: std.mem.Allocator) !void {
-            var builder = mzml.Builder.init(allocator, .{});
+            var builder = mzml.Builder.init(allocator);
             defer builder.deinit();
             var header: mzml.owned.Header = undefined;
             var record: mzml.owned.Record = undefined;
@@ -61,10 +61,10 @@ test "[integration] - [mzML 1.0 copies]: keeps header and record metadata after 
                 var reader = try mzml.StreamReader.init(allocator, &input, .{});
                 defer reader.deinit();
                 const source = try reader.readHeader();
-                header = try mzml.owned.Header.init(allocator, source.*, .{});
+                header = try mzml.owned.Header.init(allocator, source.*);
                 errdefer header.deinit();
                 const copied = try builder.header(source.*);
-                record = try mzml.owned.Record.init(allocator, (try reader.nextRecord()).?, .{});
+                record = try mzml.owned.Record.init(allocator, (try reader.nextRecord()).?);
                 errdefer record.deinit();
                 while (try reader.nextRecord()) |_| {}
                 break :blk copied;
@@ -91,9 +91,9 @@ fn copyRetained(allocator: std.mem.Allocator) !void {
         defer reader.deinit();
         const source_header = try reader.readHeader();
         const source_record = (try reader.nextRecord()).?;
-        header = try mzml.owned.Header.init(allocator, source_header.*, .{});
+        header = try mzml.owned.Header.init(allocator, source_header.*);
         errdefer header.deinit();
-        record = try mzml.owned.Record.init(allocator, source_record, .{});
+        record = try mzml.owned.Record.init(allocator, source_record);
         errdefer record.deinit();
         try support.expectNode(source_header.document, header.value.document);
         try support.expectNode(source_header.run, header.value.run);
@@ -124,7 +124,7 @@ test "[integration] - [mzML ownership]: retains grouped records after reader clo
     try std.testing.checkAllAllocationFailures(std.testing.allocator, copyRetained, .{});
 }
 
-test "[integration] - [mzML ownership]: copies optional text and bounds storage and nesting" {
+test "[integration] - [mzML ownership]: copies optional text, and nodes as deep as they may nest" {
     var text = [_]u8{'x'};
     const source: mzml.model.Record = .{
         .id = &text,
@@ -136,7 +136,7 @@ test "[integration] - [mzML ownership]: copies optional text and bounds storage 
             .{ .group_ref = .{ .ref = &text } },
         }, .children = &.{.{ .kind = .binary, .text = null }} },
     };
-    var copy = try mzml.owned.Record.init(std.testing.allocator, source, .{});
+    var copy = try mzml.owned.Record.init(std.testing.allocator, source);
     defer copy.deinit();
     text[0] = 'y';
     try std.testing.expectEqualStrings("x", copy.value.id);
@@ -149,54 +149,33 @@ test "[integration] - [mzML ownership]: copies optional text and bounds storage 
     var chain: [mzml.MAX_DEPTH]mzml.model.Node = undefined;
     var deep = source;
     deep.node.children = &.{support.nest(chain[1..])};
-    var deepest = try mzml.owned.Record.init(std.testing.allocator, deep, .{});
+    var deepest = try mzml.owned.Record.init(std.testing.allocator, deep);
     deepest.deinit();
     deep.node.children = &.{support.nest(&chain)};
-    try std.testing.expectError(error.LimitExceeded, mzml.owned.Record.init(std.testing.allocator, deep, .{}));
-    try std.testing.expectError(error.LimitExceeded, mzml.owned.Record.init(std.testing.allocator, source, .{ .bytes = 0 }));
-    const minimal: mzml.model.Record = .{ .id = "x", .index = 0, .default_array_length = 0, .node = .{ .kind = .spectrum } };
-    var exact = try mzml.owned.Record.init(std.testing.allocator, minimal, .{ .bytes = 1 });
-    defer exact.deinit();
-    try std.testing.expectEqualStrings("x", exact.value.id);
+    try std.testing.expectError(error.LimitExceeded, mzml.owned.Record.init(std.testing.allocator, deep));
 }
 
-fn smallestLimit(comptime Owner: type, source: anytype) !usize {
-    var low: usize = 0;
-    var high: usize = 1 << 20;
-    while (low < high) {
-        const middle = low + (high - low) / 2;
-        if (Owner.init(std.testing.allocator, source, .{ .bytes = middle })) |copy| {
-            var owned = copy;
-            owned.deinit();
-            high = middle;
-        } else |err| {
-            try std.testing.expectEqual(error.LimitExceeded, err);
-            low = middle + 1;
-        }
+test "[property] - [mzML ownership]: a long namespace name is copied once, however many attributes are in it" {
+    const uri = try std.testing.allocator.alloc(u8, 1 << 20);
+    defer std.testing.allocator.free(uri);
+    @memset(uri, 'u');
+    var attributes: [500]mzml.model.Attribute = @splat(.{ .name = "a:x", .namespace_uri = uri, .value = "1" });
+    attributes[0] = .{ .name = "xmlns:a", .namespace_uri = "http://www.w3.org/2000/xmlns/", .value = uri };
+    const record: mzml.model.Record = .{ .id = "s", .index = 0, .default_array_length = 0, .node = .{ .kind = .spectrum, .attributes = &attributes } };
+    var tracker: support.PeakAllocator = .{ .child = std.testing.allocator };
+    {
+        var copy = try mzml.owned.Record.init(tracker.allocator(), record);
+        defer copy.deinit();
+        for (attributes, copy.value.node.attributes) |expected, actual| try std.testing.expectEqualDeep(expected, actual);
     }
-    return low;
-}
-
-test "[failure] - [mzML ownership]: a limit one byte short of a nested record or header fails cleanly" {
-    var input = std.Io.Reader.fixed(support.DOCUMENT);
-    var reader = try mzml.StreamReader.init(std.testing.allocator, &input, .{});
-    defer reader.deinit();
-    const header = (try reader.readHeader()).*;
-    const record = (try reader.nextRecord()).?;
-    inline for (.{ .{ mzml.owned.Record, record }, .{ mzml.owned.Header, header } }) |case| {
-        const exact = try smallestLimit(case[0], case[1]);
-        try std.testing.expect(exact > 0);
-        try std.testing.expectError(error.LimitExceeded, case[0].init(std.testing.allocator, case[1], .{ .bytes = exact - 1 }));
-        var copy = try case[0].init(std.testing.allocator, case[1], .{ .bytes = exact });
-        copy.deinit();
-    }
+    try std.testing.expect(tracker.peak < 4 * uri.len);
 }
 
 test "[failure] - [mzML ownership]: a header whose parameter group has no ID is a missing attribute" {
     const groups = [_]mzml.model.Node{.{ .kind = .referenceable_param_group }};
     const lists = [_]mzml.model.Node{.{ .kind = .referenceable_param_group_list, .children = &groups }};
     const header: mzml.model.Header = .{ .document = .{ .kind = .mzml, .children = &lists }, .run = .{ .kind = .run } };
-    try std.testing.expectError(error.MissingAttribute, mzml.owned.Header.init(std.testing.allocator, header, .{}));
+    try std.testing.expectError(error.MissingAttribute, mzml.owned.Header.init(std.testing.allocator, header));
 }
 
 test "[unit] - [mzML ownership]: a record or item copy lists the errors it can return, a header copy its own" {
